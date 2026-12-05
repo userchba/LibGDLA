@@ -26,8 +26,8 @@ public:
     void use_device_residency(bool enabled=true) {
         if (grid_ || periodic_) throw std::logic_error("Select GW device residency before set_parallel");
         if (enabled) use_gpu();
+        else if (gpu_requested_) throw std::invalid_argument("GPU GW requires device residency");
         resident_requested_=enabled;
-        resident_explicit_=true;
     }
     void use_dense_blocks(Basis ao, Basis aux, int block_size = 64) {
         if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
@@ -50,7 +50,6 @@ public:
                                      "Multi-k GW requires the image-resolved atom-pair layout");
             auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
             next->use_gpu(gpu_requested_);
-            if (resident_explicit_) next->use_device_residency(resident_requested_);
             next->set_parallel(comm,positions,lattice,period);
             GW_BlockCyclic::Sigmas.clear();
             inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset(); gpu_pair_products_.reset();
@@ -170,7 +169,7 @@ public:
 private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
     bool selected_ = false;
-    bool gpu_requested_ = false, resident_requested_ = false, resident_explicit_ = false;
+    bool gpu_requested_ = false, resident_requested_ = false;
     int edge_ = 64;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
