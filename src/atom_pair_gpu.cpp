@@ -979,19 +979,23 @@ __global__ void pack_h11_c(const double *tiles, double *packed, int n, int first
     packed[idx] = tiles[(((a * n + first_i + partner) * aux + u) * ao + p) * ao + i];
 }
 
-// G^T uses column-major storage. Give each B a matrix with the 26 signed
-// output orbitals as columns and all (A,p) as its contraction dimension.
+// For each B, pack the two signed G fields together. Their 26 orbitals
+// form columns in the original layout and rows in the transposed layout.
+template<bool transposed = false>
 __global__ void pack_h11_g(const double *g0, const double *g1, double *packed, int n, int ld) {
     constexpr int ao = dense22::ao;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int k = n * ao;
     if (idx >= n * 2 * ao * k) return;
     const int b = idx / (2 * ao * k), column = idx / k % (2 * ao);
-    packed[idx] = (column < ao ? g0 : g1)[(idx % k) * ld + b * ao + column % ao];
+    const int row = idx % k;
+    const int dst = transposed ? (b * k + row) * (2 * ao) + column : idx;
+    packed[dst] = (column < ao ? g0 : g1)[row * ld + b * ao + column % ao];
 }
 
 // Scatter H11 to the two already-initialized H21 fields. Each output
 // element has exactly one writer; all A and p were reduced by the GEMM.
+template<bool transposed = false>
 __global__ void add_h11_panel(const double *result, double *h0, double *h1,
                               int n, int b, int first_i, int count) {
     constexpr int ao = dense22::ao, aux = dense22::aux;
@@ -999,7 +1003,9 @@ __global__ void add_h11_panel(const double *result, double *h0, double *h1,
     if (idx >= 2 * count * dense22::tile) return;
     const int s = idx % ao, v = idx / ao % aux, i = idx / (ao * aux) % ao;
     const int partner = idx / dense22::tile % count, sign = idx / (count * dense22::tile);
-    const int src = (((sign * ao + s) * aux + v) * count + partner) * ao + i;
+    const int row = (v * count + partner) * ao + i, col = sign * ao + s;
+    const int src = transposed ? row * (2 * ao) + col
+                               : (((col * aux + v) * count + partner) * ao + i);
     const int slot = (first_i + partner) * n + b;
     (sign ? h1 : h0)[slot * dense22::tile + (i * aux + v) * ao + s] += result[src];
 }
@@ -1013,9 +1019,6 @@ size_t dense_h11_pair(const Grid &grid, const double *c, const double *w, const 
     Buffer<double> greens, packed_c, weighted, result;
     const int g_words = n * n * 2 * ao * ao;
     greens.reserve(g_words);
-    pack_h11_g<<<(g_words+255)/256,256,0,stream>>>(d0.green_transpose().dense_data(),
-        d1.green_transpose().dense_data(), greens.ptr(), n, d0.green_transpose().leading_dimension());
-    check(GPU_RUNTIME(GetLastError)());
 
     // Only one B slice of C^T W is live. Reduce the I panel if the complete
     // slice and the packed C would consume more than half of free memory.
@@ -1023,6 +1026,16 @@ size_t dense_h11_pair(const Grid &grid, const double *c, const double *w, const 
     check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
     const size_t bytes_per_i = size_t(2) * (n + 1) * tile * sizeof(double);
     const int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_i, 1, n));
+    // Pack both signs of G once in the layout used by the closure below.
+    const bool transposed = n == 128 && width == n && supports_ct_pretranspose();
+    const auto *g0 = d0.green_transpose().dense_data();
+    const auto *g1 = d1.green_transpose().dense_data();
+    const int ld = d0.green_transpose().leading_dimension();
+    if (transposed)
+        pack_h11_g<true><<<(g_words+255)/256,256,0,stream>>>(g0, g1, greens.ptr(), n, ld);
+    else
+        pack_h11_g<false><<<(g_words+255)/256,256,0,stream>>>(g0, g1, greens.ptr(), n, ld);
+    check(GPU_RUNTIME(GetLastError)());
     packed_c.reserve(size_t(n) * width * tile);
     weighted.reserve(size_t(n) * width * tile);
     result.reserve(size_t(2) * width * tile);
@@ -1042,11 +1055,18 @@ size_t dense_h11_pair(const Grid &grid, const double *c, const double *w, const 
                     rows, aux, aux, &one, packed_c.ptr()+p*m, rows, ao*m,
                     w+b*aux*aux, aux, n*aux*aux, &zero, weighted.ptr()+p*m, rows, ao*m, n));
             }
-            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose,
-                m, 2*ao, k, &one, weighted.ptr(), m, greens.ptr()+b*2*ao*k, k,
-                &zero, result.ptr(), m));
-            add_h11_panel<<<(2*count*tile+255)/256,256,0,stream>>>(
-                result.ptr(), out0, out1, n, b, first_i, count);
+            const double *gb = greens.ptr() + b*2*ao*k;
+            const int blocks = (2*count*tile+255)/256;
+            if (transposed) {
+                // G^T weighted^T has 26 rows. Scatter its transposed output directly.
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::transpose,
+                    2*ao, m, k, &one, gb, 2*ao, weighted.ptr(), m, &zero, result.ptr(), 2*ao));
+                add_h11_panel<true><<<blocks,256,0,stream>>>(result.ptr(), out0, out1, n, b, first_i, count);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+                    m, 2*ao, k, &one, weighted.ptr(), m, gb, k, &zero, result.ptr(), m));
+                add_h11_panel<false><<<blocks,256,0,stream>>>(result.ptr(), out0, out1, n, b, first_i, count);
+            }
             check(GPU_RUNTIME(GetLastError)());
         }
     }
