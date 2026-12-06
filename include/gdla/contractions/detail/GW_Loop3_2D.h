@@ -6,7 +6,9 @@
 #include "../periodic_gw.hpp"
 #include "GW_Block2D.h"
 #include "Loop3_2D.h"
+#include <cstdlib>
 #include <memory>
+#include <string_view>
 #if DDLA_HAS_GPU
 #include <optional>
 #endif
@@ -42,6 +44,7 @@ public:
     }
     void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
                       const std::array<Position, 3> &lattice, const Cell &period) {
+        mpi_dense_pair_ = false;
         Cell root_period=period;
         MPI_Bcast(root_period.data(),3,MPI_INT,0,comm);
         periodic_detail::require(comm,root_period==period,"Inconsistent GW periods");
@@ -85,6 +88,19 @@ public:
             auto products = std::make_unique<Loop3::detail::Products>(*grid_);
             products->enable_gpu();
             gpu_pair_products_ = std::move(products);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            if (grid_->size() > 1) {
+                int enabled = 0;
+                if (grid_->rank() == 0) {
+                    const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
+                    enabled = opt && std::string_view(opt) == "1" && grid_->atoms().size() <= 256
+                           && std::all_of(ao_.begin(), ao_.end(), [](const auto& e) { return e.second == 13; })
+                           && std::all_of(aux_.begin(), aux_.end(), [](const auto& e) { return e.second == 61; });
+                }
+                MPI_Bcast(&enabled, 1, MPI_INT, 0, grid_->comm());
+                mpi_dense_pair_ = enabled != 0;
+            }
+#endif
         }
     }
     bool uses_reordered_pairs() const { return !periodic_ && GW_AtomPair::uses_reordered_pairs(); }
@@ -135,19 +151,31 @@ public:
         if (!uses_dense_blocks()) return GW_AtomPair::free_Gs(suffix);
         inputs_.erase("Gs_" + suffix);
     }
+    // All ranks agree at setup. The data-dependent check follows the G setters.
+    bool can_try_Sigmas_pair() const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        return mpi_dense_pair_ || (block_gpu_ && grid_->size() == 1);
+#else
+        return false;
+#endif
+    }
+
     // Evaluate two G fields against the same C and W. A declined pair leaves
     // both outputs untouched so callers can use the ordinary signed contractions.
     bool try_cal_Sigmas_pair(const std::string& c_name, const std::string& w_name,
                              const std::array<std::string,2>& g_names, std::array<Native,2>& result) {
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        if (!block_gpu_ || grid_->size() != 1) return false;
+        if (!can_try_Sigmas_pair()) return false;
         const auto& c = field("Cs_" + c_name);
         const auto& w = field("Ws_" + w_name);
         const auto& g0 = field("Gs_" + g_names[0]);
         const auto& g1 = field("Gs_" + g_names[1]);
         std::array<Tiles,2> tiles;
-        if (!Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
-                block_gpu_->context.queue(), &block_gpu_->coefficients[c_name])) return false;
+        const bool ran = mpi_dense_pair_
+            ? Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles)
+            : Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
+                  block_gpu_->context.queue(), &block_gpu_->coefficients[c_name]);
+        if (!ran) return false;
         for (auto& sign : tiles) Block2D::detail::drop_zero_sigma_blocks(sign);
         result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
         return true;
@@ -201,6 +229,7 @@ private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
     bool selected_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, resident_explicit_ = false;
+    bool mpi_dense_pair_ = false;
     int edge_ = 64;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;

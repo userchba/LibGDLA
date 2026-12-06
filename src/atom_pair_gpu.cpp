@@ -47,6 +47,11 @@ template <class T> class Buffer {
             (void)GPU_RUNTIME(Free)(p_);
     }
     T *ptr() const { return p_; }
+    void release() {
+        if (p_) check(GPU_RUNTIME(Free)(p_));
+        p_ = nullptr;
+        capacity_ = 0;
+    }
     void reserve(size_t n) {
         if (n <= capacity_)
             return;
@@ -1093,6 +1098,9 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
                      n, width, n * ((n + width - 1) / width));
 }
 
+#include "detail/mpi_dense_pair.inc"
+#include "detail/mpi_dense_products.inc"
+
 void dense_both_centers(const Grid &grid, int width, const Map &reversed_c, const Panel &weight,
                         const Panel &c_tiles, const Field &x, Field &out, Engine &engine,
                         ddla::DdlaHandle_t queue) {
@@ -1249,6 +1257,82 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     run_sweep(grid, "atom-pair contraction", [&] {
         contract_impl(grid, ao, aux, c, w, g, sigma, width, use_dense_x, nullptr);
     });
+}
+
+bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                        const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                        std::array<Map,2> &sigma) {
+    const int n = static_cast<int>(grid.atoms().size());
+    int supported = grid.size() > 1 && n <= 256 &&
+                    n >= std::max(grid.nrows(),grid.ncols());
+    for (int atom : grid.atoms()) {
+        const auto p = ao.find(atom), u = aux.find(atom);
+        if (p == ao.end() || u == aux.end() || p->second != dense22::ao || u->second != dense22::aux)
+            supported = 0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&supported,1,MPI_INT,MPI_MIN,grid.comm());
+    if (!supported) return false;
+    detail::check_basis(grid,ao,aux);
+    detail::check_field(grid,c,ao,aux,'C');
+    detail::check_field(grid,w,ao,aux,'W');
+    detail::check_field(grid,g0,ao,aux,'G');
+    detail::check_field(grid,g1,ao,aux,'G');
+    run_sweep(grid,"distributed dense signed pair",[&] {
+        const int width = mpi_dense_width(grid);
+        const int cells = static_cast<int>(grid.row_atoms().size()*grid.col_atoms().size());
+        constexpr int p=dense22::ao, u=dense22::aux, tile=dense22::tile;
+#ifdef GDLA_ENABLE_RCCL
+        rccl_panels::Communicators transports(grid);
+#endif
+        Engine engine;
+        Buffer<double> coeff, reversed, weights, g[2], x[2], h[2], out[2];
+        upload_fixed_owned(grid,c,tile,coeff);
+        upload_fixed_owned(grid,reversed_coefficients(grid,c),tile,reversed);
+        upload_fixed_owned(grid,w,u*u,weights);
+        const Map *greens[2]={&g0,&g1};
+        for (int z=0; z<2; ++z) {
+            upload_fixed_owned(grid,*greens[z],p*p,g[z]);
+            x[z].reserve(size_t(cells)*tile);
+            out[z].reserve(size_t(cells)*p*p);
+            check(GPU_RUNTIME(Memset)(out[z].ptr(),0,size_t(cells)*p*p*sizeof(double)));
+            mpi_dense_product(grid,coeff.ptr(),g[z].ptr(),Product::X,x[z].ptr(),width,engine);
+        }
+        mpi_term22(grid,reversed.ptr(),weights.ptr(),x[0].ptr(),x[1].ptr(),out[0].ptr(),out[1].ptr(),width,engine);
+        for (int z=0; z<2; ++z) {
+            h[z].reserve(size_t(cells)*tile);
+            mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),true,engine);
+            x[z].release();
+        }
+        mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),width,engine);
+        std::array<Map,2> completed;
+        for (int z=0; z<2; ++z) {
+            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine);
+            // Each sign now needs one Y field. Its completed H field can hold T.
+            x[z].reserve(size_t(cells)*tile);
+            mpi_dense_product(grid,g[z].ptr(),reversed.ptr(),Product::Y,x[z].ptr(),width,engine);
+            mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),false,engine);
+            mpi_dense_product(grid,reversed.ptr(),h[z].ptr(),Product::CT,out[z].ptr(),width,engine);
+            x[z].release();
+            h[z].release();
+            std::vector<double> host(size_t(cells)*p*p);
+            check(GPU_RUNTIME(Memcpy)(host.data(),out[z].ptr(),host.size()*sizeof(double),gpu::device_to_host));
+            size_t offset=0;
+            for (int a:grid.row_atoms()) for (int b:grid.col_atoms()) {
+                const double *first=host.data()+offset;
+                if (std::any_of(first,first+p*p,[](double v){return v!=0;})) {
+                    Tile t(Shape_Vector{p,p});
+                    std::copy_n(first,p*p,t.ptr());
+                    completed[z].emplace(std::make_pair(a,b),std::move(t));
+                }
+                offset+=p*p;
+            }
+        }
+        sigma=std::move(completed);
+        if (grid.rank()==0 && experiment_flag("GDLA_DENSE22_AUDIT"))
+            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1\n",
+                         n,grid.nrows(),grid.ncols(),width);
+    });
+    return true;
 }
 
 bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
