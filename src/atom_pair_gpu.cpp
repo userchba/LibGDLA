@@ -173,9 +173,11 @@ class Field {
     std::vector<unsigned char> live_;
     Buffer<double> data_;
     mutable std::vector<double> mirror_;
+    bool local_panels_;
 
   public:
-    template <class Shape> Field(const Grid &grid, Shape shape) {
+    template <class Shape> Field(const Grid &grid, Shape shape, bool local_panels = false)
+        : local_panels_(local_panels && grid.size() == 1) {
         cells(grid, [&](size_t, size_t, size_t, int a, int b) {
             shapes_.push_back(shape(a, b));
             offsets_.push_back(offsets_.back() + shapes_.back().get_shape_all());
@@ -222,6 +224,29 @@ class Field {
         check(GPU_RUNTIME(GetLastError)());
     }
 #endif
+    bool bind_local_panel(const Grid &grid, int atom, Scope scope, Panel &panel) const {
+        if (!local_panels_) return false;
+        const auto &atoms = grid.atoms();
+        const size_t n = atoms.size();
+        const auto found = std::find(atoms.begin(), atoms.end(), atom);
+        if (found == atoms.end()) throw std::logic_error("Unknown local panel atom");
+        const size_t k = found - atoms.begin();
+        // HC reads H[i,k] at a stride; CT reads the contiguous T[k,j] row.
+        const bool column_of_tiles = scope == Scope::Row;
+        const size_t first = column_of_tiles ? k : k * n;
+        const size_t stride = column_of_tiles ? n : 1;
+        auto &offsets = panel.packed.offsets;
+        offsets.resize(n + 1);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t id = first + i * stride;
+            if (!live_[id]) return false;
+            offsets[i] = offsets_[id] - offsets_[first];
+        }
+        offsets[n] = offsets_[first + (n - 1) * stride + 1] - offsets_[first];
+        panel.base = data_.ptr() + offsets_[first];
+        return true;
+    }
+
     void prepare_mirror() const {
         if (mirror_.empty() && offsets_.back()) {
             mirror_.resize(offsets_.back());
@@ -307,6 +332,9 @@ void panel_offsets(const Grid &grid, const Field &field, size_t ordinal, bool ro
 #endif
 template <class Source>
 void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last) {
+    if constexpr (std::is_same_v<Source, Field>) {
+        if (field.bind_local_panel(grid, atom, scope, *this)) return;
+    }
 #ifdef GDLA_ENABLE_RCCL
     if (const auto *transport = rccl_panels::Communicators::active()) {
         const bool row = scope == Scope::Row;
@@ -931,7 +959,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
     weight.set(local_weights(grid, w));
     std::vector<double>().swap(weight.host);
     {
-        Field h(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; });
+        Field h(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; }, resident != nullptr);
         {
             Field x(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
             const bool profile = experiment_flag("GDLA_DENSE22_PROFILE");
@@ -958,7 +986,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
         multiply(grid, ao, aux, h, forward, Product::HC, out, engine);
     }
     {
-        Field t(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
+        Field t(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; }, resident != nullptr);
         {
             Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
             multiply(grid, ao, aux, g, reversed, Product::Y, y, engine);
