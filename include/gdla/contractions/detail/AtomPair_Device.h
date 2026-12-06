@@ -2,6 +2,7 @@
 #pragma once
 #include "Pair2D_Contraction.h"
 #include <ddla/ddla.h>
+#include <array>
 #include <memory>
 
 namespace gdla::contractions::detail::Pair2D {
@@ -19,4 +20,8 @@ bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Si
 bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                      const Map &c, const Map &w, const Map &g, Map &sigma,
                                      ddla::DdlaHandle_t queue, DenseFixedCache *cache);
+bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                          const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                          std::array<Map,2> &sigma, ddla::DdlaHandle_t queue,
+                                          DenseFixedCache *cache);
 } // namespace gdla::contractions::detail::Pair2D

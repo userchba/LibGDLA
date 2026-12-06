@@ -135,6 +135,27 @@ public:
         if (!uses_dense_blocks()) return GW_AtomPair::free_Gs(suffix);
         inputs_.erase("Gs_" + suffix);
     }
+    // Evaluate two G fields against the same C and W. A declined pair leaves
+    // both outputs untouched so callers can use the ordinary signed contractions.
+    bool try_cal_Sigmas_pair(const std::string& c_name, const std::string& w_name,
+                             const std::array<std::string,2>& g_names, std::array<Native,2>& result) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!block_gpu_ || grid_->size() != 1) return false;
+        const auto& c = field("Cs_" + c_name);
+        const auto& w = field("Ws_" + w_name);
+        const auto& g0 = field("Gs_" + g_names[0]);
+        const auto& g1 = field("Gs_" + g_names[1]);
+        std::array<Tiles,2> tiles;
+        if (!Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
+                block_gpu_->context.queue(), &block_gpu_->coefficients[c_name])) return false;
+        for (auto& sign : tiles) Block2D::detail::drop_zero_sigma_blocks(sign);
+        result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
+        return true;
+#else
+        (void)c_name; (void)w_name; (void)g_names; (void)result;
+        return false;
+#endif
+    }
     void cal_Sigmas(const std::array<std::string,3> &suffix = {"","",""}) {
         if (periodic_) {
             periodic_->cal_Sigmas(suffix);
