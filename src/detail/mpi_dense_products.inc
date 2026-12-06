@@ -13,33 +13,9 @@ __global__ void pack_mpi_product(const double *strip, double *matrix, int outer,
     matrix[i] = strip[size_t(tile) * words + (transpose_tile ? col * rows + row : row * cols + col)];
 }
 
-// Pack the left HC or C^T T strip directly in [K, local atom, orbital]
-// order. Threads read consecutive entries of each native AO × fused tile
-// (fused × AO for C^T T), then write four neighboring atoms together.
 template <bool transposed_tile>
 __global__ void pack_mpi_closure_left(const double *strip, double *packed, int atoms) {
-    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
-    constexpr int atom_group = 4, chunk = 32, rows = atom_group * ao;
-    __shared__ double slab[rows][chunk + 1];
-    const int first_k = blockIdx.x * chunk, first_atom = blockIdx.y * atom_group;
-    const int panel_atom = blockIdx.z;
-    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
-        const int atom = i / (ao * chunk), entry = i % (ao * chunk);
-        const int orbital = transposed_tile ? entry % ao : entry / chunk;
-        const int k = transposed_tile ? entry / ao : entry % chunk;
-        if (first_atom + atom < atoms && first_k + k < fused) {
-            const auto *tile = strip + (size_t(panel_atom) * atoms + first_atom + atom) * ao * fused;
-            slab[atom * ao + orbital][k] = tile[transposed_tile
-                ? (first_k + k) * ao + orbital : orbital * fused + first_k + k];
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
-        const int k = i / rows, row = i % rows;
-        if (first_atom * ao + row < atoms * ao && first_k + k < fused)
-            packed[((size_t(panel_atom) * fused + first_k + k) * atoms + first_atom) * ao + row]
-                = slab[row][k];
-    }
+    pack_closure_tile<transposed_tile, true>(strip, packed, atoms, 0);
 }
 
 __global__ void scatter_mpi_product(const double *matrix, double *tiles, int local_rows, int local_cols,

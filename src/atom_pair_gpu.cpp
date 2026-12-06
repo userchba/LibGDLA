@@ -824,6 +824,45 @@ void convert_tiles(const double *src, double *dst, int n, int rows, int cols, in
     check(GPU_RUNTIME(GetLastError)());
 }
 
+// Pack the left HC or C^T T operand directly in [K, local atom, orbital]
+// order. Threads read consecutive entries of each native AO × fused tile
+// (fused × AO for C^T T), then write four neighboring atoms together.
+template <bool transposed_tile, bool panel_major>
+__device__ __forceinline__ void pack_closure_tile(const double *source, double *packed, int atoms, int ld) {
+    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+    constexpr int atom_group = 4, chunk = 32, rows = atom_group * ao;
+    __shared__ double slab[rows][chunk + 1];
+    const int first_k = blockIdx.x * chunk, first_atom = blockIdx.y * atom_group;
+    const int panel_atom = blockIdx.z;
+    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
+        const int atom = i / (ao * chunk), entry = i % (ao * chunk);
+        const int orbital = transposed_tile ? entry % ao : entry / chunk;
+        const int k = transposed_tile ? entry / ao : entry % chunk;
+        if (first_atom + atom < atoms && first_k + k < fused) {
+            // MPI strips arrive panel-first. A local H field has the two atom axes reversed.
+            const size_t tile_index = panel_major
+                ? size_t(panel_atom) * atoms + first_atom + atom
+                : size_t(first_atom + atom) * atoms + panel_atom;
+            const auto *tile = source + tile_index * ao * fused;
+            slab[atom * ao + orbital][k] = tile[transposed_tile
+                ? (first_k + k) * ao + orbital : orbital * fused + first_k + k];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
+        const int k = i / rows, row = i % rows;
+        if (first_atom * ao + row < atoms * ao && first_k + k < fused) {
+            const size_t column = size_t(panel_atom) * fused + first_k + k;
+            const size_t offset = panel_major ? (column * atoms + first_atom) * ao : column * ld + first_atom * ao;
+            packed[offset + row] = slab[row][k];
+        }
+    }
+}
+
+__global__ void pack_dense_hc(const double *h, double *packed, int atoms, int ld) {
+    pack_closure_tile<false, false>(h, packed, atoms, ld);
+}
+
 // Experimental dense X for the atom-pair route without a public dense/fixed queue.
 void dense_x(const Grid &grid, const Map &g, const Panel &c_tiles, Field &x, Engine &engine) {
     const int n = static_cast<int>(grid.atoms().size()), ao = dense22::ao, compound = ao * dense22::aux;
@@ -900,12 +939,21 @@ class DenseProducts {
     }
 
     void add_hc(const Field &h, const Field &out) {
-        Matrix ht(queue_, Storage::Dense, Partition::Fixed, fused_axis_, orbital_axis_);
+        const bool pack_nt = n_ >= 32 && supports_ct_pretranspose();
+        Matrix packed_h(queue_, Storage::Dense, Partition::Fixed,
+                        pack_nt ? orbital_axis_ : fused_axis_, pack_nt ? fused_axis_ : orbital_axis_);
         wait_for_fields();
-        convert_tiles<true>(h.at(0), ht.dense_data(), n_, ao, fused, ht.leading_dimension(), stream_);
+        if (pack_nt) {
+            const dim3 blocks((fused + 31) / 32, (n_ + 3) / 4, n_);
+            pack_dense_hc<<<blocks, 256, 0, stream_>>>(h.at(0), packed_h.dense_data(), n_,
+                                                       packed_h.leading_dimension());
+            check(GPU_RUNTIME(GetLastError)());
+        } else {
+            convert_tiles<true>(h.at(0), packed_h.dense_data(), n_, ao, fused, packed_h.leading_dimension(), stream_);
+        }
         convert_tiles<true>(out.at(0), sigma_.dense_data(), n_, ao, ao, sigma_.leading_dimension(), stream_);
         // H[A,K,p,v,s] * C[K,B,v,s,q] adds to the existing term 22.
-        gdla::pgemm('N', 'N', 1.0, *ct_, ht, 1.0, sigma_);
+        gdla::pgemm('N', pack_nt ? 'T' : 'N', 1.0, *ct_, packed_h, 1.0, sigma_);
         finish_field();
     }
 
