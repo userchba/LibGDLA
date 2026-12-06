@@ -878,6 +878,8 @@ class DenseProducts {
         finish_field(); // g_tiles is released on the default stream.
     }
 
+    const Matrix &green_transpose() const { return gt_; }
+
     void green_product(Product kind, Field &field) const {
         const bool y = kind == Product::Y;
         Matrix result(queue_, Storage::Dense, Partition::Fixed, orbital_axis_, fused_axis_);
@@ -912,6 +914,94 @@ class DenseProducts {
         finish_field();
     }
 };
+
+// Fold C[A,I,u,p,i] into [A,p,u,I,i] once for the whole B sweep.
+__global__ void pack_h11_c(const double *tiles, double *packed, int n, int first_i, int count) {
+    constexpr int ao = dense22::ao, aux = dense22::aux;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * count * dense22::tile) return;
+    const int i = idx % ao, partner = idx / ao % count;
+    const int u = idx / (ao * count) % aux, p = idx / (ao * count * aux) % ao;
+    const int a = idx / (count * dense22::tile);
+    packed[idx] = tiles[(((a * n + first_i + partner) * aux + u) * ao + p) * ao + i];
+}
+
+// G^T uses column-major storage. Give each B a matrix with the 26 signed
+// output orbitals as columns and all (A,p) as its contraction dimension.
+__global__ void pack_h11_g(const double *g0, const double *g1, double *packed, int n, int ld) {
+    constexpr int ao = dense22::ao;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = n * ao;
+    if (idx >= n * 2 * ao * k) return;
+    const int b = idx / (2 * ao * k), column = idx / k % (2 * ao);
+    packed[idx] = (column < ao ? g0 : g1)[(idx % k) * ld + b * ao + column % ao];
+}
+
+// Scatter H11 to the two already-initialized H21 fields. Each output
+// element has exactly one writer; all A and p were reduced by the GEMM.
+__global__ void add_h11_panel(const double *result, double *h0, double *h1,
+                              int n, int b, int first_i, int count) {
+    constexpr int ao = dense22::ao, aux = dense22::aux;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 2 * count * dense22::tile) return;
+    const int s = idx % ao, v = idx / ao % aux, i = idx / (ao * aux) % ao;
+    const int partner = idx / dense22::tile % count, sign = idx / (count * dense22::tile);
+    const int src = (((sign * ao + s) * aux + v) * count + partner) * ao + i;
+    const int slot = (first_i + partner) * n + b;
+    (sign ? h1 : h0)[slot * dense22::tile + (i * aux + v) * ao + s] += result[src];
+}
+
+size_t dense_h11_pair(const Grid &grid, const double *c, const double *w, const DenseProducts &d0,
+                      const DenseProducts &d1, Field &h0, Field &h1, Engine &engine, bool audit) {
+    constexpr int ao = dense22::ao, aux = dense22::aux, tile = dense22::tile;
+    const int n = static_cast<int>(grid.atoms().size()), k = n * ao;
+    dense22::Stream stream;
+    blas(GPU_BLAS(GetStream)(engine.handle, &stream));
+    Buffer<double> greens, packed_c, weighted, result;
+    const int g_words = n * n * 2 * ao * ao;
+    greens.reserve(g_words);
+    pack_h11_g<<<(g_words+255)/256,256,0,stream>>>(d0.green_transpose().dense_data(),
+        d1.green_transpose().dense_data(), greens.ptr(), n, d0.green_transpose().leading_dimension());
+    check(GPU_RUNTIME(GetLastError)());
+
+    // Only one B slice of C^T W is live. Reduce the I panel if the complete
+    // slice and the packed C would consume more than half of free memory.
+    size_t free_bytes, total_bytes;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
+    const size_t bytes_per_i = size_t(2) * (n + 1) * tile * sizeof(double);
+    const int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_i, 1, n));
+    packed_c.reserve(size_t(n) * width * tile);
+    weighted.reserve(size_t(n) * width * tile);
+    result.reserve(size_t(2) * width * tile);
+    const double one = 1.0, zero = 0.0;
+    double *out0 = full_output(grid, h0), *out1 = full_output(grid, h1);
+    for (int first_i = 0; first_i < n; first_i += width) {
+        const int count = std::min(width, n - first_i);
+        const int rows = count * ao, m = rows * aux;
+        const int words = n * count * tile;
+        pack_h11_c<<<(words+255)/256,256,0,stream>>>(c, packed_c.ptr(), n, first_i, count);
+        check(GPU_RUNTIME(GetLastError)());
+        for (int b = 0; b < n; ++b) {
+            // Each (A,p) writes [v,I,i]. Consequently the whole result is
+            // already column-major T[(v,I,i),(A,p)], with no T permutation.
+            for (int p = 0; p < ao; ++p) {
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::no_transpose, gpu::transpose,
+                    rows, aux, aux, &one, packed_c.ptr()+p*m, rows, ao*m,
+                    w+b*aux*aux, aux, n*aux*aux, &zero, weighted.ptr()+p*m, rows, ao*m, n));
+            }
+            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+                m, 2*ao, k, &one, weighted.ptr(), m, greens.ptr()+b*2*ao*k, k,
+                &zero, result.ptr(), m));
+            add_h11_panel<<<(2*count*tile+255)/256,256,0,stream>>>(
+                result.ptr(), out0, out1, n, b, first_i, count);
+            check(GPU_RUNTIME(GetLastError)());
+        }
+    }
+    if (audit)
+        std::fprintf(stderr, "GDLA_H11_DENSE n=%d i_panel=%d gemms=%d\n",
+                     n, width, n * ((n + width - 1) / width));
+    return size_t(n) * n * n;
+}
 
 void dense_both_centers(const Grid &grid, int width, const Map &reversed_c, const Panel &weight,
                         const Panel &c_tiles, const Field &x, Field &out, Engine &engine,
@@ -1129,9 +1219,16 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
         h[sign].emplace(grid, h_shape);
         weighted_right(grid, ao, aux, weight, x, *h[sign], engine);
     }
-    // Both H fields already contain H21. Each C^T W tile now contributes to
-    // both signs in the original atom order before its scratch is recycled.
-    const size_t shared = add_h11(grid, ao, aux, reversed, w, g0, weight, *h[0], engine, &g1, &*h[1]);
+    // Both H fields already contain H21. Share C^T W between the two signs.
+    const bool large_h11 = experiment_flag("GDLA_H11_DENSE");
+    const bool profile_h11 = experiment_flag("GDLA_H11_PROFILE");
+    size_t shared = 0;
+    const double h11_ms = stage_ms(profile_h11, [&] {
+        shared = large_h11
+            ? dense_h11_pair(grid, coefficients->tiles.base, weight.base, *dense[0], *dense[1], *h[0], *h[1], engine, audit)
+            : add_h11(grid, ao, aux, reversed, w, g0, weight, *h[0], engine, &g1, &*h[1]);
+    });
+    if (profile_h11) std::fprintf(stderr, "GDLA_H11_MS dense=%d milliseconds=%.3f\n", int(large_h11), h11_ms);
     if (audit) std::fprintf(stderr, "GDLA_H11_PAIR cells=%zu\n", shared);
     for (size_t sign = 0; sign < 2; ++sign) {
         dense[sign]->add_hc(*h[sign], *out[sign]);
