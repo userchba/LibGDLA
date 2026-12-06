@@ -1101,13 +1101,17 @@ __global__ void pack_term22_panel(const double *source, double *dest, int n, int
 
 // result[(sign,p),(B,s)] is stored contiguously in (B,s). Several
 // J panels contribute to the same Sigma[A,B,p,s] when memory is tight.
+template<int parts = 1>
 __global__ void add_term22_panel(const double *result, double *s0, double *s1, int a, int n) {
     constexpr int ao = dense22::ao;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= 2 * n * ao * ao) return;
     const int s = idx % ao, b = idx / ao % n;
     const int p = idx / (n * ao) % ao, sign = idx / (n * ao * ao);
-    (sign ? s1 : s0)[((a * n + b) * ao + p) * ao + s] += result[idx];
+    double value = result[idx];
+    for (int part = 1; part < parts; ++part)
+        value += result[part * (2 * n * ao * ao) + idx];
+    (sign ? s1 : s0)[((a * n + b) * ao + p) * ao + s] += value;
 }
 
 void dense_term22_pair(const Grid &grid, const double *c, const double *w,
@@ -1120,18 +1124,25 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
     check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
     const size_t bytes_per_j = size_t(2) * (n + 1) * tile * sizeof(double);
     int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_j, 1, n));
+    const bool tune_panel = n == 128 && supports_ct_pretranspose();
     if (const char *value = std::getenv("GDLA_TERM22_J_PANEL")) {
         char *end = nullptr;
         const long requested = std::strtol(value, &end, 10);
         if (end == value || *end || requested <= 0 || requested > 128)
             throw std::invalid_argument("GDLA_TERM22_J_PANEL must be in [1,128]");
         width = std::min(width, static_cast<int>(requested));
+    } else if (tune_panel) {
+        // The 32-atom panel outperformed the full-width reduction for C128 on gfx906.
+        width = std::min(width, 32);
     }
     Buffer<double> packed_c, weighted, xs, result;
     packed_c.reserve(size_t(n) * width * tile);
     weighted.reserve(size_t(n) * width * tile);
     xs.reserve(size_t(2) * width * tile);
-    result.reserve(size_t(2) * n * ao * ao);
+    constexpr int parts = 16;
+    const bool split_k = tune_panel && width == 32;
+    const int outputs = 2 * n * ao * ao;
+    result.reserve(size_t(outputs) * (split_k ? parts : 1));
     const double one = 1.0, zero = 0.0;
     double *out0 = full_output(grid, s0), *out1 = full_output(grid, s1);
     const double *x[] = {x0.at(0), x1.at(0)};
@@ -1153,11 +1164,20 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
                     x[sign] + a*n*tile, xs.ptr() + sign*ao*k, n, first_j, count);
                 check(GPU_RUNTIME(GetLastError)());
             }
-            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::transpose, gpu::no_transpose,
-                orbitals, 2*ao, k, &one, weighted.ptr(), k, xs.ptr(), k,
-                &zero, result.ptr(), orbitals));
-            const int outputs = 2 * n * ao * ao;
-            add_term22_panel<<<(outputs+255)/256,256,0,stream>>>(result.ptr(), out0, out1, a, n);
+            if (split_k) {
+                // Different slices of the long (J,q,u) axis are independent
+                // until the existing scatter adds their partial sums to Sigma.
+                const int chunk = k / parts;
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
+                    orbitals, 2*ao, chunk, &one, weighted.ptr(), k, chunk, xs.ptr(), k, chunk,
+                    &zero, result.ptr(), orbitals, outputs, parts));
+                add_term22_panel<parts><<<(outputs+255)/256,256,0,stream>>>(result.ptr(), out0, out1, a, n);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::transpose, gpu::no_transpose,
+                    orbitals, 2*ao, k, &one, weighted.ptr(), k, xs.ptr(), k,
+                    &zero, result.ptr(), orbitals));
+                add_term22_panel<1><<<(outputs+255)/256,256,0,stream>>>(result.ptr(), out0, out1, a, n);
+            }
             check(GPU_RUNTIME(GetLastError)());
         }
     }
