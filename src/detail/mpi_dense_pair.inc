@@ -159,7 +159,13 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     MpiDenseStrip xs,cs;
     Buffer<double> c,x,wc,result;
     c.reserve(size_t(width)*nc*tile); wc.reserve(size_t(width)*nc*tile);
-    x.reserve(size_t(2)*width*nr*tile); result.reserve(2*nc*ao*ao);
+    x.reserve(size_t(2)*width*nr*tile);
+    constexpr int parts = 16;
+    const int outputs = 2 * nc * ao * ao;
+    // Full C256 panels on a 2x2 grid give the same 1664x26x25376 closure as single-rank C128.
+    const bool split_k = n == 256 && grid.nrows() == 2 && grid.ncols() == 2 &&
+                         width == 32 && supports_ct_pretranspose();
+    result.reserve(size_t(outputs) * (split_k ? parts : 1));
     const dim3 threads(32,8);
     for (int begin=0; begin<n; begin+=width) {
         const int count=std::min(width,n-begin), k=count*ao*aux;
@@ -177,10 +183,18 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
             blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::transpose,gpu::no_transpose,
                 aux,ao*count*ao,aux,&one,w+a*nc*aux*aux,aux,aux*aux,c.ptr(),aux,ao*k,
                 &zero,wc.ptr(),aux,ao*k,nc));
-            blas(GPU_BLAS(Dgemm)(engine.handle,gpu::transpose,gpu::no_transpose,m,2*ao,k,
-                &one,wc.ptr(),k,x.ptr()+a*2*ao*k,k,&zero,result.ptr(),m));
-            const int outputs=2*nc*ao*ao;
-            add_term22_panel<<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,a,nc);
+            const double *signed_x = x.ptr() + size_t(a) * 2 * ao * k;
+            if (split_k) {
+                const int chunk = k / parts;
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
+                    m, 2*ao, chunk, &one, wc.ptr(), k, chunk, signed_x, k, chunk,
+                    &zero, result.ptr(), m, outputs, parts));
+                add_term22_panel<parts><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,a,nc);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle,gpu::transpose,gpu::no_transpose,m,2*ao,k,
+                    &one,wc.ptr(),k,signed_x,k,&zero,result.ptr(),m));
+                add_term22_panel<1><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,a,nc);
+            }
             check(GPU_RUNTIME(GetLastError)());
         }
     }
