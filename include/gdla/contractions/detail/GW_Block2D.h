@@ -291,6 +291,18 @@ inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
 
 #if DDLA_HAS_GPU
 namespace detail {
+inline void drop_zero_sigma_blocks(Map& sigma) {
+    // Match to_pairs() at the public result boundary when a whole
+    // orbital block cancels. Input and intermediate blocks stay dense.
+    for (auto it = sigma.begin(); it != sigma.end();) {
+        const auto& t = it->second;
+        if (std::none_of(t.ptr(), t.ptr() + t.shape.get_shape_all(), [](double x) { return x != 0.0; }))
+            it = sigma.erase(it);
+        else
+            ++it;
+    }
+}
+
 inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
                                const BasisAxes& axes, const Layout& layout,
                                const Map& c, const Map& w, const Map& g, Map& sigma,
@@ -299,15 +311,7 @@ inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& a
                                [[maybe_unused]] Pair2D::DenseFixedCache* coefficients = nullptr) {
 #if GDLA_HAS_ATOM_PAIR_KERNELS
     if (Pair2D::try_contract_dense_fixed_device(grid, ao, aux, c, w, g, sigma, workspace.queue(), coefficients)) {
-        // Match to_pairs() at the public result boundary when a whole
-        // orbital block cancels. Input and intermediate blocks stay dense.
-        for (auto it = sigma.begin(); it != sigma.end();) {
-            const auto& t = it->second;
-            if (std::none_of(t.ptr(), t.ptr() + t.shape.get_shape_all(), [](double x) { return x != 0.0; }))
-                it = sigma.erase(it);
-            else
-                ++it;
-        }
+        drop_zero_sigma_blocks(sigma);
         return;
     }
 #endif

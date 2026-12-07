@@ -12,6 +12,21 @@ if(BUILD_TESTING)
             gdla_add_la_test(public_dense_fixed gpu ${np})
         endif()
     endforeach()
+    if(GDLA_TEST_GPU)
+        # Three atoms with two J entries per panel exercises accumulation of the last panel.
+        add_test(NAME dense_pair_gemm_gpu_1
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(dense_pair_gemm_gpu_1 PROPERTIES TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_H11_DENSE=1;GDLA_TERM22_DENSE=1;GDLA_TERM22_J_PANEL=2")
+        add_test(NAME mpi_dense_pair_gpu_4
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-pair)
+        set_tests_properties(mpi_dense_pair_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+    endif()
     set(cache_test_backends cpu)
     if(GDLA_TEST_GPU)
         list(APPEND cache_test_backends gpu)

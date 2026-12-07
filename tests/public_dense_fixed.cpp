@@ -108,7 +108,7 @@ void check_lifecycle(GW& actual, GW& baseline, const Basis& ao, const Positions&
     calculate("reset", "other");
 }
 
-void check_case(const std::string& name, bool gpu, int rank, int ranks) {
+void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi_pair = false) {
     const bool mixed = name == "mixed";
     const bool zero = name == "zero_result";
     const Basis ao{{2,13},{7,mixed ? 4u : 13u},{11,13}};
@@ -143,12 +143,16 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks) {
     GW baseline, actual;
     baseline.use_atom_pairs(ao,aux);
     baseline.set_parallel(MPI_COMM_SELF,positions,lattice,{1,1,1});
-    baseline.set_Cs(c,0,fields[0]); baseline.set_Ws(w,0,fields[1]); baseline.set_Gs(g,0,fields[2]);
+    // The atom-pair setter may alias its input; both signed references must
+    // keep the original C when the caller mutates the dense solver's input below.
+    baseline.set_Cs(scaled(c, 1.0),0,fields[0]);
+    baseline.set_Ws(w,0,fields[1]); baseline.set_Gs(g,0,fields[2]);
 
-    actual.use_dense_blocks(ao,aux,64);
+    if (mpi_pair) actual.use_atom_pairs(ao,aux);
+    else actual.use_dense_blocks(ao,aux,64);
     actual.use_gpu(gpu);
     actual.set_parallel(MPI_COMM_WORLD,positions,lattice,{1,1,1});
-    if (!actual.uses_dense_blocks()) throw std::runtime_error("Missing public dense layout");
+    if (actual.uses_dense_blocks() == mpi_pair) throw std::runtime_error("Wrong public GW layout");
     const Native empty;
     actual.set_Cs(rank==0 ? c : empty,0,fields[0]);
     actual.set_Ws(rank==0 ? w : empty,0,fields[1]);
@@ -160,11 +164,45 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks) {
     baseline.cal_Sigmas(fields);
     // The dense setter takes a snapshot. Caller-side mutations after the
     // reference run must not affect the stored coefficients.
-    c.begin()->second.begin()->second.ptr()[0] += 1;
+    if (!mpi_pair) c.begin()->second.begin()->second.ptr()[0] += 1;
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_CASE %s\n",name.c_str());
-    actual.cal_Sigmas(fields);
-
-    compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks, zero);
+    if (!mpi_pair || mixed) {
+        actual.cal_Sigmas(fields);
+        compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks, zero);
+    }
+    // The second signed Green's function has independent orbital and atom dependence.
+    Native other;
+    for (const auto& [a, row] : g) for (const auto& [key, tensor] : row) {
+        auto next = tensor.copy();
+        for (size_t k = 0; k < next.shape.get_shape_all(); ++k)
+            next.ptr()[k] = zero ? -tensor.ptr()[k] : 0.002 * (int((k * 7 + 3*a + key.first) % 29) - 14);
+        other[a][key] = std::move(next);
+    }
+    actual.set_Gs(rank == 0 ? other : empty, 0, "other");
+    baseline.set_Gs(other, 0, "other");
+    const auto sentinel = actual.Sigmas;
+    std::array<Native,2> paired{sentinel, sentinel};
+    const bool ran = actual.try_cal_Sigmas_pair(fields[0], fields[1], {fields[2],"other"}, paired);
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+    const bool expected = gpu && !mixed && (mpi_pair || (ranks == 1 && name != "sparse"));
+#else
+    const bool expected = false;
+#endif
+    if (ran != expected) throw std::runtime_error("Wrong signed-pair dispatch for " + name);
+    compare_output(ao, paired[0], baseline.Sigmas, rank, ranks, zero);
+    if (ran) baseline.cal_Sigmas({fields[0],fields[1],"other"});
+    compare_output(ao, paired[1], baseline.Sigmas, rank, ranks, zero);
+    if (ran && name == "full") {
+        other.begin()->second.erase(other.begin()->second.begin());
+        actual.set_Gs(rank == 0 ? other : empty, 0, "other");
+        const bool ran_sparse = actual.try_cal_Sigmas_pair(fields[0], fields[1], {fields[2],"other"}, paired);
+        if (ran_sparse != mpi_pair) throw std::runtime_error("Wrong paired dispatch for incomplete second G");
+        if (ran_sparse) {
+            baseline.set_Gs(other, 0, "other");
+            baseline.cal_Sigmas({fields[0],fields[1],"other"});
+        }
+        compare_output(ao, paired[1], baseline.Sigmas, rank, ranks);
+    }
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_OK %s\n",name.c_str());
 }
 } // namespace
@@ -175,15 +213,16 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
-        bool gpu = false, lifecycle = false;
+        bool gpu = false, lifecycle = false, mpi_pair = false;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string flag = argv[arg];
             if (flag == "--gpu") gpu = true;
             else if (flag == "--cache-lifecycle") lifecycle = true;
+            else if (flag == "--mpi-dense-pair") mpi_pair = true;
             else throw std::invalid_argument("Unknown test argument " + flag);
         }
         if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
-        else for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks);
+        else for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks,mpi_pair);
     } catch (const std::exception& e) {
         std::fprintf(stderr,"rank %d: %s\n",rank,e.what());
         MPI_Abort(MPI_COMM_WORLD,1);

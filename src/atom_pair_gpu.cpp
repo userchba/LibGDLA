@@ -47,6 +47,15 @@ template <class T> class Buffer {
             (void)GPU_RUNTIME(Free)(p_);
     }
     T *ptr() const { return p_; }
+    void swap(Buffer &other) noexcept {
+        std::swap(p_, other.p_);
+        std::swap(capacity_, other.capacity_);
+    }
+    void release() {
+        if (p_) check(GPU_RUNTIME(Free)(p_));
+        p_ = nullptr;
+        capacity_ = 0;
+    }
     void reserve(size_t n) {
         if (n <= capacity_)
             return;
@@ -628,6 +637,8 @@ struct WeightedCell {
     const double *left, *right, *w;
     double *out;
     size_t words;
+    const double *other_g = nullptr;
+    double *other_h = nullptr;
 };
 // The left/right scratch belongs to one bounded block of cells. A single
 // large physical cell is allowed even when it exceeds the staging target.
@@ -664,6 +675,8 @@ class WeightedBatch {
                 // H_11 contribution: tmp[p,i,v] = C[u,p,i]^T W[u,v].
                 first.add(true, false, e.p * e.q, e.v, e.u, e.left, e.w, tmp);
                 second.add(true, false, e.q * e.v, e.s, e.p, tmp, e.right, e.out);
+                if (e.other_g)
+                    second.add(true, false, e.q * e.v, e.s, e.p, tmp, e.other_g, e.other_h);
             } else if (kind_ == Weight::RightPartner) {
                 first.add(true, false, e.v, e.p * e.s, e.u, e.w, e.left, tmp);
                 perms.push_back({tmp, e.out, e.v, e.p, e.s, false});
@@ -702,40 +715,43 @@ void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map
     }
 }
 
-void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const CoefficientPanels &reversed_c,
-                const Map &w, const Map &g,
-                const Panel &weight, const Field &x, Field &result, Field &h, Engine &engine) {
+void weighted_right(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel &weight,
+                    const Field &x, Field &h, Engine &engine) {
+    WeightedBatch batch(engine, Weight::RightPartner);
+    cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
+        if (!x.at(id) || !weight.at(id)) return;
+        const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
+        batch.push({u, v, p, s, 0, x.at(id), nullptr, weight.at(id), h.output(id), size_t(v) * p * s});
+    });
+    batch.flush();
+}
+
+size_t add_h11(const Grid &grid, const Sizes &ao, const Sizes &aux, const CoefficientPanels &reversed_c,
+               const Map &w, const Map &g, const Panel &weight, Field &h, Engine &engine,
+               const Map *other_g = nullptr, Field *other_h = nullptr) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
-    {
-        WeightedBatch batch(engine, Weight::RightPartner);
-        cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
-            if (!x.at(id) || !weight.at(id))
-                return;
-            int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
-            batch.push({u, v, p, s, 0, x.at(id), nullptr, weight.at(id), h.output(id), size_t(v) * p * s});
+    size_t products = 0;
+    Panel cp, wp, gp, second_gp;
+#ifdef GDLA_ENABLE_RCCL
+    wp.resident_weights = &weight;
+#endif
+    for (int a : grid.atoms()) {
+        cp.share(grid, reversed_c, a, Scope::Row);
+        wp.share(grid, w, a, Scope::Column);
+        gp.share(grid, g, a, Scope::Column);
+        if (other_g) second_gp.share(grid, *other_g, a, Scope::Column);
+        WeightedBatch batch(engine, Weight::LeftPartner);
+        const int u = aux.at(a), p = ao.at(a);
+        cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
+            if (!cp.at(x) || !wp.at(y) || !gp.at(y)) return;
+            const int v = cols[y].auxiliaries, s = cols[y].orbitals, q = rows[x].orbitals;
+            batch.push({u, v, p, s, q, cp.at(x), gp.at(y), wp.at(y), h.output(id), size_t(p) * q * v,
+                        other_g ? second_gp.at(y) : nullptr, other_h ? other_h->output(id) : nullptr});
+            ++products;
         });
         batch.flush();
     }
-    {
-        Panel cp, wp, gp;
-#ifdef GDLA_ENABLE_RCCL
-        wp.resident_weights = &weight;
-#endif
-        for (int a : grid.atoms()) {
-            cp.share(grid, reversed_c, a, Scope::Row);
-            wp.share(grid, w, a, Scope::Column);
-            gp.share(grid, g, a, Scope::Column);
-            WeightedBatch batch(engine, Weight::LeftPartner);
-            const int u = aux.at(a), p = ao.at(a);
-            cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
-                if (!cp.at(x) || !wp.at(y) || !gp.at(y))
-                    return;
-                int v = cols[y].auxiliaries, s = cols[y].orbitals, q = rows[x].orbitals;
-                batch.push({u, v, p, s, q, cp.at(x), gp.at(y), wp.at(y), h.output(id), size_t(p) * q * v});
-            });
-            batch.flush();
-        }
-    }
+    return products;
 }
 template <class Input>
 void weighted_y(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel &weight, const Input &input,
@@ -783,7 +799,7 @@ int dense22_panel(const Grid &grid, const Sizes &ao, const Sizes &aux,
 
 // Tile source/target offsets for [A,B,row,col] versus [(A,row),(B,col)].
 // The C128 guard keeps both products and linear indices within signed int.
-template<bool ToDense>
+template<bool ToDense, bool ReverseAtomKeys = false>
 __global__ void rearrange_atom_tiles(const double *src, double *dst, int n, int rows, int cols,
                                      int leading_dimension) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -791,7 +807,9 @@ __global__ void rearrange_atom_tiles(const double *src, double *dst, int n, int 
     const int col = index % cols;
     const int row = index / cols % rows;
     const int tile = index / (cols*rows);
-    const int dense = (tile / n * rows + row) * leading_dimension + (tile % n) * cols + col;
+    const int a = ReverseAtomKeys ? tile % n : tile / n;
+    const int b = ReverseAtomKeys ? tile / n : tile % n;
+    const int dense = (a * rows + row) * leading_dimension + b * cols + col;
     if constexpr (ToDense) dst[dense] = src[index];
     else dst[index] = src[dense];
 }
@@ -802,50 +820,415 @@ double *full_output(const Grid &grid, Field &field) {
     return field.output(0);
 }
 
-void dense_x(const Grid &grid, const Map &g, const Panel &c_tiles, Field &x, Engine &engine,
-             ddla::DdlaHandle_t queue) {
+template<bool ToDense, bool ReverseAtomKeys = false>
+void convert_tiles(const double *src, double *dst, int n, int rows, int cols, int ld, dense22::Stream stream) {
+    const int count = n * n * rows * cols;
+    rearrange_atom_tiles<ToDense, ReverseAtomKeys><<<(count + 255) / 256, 256, 0, stream>>>(
+        src, dst, n, rows, cols, ld);
+    check(GPU_RUNTIME(GetLastError)());
+}
+
+// Pack the left HC or C^T T operand directly in [K, local atom, orbital]
+// order. Threads read consecutive entries of each native AO × fused tile
+// (fused × AO for C^T T), then write four neighboring atoms together.
+template <bool transposed_tile, bool panel_major>
+__device__ __forceinline__ void pack_closure_tile(const double *source, double *packed, int atoms, int ld) {
+    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+    constexpr int atom_group = 4, chunk = 32, rows = atom_group * ao;
+    __shared__ double slab[rows][chunk + 1];
+    const int first_k = blockIdx.x * chunk, first_atom = blockIdx.y * atom_group;
+    const int panel_atom = blockIdx.z;
+    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
+        const int atom = i / (ao * chunk), entry = i % (ao * chunk);
+        const int orbital = transposed_tile ? entry % ao : entry / chunk;
+        const int k = transposed_tile ? entry / ao : entry % chunk;
+        if (first_atom + atom < atoms && first_k + k < fused) {
+            // MPI strips arrive panel-first. A local H field has the two atom axes reversed.
+            const size_t tile_index = panel_major
+                ? size_t(panel_atom) * atoms + first_atom + atom
+                : size_t(first_atom + atom) * atoms + panel_atom;
+            const auto *tile = source + tile_index * ao * fused;
+            slab[atom * ao + orbital][k] = tile[transposed_tile
+                ? (first_k + k) * ao + orbital : orbital * fused + first_k + k];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < rows * chunk; i += blockDim.x) {
+        const int k = i / rows, row = i % rows;
+        if (first_atom * ao + row < atoms * ao && first_k + k < fused) {
+            const size_t column = size_t(panel_atom) * fused + first_k + k;
+            const size_t offset = panel_major ? (column * atoms + first_atom) * ao : column * ld + first_atom * ao;
+            packed[offset + row] = slab[row][k];
+        }
+    }
+}
+
+__global__ void pack_dense_hc(const double *h, double *packed, int atoms, int ld) {
+    pack_closure_tile<false, false>(h, packed, atoms, ld);
+}
+
+// Experimental dense X for the atom-pair route without a public dense/fixed queue.
+void dense_x(const Grid &grid, const Map &g, const Panel &c_tiles, Field &x, Engine &engine) {
     const int n = static_cast<int>(grid.atoms().size()), ao = dense22::ao, compound = ao * dense22::aux;
     const int orbitals = n*ao, fused = n*compound;
     const int g_words = orbitals*orbitals, c_words = fused*orbitals;
     Panel g_tiles;
     g_tiles.set(local_weights(grid, g));
-    auto pack = [&](double *ct, int ldc, double *gt, int ldg, dense22::Stream stream) {
-        rearrange_atom_tiles<true><<<(c_words+255)/256,256,0,stream>>>(c_tiles.base, ct, n, compound, ao, ldc);
-        check(GPU_RUNTIME(GetLastError)());
-        rearrange_atom_tiles<true><<<(g_words+255)/256,256,0,stream>>>(g_tiles.base, gt, n, ao, ao, ldg);
-        check(GPU_RUNTIME(GetLastError)());
-    };
-    auto unpack = [&](const double *xt, int ldx, dense22::Stream stream) {
-        rearrange_atom_tiles<false><<<(c_words+255)/256,256,0,stream>>>(xt, full_output(grid, x), n, compound, ao, ldx);
-        check(GPU_RUNTIME(GetLastError)());
-    };
-    // Row-major X = C G is column-major X^T = G^T C^T. The fixed axes
-    // preserve physical atom order while keeping q contiguous for the pack.
-    if (queue) {
-        const auto orbital_axis = gdla::Axis::fixed(orbitals, ao, grid.atoms());
-        const auto fused_axis = gdla::Axis::fixed(fused, compound, grid.atoms());
-        gdla::Matrix<double> ct(queue, Storage::Dense, Partition::Fixed, orbital_axis, fused_axis);
-        gdla::Matrix<double> gt(queue, Storage::Dense, Partition::Fixed, orbital_axis, orbital_axis);
-        gdla::Matrix<double> xt(queue, Storage::Dense, Partition::Fixed, orbital_axis, fused_axis);
-        const auto stream = static_cast<dense22::Stream>(ddla::ddlaGetStream(queue));
-        // Panel uploads and the destination Field use the runtime default stream.
-        if (stream) check(GPU_RUNTIME(StreamSynchronize)(nullptr));
-        pack(ct.dense_data(), ct.leading_dimension(), gt.dense_data(), gt.leading_dimension(), stream);
-        gdla::pgemm('N', 'N', 1.0, gt, ct, 0.0, xt);
-        unpack(xt.dense_data(), xt.leading_dimension(), stream);
-        if (stream) ddla::DDLA_CHECK(ddla::ddlaSynchronize(queue));
-        return;
-    }
     Buffer<double> ct, gt, xt;
     ct.reserve(c_words);
     gt.reserve(g_words);
     xt.reserve(c_words);
-    pack(ct.ptr(), orbitals, gt.ptr(), orbitals, nullptr);
+    convert_tiles<true>(c_tiles.base, ct.ptr(), n, compound, ao, orbitals, nullptr);
+    convert_tiles<true>(g_tiles.base, gt.ptr(), n, ao, ao, orbitals, nullptr);
     const double one = 1.0, zero = 0.0;
     blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose, orbitals, fused, orbitals,
                          &one, gt.ptr(), orbitals, ct.ptr(), orbitals, &zero, xt.ptr(), orbitals));
-    unpack(xt.ptr(), orbitals, nullptr);
+    convert_tiles<false>(xt.ptr(), full_output(grid, x), n, compound, ao, orbitals, nullptr);
 }
+
+// Dense transposes are column-major GDLA matrices. Keep C^T and G^T across
+// the four contractions, allocating one rectangular work matrix per product.
+class DenseProducts {
+    using Matrix = gdla::Matrix<double>;
+    static constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+    const Grid &grid_;
+    ddla::DdlaHandle_t queue_;
+    dense22::Stream stream_;
+    const int n_;
+    const gdla::Axis orbital_axis_, fused_axis_;
+    std::shared_ptr<Matrix> ct_;
+    Matrix gt_, sigma_;
+
+    void wait_for_fields() const {
+        if (stream_) check(GPU_RUNTIME(StreamSynchronize)(nullptr));
+    }
+    void finish_field() const {
+        if (stream_) ddla::DDLA_CHECK(ddla::ddlaSynchronize(queue_));
+    }
+
+  public:
+    DenseProducts(const Grid &grid, ddla::DdlaHandle_t queue, const Panel &c, const Map &g,
+                  const DenseProducts *same_c = nullptr)
+        : grid_(grid), queue_(queue), stream_(static_cast<dense22::Stream>(ddla::ddlaGetStream(queue))),
+          n_(static_cast<int>(grid.atoms().size())),
+          orbital_axis_(gdla::Axis::fixed(n_ * ao, ao, grid.atoms())),
+          fused_axis_(gdla::Axis::fixed(n_ * fused, fused, grid.atoms())),
+          ct_(same_c ? same_c->ct_ :
+              std::make_shared<Matrix>(queue, Storage::Dense, Partition::Fixed, orbital_axis_, fused_axis_)),
+          gt_(queue, Storage::Dense, Partition::Fixed, orbital_axis_, orbital_axis_),
+          sigma_(queue, Storage::Dense, Partition::Fixed, orbital_axis_, orbital_axis_) {
+        Panel g_tiles;
+        g_tiles.set(local_weights(grid_, g));
+        wait_for_fields();
+        if (!same_c)
+            convert_tiles<true>(c.base, ct_->dense_data(), n_, fused, ao, ct_->leading_dimension(), stream_);
+        convert_tiles<true>(g_tiles.base, gt_.dense_data(), n_, ao, ao, gt_.leading_dimension(), stream_);
+        finish_field(); // g_tiles is released on the default stream.
+    }
+
+    const Matrix &green_transpose() const { return gt_; }
+
+    void green_product(Product kind, Field &field) const {
+        const bool y = kind == Product::Y;
+        Matrix result(queue_, Storage::Dense, Partition::Fixed, orbital_axis_, fused_axis_);
+        wait_for_fields();
+        // X[A,B,u,p,j] = (C G)[Aup,Bj]; Y[A,B,v,q,i] = (C G^T)[Bvq,Ai].
+        gdla::pgemm(y ? 'T' : 'N', 'N', 1.0, gt_, *ct_, 0.0, result);
+        double *tiles = full_output(grid_, field);
+        if (y)
+            convert_tiles<false, true>(result.dense_data(), tiles, n_, fused, ao, result.leading_dimension(), stream_);
+        else
+            convert_tiles<false>(result.dense_data(), tiles, n_, fused, ao, result.leading_dimension(), stream_);
+        finish_field();
+    }
+
+    void add_hc(const Field &h, const Field &out) {
+        const bool pack_nt = n_ >= 32 && supports_ct_pretranspose();
+        Matrix packed_h(queue_, Storage::Dense, Partition::Fixed,
+                        pack_nt ? orbital_axis_ : fused_axis_, pack_nt ? fused_axis_ : orbital_axis_);
+        wait_for_fields();
+        if (pack_nt) {
+            const dim3 blocks((fused + 31) / 32, (n_ + 3) / 4, n_);
+            pack_dense_hc<<<blocks, 256, 0, stream_>>>(h.at(0), packed_h.dense_data(), n_,
+                                                       packed_h.leading_dimension());
+            check(GPU_RUNTIME(GetLastError)());
+        } else {
+            convert_tiles<true>(h.at(0), packed_h.dense_data(), n_, ao, fused, packed_h.leading_dimension(), stream_);
+        }
+        convert_tiles<true>(out.at(0), sigma_.dense_data(), n_, ao, ao, sigma_.leading_dimension(), stream_);
+        // H[A,K,p,v,s] * C[K,B,v,s,q] adds to the existing term 22.
+        gdla::pgemm('N', pack_nt ? 'T' : 'N', 1.0, *ct_, packed_h, 1.0, sigma_);
+        finish_field();
+    }
+
+    void add_ct(const Field &t, Field &out) {
+        Matrix tt(queue_, Storage::Dense, Partition::Fixed, orbital_axis_, fused_axis_);
+        wait_for_fields();
+        convert_tiles<true>(t.at(0), tt.dense_data(), n_, fused, ao, tt.leading_dimension(), stream_);
+        // C[K,A,u,p,i]^T * T[K,B,u,p,j] closes the last term.
+        gdla::pgemm('N', 'T', 1.0, tt, *ct_, 1.0, sigma_);
+        convert_tiles<false>(sigma_.dense_data(), full_output(grid_, out), n_, ao, ao, sigma_.leading_dimension(), stream_);
+        finish_field();
+    }
+};
+
+// Fold C[A,I,u,p,i] into [A,p,u,I,i] once for the whole B sweep.
+__global__ void pack_h11_c(const double *tiles, double *packed, int n, int first_i, int count) {
+    constexpr int ao = dense22::ao, aux = dense22::aux;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * count * dense22::tile) return;
+    const int i = idx % ao, partner = idx / ao % count;
+    const int u = idx / (ao * count) % aux, p = idx / (ao * count * aux) % ao;
+    const int a = idx / (count * dense22::tile);
+    packed[idx] = tiles[(((a * n + first_i + partner) * aux + u) * ao + p) * ao + i];
+}
+
+// For each B, pack the two signed G fields together. Their 26 orbitals
+// form columns in the original layout and rows in the transposed layout.
+template<bool transposed = false>
+__global__ void pack_h11_g(const double *g0, const double *g1, double *packed, int n, int ld) {
+    constexpr int ao = dense22::ao;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int k = n * ao;
+    if (idx >= n * 2 * ao * k) return;
+    const int b = idx / (2 * ao * k), column = idx / k % (2 * ao);
+    const int row = idx % k;
+    const int dst = transposed ? (b * k + row) * (2 * ao) + column : idx;
+    packed[dst] = (column < ao ? g0 : g1)[row * ld + b * ao + column % ao];
+}
+
+// Scatter H11 to the two already-initialized H21 fields. Each output
+// element has exactly one writer; all A and p were reduced by the GEMM.
+template<bool transposed = false>
+__global__ void add_h11_panel(const double *result, double *h0, double *h1,
+                              int n, int b, int first_i, int count) {
+    constexpr int ao = dense22::ao, aux = dense22::aux;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 2 * count * dense22::tile) return;
+    const int s = idx % ao, v = idx / ao % aux, i = idx / (ao * aux) % ao;
+    const int partner = idx / dense22::tile % count, sign = idx / (count * dense22::tile);
+    const int row = (v * count + partner) * ao + i, col = sign * ao + s;
+    const int src = transposed ? row * (2 * ao) + col
+                               : (((col * aux + v) * count + partner) * ao + i);
+    const int slot = (first_i + partner) * n + b;
+    (sign ? h1 : h0)[slot * dense22::tile + (i * aux + v) * ao + s] += result[src];
+}
+
+size_t dense_h11_pair(const Grid &grid, const double *c, const double *w, const DenseProducts &d0,
+                      const DenseProducts &d1, Field &h0, Field &h1, Engine &engine, bool audit) {
+    constexpr int ao = dense22::ao, aux = dense22::aux, tile = dense22::tile;
+    const int n = static_cast<int>(grid.atoms().size()), k = n * ao;
+    dense22::Stream stream;
+    blas(GPU_BLAS(GetStream)(engine.handle, &stream));
+    Buffer<double> greens, packed_c, weighted, result;
+    const int g_words = n * n * 2 * ao * ao;
+    greens.reserve(g_words);
+
+    // Only one B slice of C^T W is live. Reduce the I panel if the complete
+    // slice and the packed C would consume more than half of free memory.
+    size_t free_bytes, total_bytes;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
+    const size_t bytes_per_i = size_t(2) * (n + 1) * tile * sizeof(double);
+    const int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_i, 1, n));
+    // Pack both signs of G once in the layout used by the closure below.
+    const bool transposed = n == 128 && width == n && supports_ct_pretranspose();
+    const auto *g0 = d0.green_transpose().dense_data();
+    const auto *g1 = d1.green_transpose().dense_data();
+    const int ld = d0.green_transpose().leading_dimension();
+    if (transposed)
+        pack_h11_g<true><<<(g_words+255)/256,256,0,stream>>>(g0, g1, greens.ptr(), n, ld);
+    else
+        pack_h11_g<false><<<(g_words+255)/256,256,0,stream>>>(g0, g1, greens.ptr(), n, ld);
+    check(GPU_RUNTIME(GetLastError)());
+    packed_c.reserve(size_t(n) * width * tile);
+    weighted.reserve(size_t(n) * width * tile);
+    result.reserve(size_t(2) * width * tile);
+    const double one = 1.0, zero = 0.0;
+    double *out0 = full_output(grid, h0), *out1 = full_output(grid, h1);
+    for (int first_i = 0; first_i < n; first_i += width) {
+        const int count = std::min(width, n - first_i);
+        const int rows = count * ao, m = rows * aux;
+        const int words = n * count * tile;
+        pack_h11_c<<<(words+255)/256,256,0,stream>>>(c, packed_c.ptr(), n, first_i, count);
+        check(GPU_RUNTIME(GetLastError)());
+        for (int b = 0; b < n; ++b) {
+            // Each (A,p) writes [v,I,i]. Consequently the whole result is
+            // already column-major T[(v,I,i),(A,p)], with no T permutation.
+            for (int p = 0; p < ao; ++p) {
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::no_transpose, gpu::transpose,
+                    rows, aux, aux, &one, packed_c.ptr()+p*m, rows, ao*m,
+                    w+b*aux*aux, aux, n*aux*aux, &zero, weighted.ptr()+p*m, rows, ao*m, n));
+            }
+            const double *gb = greens.ptr() + b*2*ao*k;
+            const int blocks = (2*count*tile+255)/256;
+            if (transposed) {
+                // G^T weighted^T has 26 rows. Scatter its transposed output directly.
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::transpose,
+                    2*ao, m, k, &one, gb, 2*ao, weighted.ptr(), m, &zero, result.ptr(), 2*ao));
+                add_h11_panel<true><<<blocks,256,0,stream>>>(result.ptr(), out0, out1, n, b, first_i, count);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+                    m, 2*ao, k, &one, weighted.ptr(), m, gb, k, &zero, result.ptr(), m));
+                add_h11_panel<false><<<blocks,256,0,stream>>>(result.ptr(), out0, out1, n, b, first_i, count);
+            }
+            check(GPU_RUNTIME(GetLastError)());
+        }
+    }
+    if (audit)
+        std::fprintf(stderr, "GDLA_H11_DENSE n=%d i_panel=%d gemms=%d\n",
+                     n, width, n * ((n + width - 1) / width));
+    return size_t(n) * n * n;
+}
+
+// Repack [center,J,v,s,q] into [center,s,J,q,v]. A whole (J,q,v) slice
+// can then be treated as the K dimension of one ordinary GEMM.
+__global__ void pack_term22_panel(const double *source, double *dest, int n, int first_j, int count) {
+    constexpr int ao = dense22::ao, aux = dense22::aux, tile = dense22::tile;
+    __shared__ double block[32][33];
+    const int center = blockIdx.z / count, j = blockIdx.z % count;
+    const int sq0 = blockIdx.x * 32, v0 = blockIdx.y * 32;
+    const double *input = source + (center * n + first_j + j) * tile;
+    const int sq = sq0 + threadIdx.x;
+    for (int r = threadIdx.y; r < 32; r += blockDim.y)
+        if (v0 + r < aux && sq < ao * ao)
+            block[r][threadIdx.x] = input[(v0 + r) * ao * ao + sq];
+    __syncthreads();
+    const int v = v0 + threadIdx.x;
+    for (int r = threadIdx.y; r < 32; r += blockDim.y) {
+        const int orbital_pair = sq0 + r;
+        if (orbital_pair < ao * ao && v < aux) {
+            const int s = orbital_pair / ao, q = orbital_pair % ao;
+            dest[(((center * ao + s) * count + j) * ao + q) * aux + v] = block[threadIdx.x][r];
+        }
+    }
+}
+
+// result[(sign,p),(B,s)] is stored contiguously in (B,s). Several
+// J panels contribute to the same Sigma[A,B,p,s] when memory is tight.
+template<int parts = 1, bool transposed = false>
+__global__ void add_term22_panel(const double *result, double *s0, double *s1, int a, int n) {
+    constexpr int ao = dense22::ao;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 2 * n * ao * ao) return;
+    const int s = idx % ao, b = idx / ao % n;
+    const int p = idx / (n * ao) % ao, sign = idx / (n * ao * ao);
+    const int offset = transposed ? (b * ao + s) * (2 * ao) + sign * ao + p : idx;
+    double value = result[offset];
+    for (int part = 1; part < parts; ++part)
+        value += result[part * (2 * n * ao * ao) + offset];
+    (sign ? s1 : s0)[((a * n + b) * ao + p) * ao + s] += value;
+}
+
+constexpr int term22_nn_parts = 32;
+
+// The measured interval uses the existing packed WC, with only X transposed.
+// Gate by local geometry so adding atoms or ranks does not alter ownership.
+bool use_term22_nn(bool enabled, int panel_atoms, int partners) {
+    return enabled && panel_atoms == 32 && partners >= 4 && partners <= 128;
+}
+
+__global__ void transpose_term22_x(const double *source, double *out, int k) {
+    constexpr int channels = 2 * dense22::ao;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k * channels) out[(i % k) * channels + i / k] = source[i];
+}
+
+void term22_nn_product(Engine &engine, const double *wc, const double *x, int orbitals, int k,
+                       dense22::Stream stream, Buffer<double> &packed_x, Buffer<double> &partials) {
+    constexpr int channels = 2 * dense22::ao;
+    const int xwords = k * channels, outputs = orbitals * channels, chunk = k / term22_nn_parts;
+    const double one = 1.0, zero = 0.0;
+    packed_x.reserve(xwords);
+    partials.reserve(size_t(outputs) * term22_nn_parts);
+    transpose_term22_x<<<(xwords+255)/256,256,0,stream>>>(x,packed_x.ptr(),k);
+    check(GPU_RUNTIME(GetLastError)());
+    blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+        channels, orbitals, chunk, &one, packed_x.ptr(), channels, channels*chunk,
+        wc, k, chunk, &zero, partials.ptr(), channels, outputs, term22_nn_parts));
+}
+
+void dense_term22_pair(const Grid &grid, const double *c, const double *w,
+                       const Field &x0, const Field &x1, Field &s0, Field &s1, Engine &engine, bool audit) {
+    constexpr int ao = dense22::ao, aux = dense22::aux, tile = dense22::tile;
+    const int n = static_cast<int>(grid.atoms().size()), orbitals = n * ao;
+    dense22::Stream stream;
+    blas(GPU_BLAS(GetStream)(engine.handle, &stream));
+    size_t free_bytes, total_bytes;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
+    const size_t bytes_per_j = size_t(2) * (n + 1) * tile * sizeof(double);
+    int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_j, 1, n));
+    const bool tune_panel = n == 128 && supports_ct_pretranspose();
+    if (const char *value = std::getenv("GDLA_TERM22_J_PANEL")) {
+        char *end = nullptr;
+        const long requested = std::strtol(value, &end, 10);
+        if (end == value || *end || requested <= 0 || requested > 128)
+            throw std::invalid_argument("GDLA_TERM22_J_PANEL must be in [1,128]");
+        width = std::min(width, static_cast<int>(requested));
+    } else if (tune_panel) {
+        // The 32-atom panel outperformed the full-width reduction for C128 on gfx906.
+        width = std::min(width, 32);
+    }
+    Buffer<double> packed_c, weighted, xs, result, transposed_x;
+    const bool allow_nn = supports_ct_pretranspose() && !experiment_flag("GDLA_TERM22_DISABLE_NN");
+    bool ran_nn = false;
+    packed_c.reserve(size_t(n) * width * tile);
+    weighted.reserve(size_t(n) * width * tile);
+    xs.reserve(size_t(2) * width * tile);
+    constexpr int parts = 16;
+    const bool split_k = tune_panel && width == 32;
+    const int outputs = 2 * n * ao * ao;
+    const int reserved_parts = use_term22_nn(allow_nn,width,n) ? term22_nn_parts : (split_k ? parts : 1);
+    result.reserve(size_t(outputs) * reserved_parts);
+    const double one = 1.0, zero = 0.0;
+    double *out0 = full_output(grid, s0), *out1 = full_output(grid, s1);
+    const double *x[] = {x0.at(0), x1.at(0)};
+    const dim3 threads(32, 8);
+    for (int first_j = 0; first_j < n; first_j += width) {
+        const int count = std::min(width, n - first_j), k = count * ao * aux;
+        const dim3 c_blocks((ao * ao + 31) / 32, (aux + 31) / 32, n * count);
+        const dim3 x_blocks(c_blocks.x, c_blocks.y, count);
+        pack_term22_panel<<<c_blocks,threads,0,stream>>>(c, packed_c.ptr(), n, first_j, count);
+        check(GPU_RUNTIME(GetLastError)());
+        for (int a = 0; a < n; ++a) {
+            // Raw W[A,B,u,v] is column-major [v,u] and must be transposed.
+            // This writes R[B,s,J,q,u]; its (J,q,u) triple is already contiguous.
+            blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
+                aux, ao * count * ao, aux, &one, w + a*n*aux*aux, aux, aux*aux,
+                packed_c.ptr(), aux, ao*k, &zero, weighted.ptr(), aux, ao*k, n));
+            for (int sign = 0; sign < 2; ++sign) {
+                pack_term22_panel<<<x_blocks,threads,0,stream>>>(
+                    x[sign] + a*n*tile, xs.ptr() + sign*ao*k, n, first_j, count);
+                check(GPU_RUNTIME(GetLastError)());
+            }
+            if (use_term22_nn(allow_nn, count, n)) {
+                term22_nn_product(engine,weighted.ptr(),xs.ptr(),orbitals,k,stream,transposed_x,result);
+                add_term22_panel<term22_nn_parts,true><<<(outputs+255)/256,256,0,stream>>>(
+                    result.ptr(),out0,out1,a,n);
+                ran_nn = true;
+            } else if (split_k) {
+                // Different slices of the long (J,q,u) axis are independent
+                // until the existing scatter adds their partial sums to Sigma.
+                const int chunk = k / parts;
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
+                    orbitals, 2*ao, chunk, &one, weighted.ptr(), k, chunk, xs.ptr(), k, chunk,
+                    &zero, result.ptr(), orbitals, outputs, parts));
+                add_term22_panel<parts><<<(outputs+255)/256,256,0,stream>>>(result.ptr(), out0, out1, a, n);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::transpose, gpu::no_transpose,
+                    orbitals, 2*ao, k, &one, weighted.ptr(), k, xs.ptr(), k,
+                    &zero, result.ptr(), orbitals));
+                add_term22_panel<1><<<(outputs+255)/256,256,0,stream>>>(result.ptr(), out0, out1, a, n);
+            }
+            check(GPU_RUNTIME(GetLastError)());
+        }
+    }
+    if (audit)
+        std::fprintf(stderr, "GDLA_TERM22_DENSE n=%d j_panel=%d gemms=%d term22_nn=%d\n",
+                     n, width, n * ((n + width - 1) / width), int(ran_nn));
+}
+
+#include "detail/mpi_dense_pair.inc"
+#include "detail/mpi_dense_products.inc"
 
 void dense_both_centers(const Grid &grid, int width, const Map &reversed_c, const Panel &weight,
                         const Panel &c_tiles, const Field &x, Field &out, Engine &engine,
@@ -927,6 +1310,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
     auto *audit = queue && experiment_flag("GDLA_DENSE22_AUDIT") ? &counts : nullptr;
     const CoefficientPanels forward{c, device_c, false, audit}, reversed{reversed_c, device_c, true, audit};
     Field out(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; });
+    std::optional<DenseProducts> dense;
     Panel weight;
     weight.set(local_weights(grid, w));
     std::vector<double>().swap(weight.host);
@@ -943,7 +1327,10 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
             const double x_ms = stage_ms(profile, [&] {
                 if (use_dense_x) {
                     if (!resident) upload_coefficients(grid, c, local_c);
-                    dense_x(grid, g, c_tiles, x, engine, queue);
+                    if (queue) {
+                        dense.emplace(grid, queue, c_tiles, g);
+                        dense->green_product(Product::X, x);
+                    } else dense_x(grid, g, c_tiles, x, engine);
                 } else multiply(grid, ao, aux, c, g, Product::X, x, engine);
             });
             const double term22_ms = stage_ms(profile, [&] {
@@ -953,23 +1340,38 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
             if (profile)
                 std::fprintf(stderr, "GDLA_DENSE22_STAGE panel=%d dense_x=%d x_ms=%.3f term22_ms=%.3f\n",
                              width, int(use_dense_x), x_ms, term22_ms);
-            weighted_x(grid, ao, aux, reversed, w, g, weight, x, out, h, engine);
+            weighted_right(grid, ao, aux, weight, x, h, engine);
+            add_h11(grid, ao, aux, reversed, w, g, weight, h, engine);
         }
-        multiply(grid, ao, aux, h, forward, Product::HC, out, engine);
+        if (dense) dense->add_hc(h, out);
+        else multiply(grid, ao, aux, h, forward, Product::HC, out, engine);
     }
     {
         Field t(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
         {
             Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
-            multiply(grid, ao, aux, g, reversed, Product::Y, y, engine);
+            if (dense) dense->green_product(Product::Y, y);
+            else multiply(grid, ao, aux, g, reversed, Product::Y, y, engine);
             weighted_y(grid, ao, aux, weight, y, t, engine);
         }
-        multiply(grid, ao, aux, reversed, t, Product::CT, out, engine);
+        if (dense) dense->add_ct(t, out);
+        else multiply(grid, ao, aux, reversed, t, Product::CT, out, engine);
     }
     auto tiles = out.download();
     sigma = detail::release(grid, tiles);
     if (audit)
         std::fprintf(stderr, "GDLA_DENSE_C_PANELS resident=%zu uploaded=%zu\n", counts.resident, counts.uploaded);
+}
+
+DenseFixedCache dense_coefficients(const Grid &grid, const Map &c, const DenseFixedCache *cache) {
+    if (cache && *cache) {
+        if (experiment_flag("GDLA_DENSE22_AUDIT")) std::fprintf(stderr, "GDLA_DENSE_C_REUSE\n");
+        return *cache;
+    }
+    auto coefficients = std::make_shared<DenseFixedCoefficients>(grid, c);
+    if (experiment_flag("GDLA_DENSE22_AUDIT"))
+        std::fprintf(stderr, "GDLA_DENSE_C_UPLOAD bytes=%zu\n", c.size() * dense22::tile * sizeof(double));
+    return coefficients;
 }
 } // namespace
 
@@ -986,6 +1388,88 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     });
 }
 
+bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                        const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                        std::array<Map,2> &sigma) {
+    const int n = static_cast<int>(grid.atoms().size());
+    int supported = grid.size() > 1 && n <= 256 &&
+                    n >= std::max(grid.nrows(),grid.ncols());
+    for (int atom : grid.atoms()) {
+        const auto p = ao.find(atom), u = aux.find(atom);
+        if (p == ao.end() || u == aux.end() || p->second != dense22::ao || u->second != dense22::aux)
+            supported = 0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&supported,1,MPI_INT,MPI_MIN,grid.comm());
+    if (!supported) return false;
+    detail::check_basis(grid,ao,aux);
+    detail::check_field(grid,c,ao,aux,'C');
+    detail::check_field(grid,w,ao,aux,'W');
+    detail::check_field(grid,g0,ao,aux,'G');
+    detail::check_field(grid,g1,ao,aux,'G');
+    run_sweep(grid,"distributed dense signed pair",[&] {
+        const int width = mpi_dense_width(grid);
+        // The C256, 2x2, J=32 geometry was benchmarked on gfx906.
+        const bool c256_gfx906 = n == 256 && grid.nrows() == 2 && grid.ncols() == 2 &&
+                                width == 32 && supports_ct_pretranspose();
+        const int cells = static_cast<int>(grid.row_atoms().size()*grid.col_atoms().size());
+        constexpr int p=dense22::ao, u=dense22::aux, tile=dense22::tile;
+#ifdef GDLA_ENABLE_RCCL
+        rccl_panels::Communicators transports(grid);
+#endif
+        Engine engine;
+        Buffer<double> coeff, reversed, weights, g[2], x[2], h[2], out[2];
+        upload_fixed_owned(grid,c,tile,coeff);
+        upload_fixed_owned(grid,reversed_coefficients(grid,c),tile,reversed);
+        upload_fixed_owned(grid,w,u*u,weights);
+        const Map *greens[2]={&g0,&g1};
+        for (int z=0; z<2; ++z) {
+            upload_fixed_owned(grid,*greens[z],p*p,g[z]);
+            x[z].reserve(size_t(cells)*tile);
+            out[z].reserve(size_t(cells)*p*p);
+            check(GPU_RUNTIME(Memset)(out[z].ptr(),0,size_t(cells)*p*p*sizeof(double)));
+            if (!c256_gfx906)
+                mpi_dense_product(grid,coeff.ptr(),g[z].ptr(),Product::X,x[z].ptr(),width,engine);
+        }
+        if (c256_gfx906) mpi_dense_x_pair(grid,coeff.ptr(),g,x,width,engine);
+        mpi_term22(grid,reversed.ptr(),weights.ptr(),x[0].ptr(),x[1].ptr(),out[0].ptr(),out[1].ptr(),width,engine);
+        for (int z=0; z<2; ++z) {
+            h[z].reserve(size_t(cells)*tile);
+            mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),true,engine);
+            x[z].release();
+        }
+        mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),
+                width,c256_gfx906,engine);
+        std::array<Map,2> completed;
+        for (int z=0; z<2; ++z) {
+            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine);
+            // Each sign now needs one Y field. Its completed H field can hold T.
+            x[z].reserve(size_t(cells)*tile);
+            mpi_dense_product(grid,g[z].ptr(),reversed.ptr(),Product::Y,x[z].ptr(),width,engine);
+            mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),false,engine);
+            mpi_dense_product(grid,reversed.ptr(),h[z].ptr(),Product::CT,out[z].ptr(),width,engine);
+            x[z].release();
+            h[z].release();
+            std::vector<double> host(size_t(cells)*p*p);
+            check(GPU_RUNTIME(Memcpy)(host.data(),out[z].ptr(),host.size()*sizeof(double),gpu::device_to_host));
+            size_t offset=0;
+            for (int a:grid.row_atoms()) for (int b:grid.col_atoms()) {
+                const double *first=host.data()+offset;
+                if (std::any_of(first,first+p*p,[](double v){return v!=0;})) {
+                    Tile t(Shape_Vector{p,p});
+                    std::copy_n(first,p*p,t.ptr());
+                    completed[z].emplace(std::make_pair(a,b),std::move(t));
+                }
+                offset+=p*p;
+            }
+        }
+        sigma=std::move(completed);
+        if (grid.rank()==0 && experiment_flag("GDLA_DENSE22_AUDIT"))
+            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1 h11_nt=%d x_share=%d\n",
+                         n,grid.nrows(),grid.ncols(),width,int(c256_gfx906),int(c256_gfx906));
+    });
+    return true;
+}
+
 bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
                                      const Map &w, const Map &g, Map &sigma, ddla::DdlaHandle_t queue,
                                      DenseFixedCache *cache) {
@@ -996,16 +1480,7 @@ bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Si
     detail::check_field(grid, w, ao, aux, 'W');
     detail::check_field(grid, g, ao, aux, 'G');
     const int width = std::min(16, static_cast<int>(grid.atoms().size()));
-    DenseFixedCache coefficients;
-    if (cache) {
-        coefficients = *cache;
-        if (!coefficients) {
-            coefficients = std::make_shared<DenseFixedCoefficients>(grid, c);
-            if (experiment_flag("GDLA_DENSE22_AUDIT"))
-                std::fprintf(stderr, "GDLA_DENSE_C_UPLOAD bytes=%zu\n", c.size() * dense22::tile * sizeof(double));
-        } else if (experiment_flag("GDLA_DENSE22_AUDIT"))
-            std::fprintf(stderr, "GDLA_DENSE_C_REUSE\n");
-    }
+    auto coefficients = cache ? dense_coefficients(grid, c, cache) : DenseFixedCache{};
     contract_impl(grid, ao, aux, c, w, g, sigma, width, true, queue, coefficients.get());
     if (cache) *cache = std::move(coefficients);
     return true;
@@ -1014,6 +1489,103 @@ bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Si
 bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
                                      const Map &w, const Map &g, Map &sigma, ddla::DdlaHandle_t queue) {
     return try_contract_dense_fixed_device(grid, ao, aux, c, w, g, sigma, queue, nullptr);
+}
+
+bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                          const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                          std::array<Map, 2> &sigma, ddla::DdlaHandle_t queue,
+                                          DenseFixedCache *cache) {
+    if (!queue || ddla::ddlaGetBackend(queue) != ddla::DdlaBackend::GPU ||
+        ddla::ddlaGetSize(queue) != 1 || !supports_dense_fixed(grid, ao, aux, c, w, g0) ||
+        !supports_dense_fixed(grid, ao, aux, c, w, g1))
+        return false;
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    auto coefficients = dense_coefficients(grid, c, cache);
+    const bool audit = experiment_flag("GDLA_DENSE22_AUDIT");
+    const int width = std::min(16, static_cast<int>(grid.atoms().size()));
+    CoefficientPanelCounts counts;
+    const CoefficientPanels reversed{c, coefficients->tiles.base, true, audit ? &counts : nullptr};
+    Engine engine;
+    Panel weight;
+    weight.set(local_weights(grid, w));
+    std::vector<double>().swap(weight.host);
+    const Map *greens[] = {&g0, &g1};
+    std::array<std::optional<DenseProducts>, 2> dense;
+    std::array<std::optional<Field>, 2> h, out;
+    auto orbital_shape = [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; };
+    auto x_shape = [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; };
+    auto h_shape = [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; };
+    const bool large_term22 = experiment_flag("GDLA_TERM22_DENSE");
+    const bool profile_term22 = experiment_flag("GDLA_TERM22_PROFILE");
+    double term22_ms = 0.0;
+    std::array<std::optional<Field>, 2> x;
+    auto finish_x = [&](size_t sign) {
+        h[sign].emplace(grid, h_shape);
+        weighted_right(grid, ao, aux, weight, *x[sign], *h[sign], engine);
+        x[sign].reset();
+    };
+    for (size_t sign = 0; sign < 2; ++sign) {
+        if (audit) std::fprintf(stderr, "GDLA_DENSE22_ROUTE panel=%d dense_x=1 dense_fixed=1\n", width);
+        out[sign].emplace(grid, orbital_shape);
+        dense[sign].emplace(grid, queue, coefficients->tiles, *greens[sign], sign ? &*dense[0] : nullptr);
+        x[sign].emplace(grid, x_shape);
+        dense[sign]->green_product(Product::X, *x[sign]);
+        if (!large_term22) {
+            term22_ms += stage_ms(profile_term22, [&] {
+                dense_both_centers(grid, width, c, weight, coefficients->tiles, *x[sign], *out[sign], engine, queue);
+            });
+            finish_x(sign);
+        }
+    }
+    if (large_term22) {
+        term22_ms = stage_ms(profile_term22, [&] {
+            dense_term22_pair(grid, coefficients->tiles.base, weight.base, *x[0], *x[1], *out[0], *out[1], engine, audit);
+        });
+        finish_x(0);
+        finish_x(1);
+    }
+    if (profile_term22)
+        std::fprintf(stderr, "GDLA_TERM22_MS dense=%d milliseconds=%.3f\n", int(large_term22), term22_ms);
+    // Both H fields already contain H21. Share C^T W between the two signs.
+    const bool large_h11 = experiment_flag("GDLA_H11_DENSE");
+    const bool profile_h11 = experiment_flag("GDLA_H11_PROFILE");
+    size_t shared = 0;
+    const double h11_ms = stage_ms(profile_h11, [&] {
+        shared = large_h11
+            ? dense_h11_pair(grid, coefficients->tiles.base, weight.base, *dense[0], *dense[1], *h[0], *h[1], engine, audit)
+            : add_h11(grid, ao, aux, reversed, w, g0, weight, *h[0], engine, &g1, &*h[1]);
+    });
+    if (profile_h11) std::fprintf(stderr, "GDLA_H11_MS dense=%d milliseconds=%.3f\n", int(large_h11), h11_ms);
+    if (audit) std::fprintf(stderr, "GDLA_H11_PAIR cells=%zu\n", shared);
+    for (size_t sign = 0; sign < 2; ++sign) {
+        dense[sign]->add_hc(*h[sign], *out[sign]);
+        h[sign].reset();
+    }
+    std::array<Map, 2> result;
+    for (size_t sign = 0; sign < 2; ++sign) {
+        Field t(grid, x_shape);
+        {
+            Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
+            dense[sign]->green_product(Product::Y, y);
+            weighted_y(grid, ao, aux, weight, y, t, engine);
+        }
+        dense[sign]->add_ct(t, *out[sign]);
+        dense[sign].reset();
+        auto tiles = out[sign]->download();
+        result[sign] = detail::release(grid, tiles);
+        out[sign].reset();
+    }
+    if (audit) {
+        // The two signs share the first sign's C panels for the H11 sweep.
+        std::fprintf(stderr, "GDLA_DENSE_C_PANELS resident=%zu uploaded=%zu\n", counts.resident, counts.uploaded);
+        std::fprintf(stderr, "GDLA_DENSE_C_PANELS resident=0 uploaded=0\n");
+    }
+    sigma = std::move(result);
+    if (cache) *cache = std::move(coefficients);
+    return true;
 }
 
 namespace {
