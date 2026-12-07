@@ -5,6 +5,8 @@ struct Chi0Coefficients {
     Buffer<double> forward, reverse;
     Chi0Adjacency adjacency;
     Chi0DirectPanels direct_panels;
+    std::map<int, Buffer<double>> grouped_panels;
+    int group_width = 1;
     std::optional<double> triangle_norm;
     int device = -1, ao = 0, aux = 0;
 
@@ -47,13 +49,13 @@ int chi0_cache_key() {
     return key;
 }
 
-Chi0Coefficients *find_chi0_coefficients(const Grid &grid, const Map &c, int p, int u, int device) {
+Chi0Coefficients *find_chi0_coefficients(const Grid &grid, const Map &c, int p, int u, int device, int group_width) {
     Chi0Coefficients *cached = nullptr;
     int present = 0;
     const int key = chi0_cache_key();
     if (MPI_Comm_get_attr(grid.comm(), key, &cached, &present) != MPI_SUCCESS)
         throw std::runtime_error("Failed to access the chi0 coefficient cache");
-    int hit = present && cached->matches(c, p, u, device);
+    int hit = present && cached->group_width == group_width && cached->matches(c, p, u, device);
     if (MPI_Allreduce(MPI_IN_PLACE, &hit, 1, MPI_INT, MPI_MIN, grid.comm()) != MPI_SUCCESS)
         throw std::runtime_error("Failed to agree the chi0 coefficient cache state");
     if (hit) return cached;

@@ -7,11 +7,12 @@ struct DenseChi0Plan {
     BasisPair basis;
     Chi0DirectMode direct;
     bool triangle, cache;
+    int group_width;
 };
 
 std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                             bool &triangle) {
-    std::array<int, 3> options{};
+    std::array<int, 4> options{0, 0, 0, 1};
     auto &mode = options[0];
     if (grid.rank() == 0) {
         if (const char *value = std::getenv("GDLA_DENSE_CHI0")) {
@@ -20,8 +21,13 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
             if (std::string_view(value) == "3") mode = 3;
         }
         options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
-        if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice))
+        if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
             options[2] = experiment_flag("GDLA_CHI0_CACHE");
+            if (const char *value = std::getenv("GDLA_CHI0_J_GROUP")) {
+                for (int width : {2, 4, 8})
+                    if (std::to_string(width) == value) options[3] = width;
+            }
+        }
     }
     if (MPI_Bcast(options.data(), options.size(), MPI_INT, 0, grid.comm()) != MPI_SUCCESS)
         throw std::runtime_error("MPI failed to select the dense chi0 path");
@@ -37,7 +43,7 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         if (ao.at(atom) != p || aux.at(atom) != u)
             return {};
     return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode),
-                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0};
+                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0, options[3]};
 }
 
 // Preserve the symbolic output keys of the sparse contraction independently
@@ -63,7 +69,7 @@ Chi0Adjacency chi0_adjacency(const Grid &grid, const Map &source) {
 
 #include "chi0_triangle.inc"
 
-void mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const Chi0Adjacency &gp,
+Chi0Adjacency mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const Chi0Adjacency &gp,
                       const Chi0Adjacency &gn, Field &x, Field &y, Field *direct_sum) {
     Chi0Adjacency x_rows(c.size());
     for (size_t a = grid.myrow(); a < c.size(); a += grid.nrows())
@@ -80,6 +86,7 @@ void mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const Chi0Adjace
         if (direct_sum && gp[a].test(b) && (x_rows[a] & c[b]).any())
             direct_sum->output(id);
     });
+    return x_rows;
 }
 
 // [J,center,aux,centerAO,J-AO] -> [center,aux,J,J-AO,centerAO].
@@ -145,6 +152,7 @@ void chi0_dense_direct(const Grid &grid, int p, int u, const double *c, const do
 }
 
 #include "chi0_coefficients.inc"
+#include "chi0_grouped_direct.inc"
 
 Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Plan plan,
                const Map &c, const Map &plus, const Map &minus) {
@@ -162,12 +170,13 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     Engine engine;
     int device = -1;
     if (plan.cache) check(GPU_RUNTIME(GetDevice)(&device));
-    auto *cached = plan.cache ? find_chi0_coefficients(grid, c, p, u, device) : nullptr;
+    auto *cached = plan.cache ? find_chi0_coefficients(grid, c, p, u, device, plan.group_width) : nullptr;
     std::unique_ptr<Chi0Coefficients> fresh;
     if (!cached) {
         fresh = std::make_unique<Chi0Coefficients>();
         if (plan.cache) {
             fresh->device = device;
+            fresh->group_width = plan.group_width;
             fresh->ao = p;
             fresh->aux = u;
             for (const auto &[key, tile] : c)
@@ -176,7 +185,7 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
         upload_fixed_owned(grid, c, tile, fresh->forward);
         fresh->reversed_c = reversed_coefficients(grid, plan.cache ? fresh->reference : c);
         upload_fixed_owned(grid, fresh->reversed_c, tile, fresh->reverse);
-        if (!atom_pair_direct) fresh->reversed_c.clear();
+        if (!atom_pair_direct || plan.group_width > 1) fresh->reversed_c.clear();
         fresh->adjacency = chi0_adjacency(grid, c);
     }
     auto &coeff = cached ? *cached : *fresh;
@@ -196,12 +205,16 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     for (int sign = 0; sign < 2; ++sign) {
         x.clear_live();
         y.clear_live();
-        mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign], x, y,
+        const auto x_rows = mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign], x, y,
                          atom_pair_direct ? nullptr : &sum);
         mpi_dense_product(grid, coeff.forward.ptr(), g[1 - sign].ptr(), Product::X, x.data(), width, engine, p, u);
         mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u);
         chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
-        if (atom_pair_direct) {
+        if (plan.group_width > 1) {
+            chi0_grouped_direct(grid, p, u, plan.group_width, x_rows, coeff.adjacency, g_pattern[sign],
+                                x.data(), coeff.reverse.ptr(), g[sign].ptr(), sum, engine, upper_only,
+                                plan.cache ? &coeff.grouped_panels : nullptr);
+        } else if (atom_pair_direct) {
             chi0_direct(grid, ao, aux, x, coeff.reversed_c, sign == 0 ? plus : minus, sum, engine,
                         allow_device_broadcast, upper_only, plan.cache ? &coeff.direct_panels : nullptr);
         } else {
@@ -211,7 +224,10 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT")) {
         if (plan.cache)
             std::fprintf(stderr, "GDLA_CHI0_CACHE hit=%d direct_panels=%zu\n", int(cached != nullptr),
-                         coeff.direct_panels.size());
+                         plan.group_width > 1 ? coeff.grouped_panels.size() : coeff.direct_panels.size());
+        if (plan.group_width > 1)
+            std::fprintf(stderr, "GDLA_CHI0_J_GROUP width=%d groups=%zu\n", plan.group_width,
+                         (grid.atoms().size() + plan.group_width - 1) / plan.group_width);
         std::fprintf(stderr, "GDLA_DENSE_CHI0 atoms=%zu ao=%d aux=%d grid=%dx%d panel=%d mode=%d\n",
                      grid.atoms().size(), p, u, grid.nrows(), grid.ncols(), width, static_cast<int>(plan.direct));
         if (atom_pair_direct) {

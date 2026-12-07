@@ -145,6 +145,10 @@ selects distributed dense half-products and atom-pair closures.
   across calls on the same grid. The cache keeps one host copy of C to detect
   changes in its values or sparse keys, including in-place changes on one rank.
   Releasing C through the adapter or destroying the grid releases the cache.
+- In mode 3, `GDLA_CHI0_J_GROUP` sets the number of inner atoms J processed
+  together in the direct term. Supported widths are 1 (default), 2, 4 and 8.
+  Each output pair contracts only its contributing J atoms, including in a
+  partial final group. The triangle and coefficient-cache options also apply.
 - In tiled mode and mode 3, `GDLA_CHI0_TRIANGLE=1` computes upper atom pairs
   in the direct and crossed closures and restores the lower output blocks
   after accumulating both signs. The tiled path supports unequal atom basis

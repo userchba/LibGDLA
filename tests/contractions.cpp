@@ -247,6 +247,7 @@ void check_gamma_chi0(int rank, bool tiled) {
     setenv("GDLA_DENSE_CHI0", tiled ? "0" : "3", 1);
     setenv("GDLA_CHI0_CACHE", tiled ? "0" : "1", 1);
     setenv("GDLA_CHI0_TRIANGLE", "1", 1);
+    setenv("GDLA_CHI0_J_GROUP", tiled ? "1" : "4", 1);
     auto compare_chi = [&] {
         const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn);
         int valid = ref.size() == got.size();
@@ -271,6 +272,23 @@ void check_gamma_chi0(int rank, bool tiled) {
     };
     compare_chi(); // symmetric signed G, cold cache
     compare_chi(); // same inputs, warm cache
+    if (!tiled) {
+        // A diagonal G makes X inherit the holes in C. Different output
+        // pairs then have different live J sets within the same group.
+        const auto original = gn;
+        for (auto it = gn.begin(); it != gn.end();) {
+            if (it->first.first != it->first.second) it = gn.erase(it);
+            else ++it;
+        }
+        for (const char *width : {"2", "1", "4"}) {
+            setenv("GDLA_CHI0_J_GROUP", width, 1);
+            compare_chi(); // five atoms also exercise a short final group
+        }
+        setenv("GDLA_CHI0_CACHE", "0", 1);
+        compare_chi();
+        setenv("GDLA_CHI0_CACHE", "1", 1);
+        gn = original;
+    }
     if (grid.owner(10,10) == rank) c.at({10,10}).ptr()[0] += 2.0;
     compare_chi(); // a mutable tile on one rank invalidates all C panels
     if (grid.owner(10,10) == rank) c.erase({10,10});

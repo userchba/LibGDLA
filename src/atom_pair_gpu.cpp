@@ -617,7 +617,7 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
     }
 }
 
-enum class Weight { BothCenters, LeftPartner, RightPartner, Y };
+enum class Weight { BothCenters, GroupedCenters, LeftPartner, RightPartner, Y };
 struct WeightedCell {
     int u, v, p, s, q;
     const double *left, *right, *w;
@@ -652,10 +652,10 @@ class WeightedBatch {
         size_t offset = 0;
         for (const auto &e : cells_) {
             auto *tmp = engine_.tmp1.ptr() + offset;
-            if (kind_ == Weight::BothCenters) {
+            if (kind_ == Weight::BothCenters || kind_ == Weight::GroupedCenters) {
                 // X[u,p,q]^T W[u,v] gives tmp[p,q,v] directly. The C
                 // panel is packed once as C[s,q,v], shared by every row.
-                first.add(true, false, e.p * e.q, e.v, e.u, e.left, e.w, tmp);
+                first.add(kind_ == Weight::BothCenters, false, e.p * e.q, e.v, e.u, e.left, e.w, tmp);
                 second.add(false, true, e.p, e.s, e.q * e.v, tmp, e.right, e.out);
             } else if (kind_ == Weight::LeftPartner) {
                 // H_11 contribution: tmp[p,i,v] = C[u,p,i]^T W[u,v].
