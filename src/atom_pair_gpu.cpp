@@ -47,6 +47,10 @@ template <class T> class Buffer {
             (void)GPU_RUNTIME(Free)(p_);
     }
     T *ptr() const { return p_; }
+    void swap(Buffer &other) noexcept {
+        std::swap(p_, other.p_);
+        std::swap(capacity_, other.capacity_);
+    }
     void release() {
         if (p_) check(GPU_RUNTIME(Free)(p_));
         p_ = nullptr;
@@ -1386,8 +1390,10 @@ bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const
             x[z].reserve(size_t(cells)*tile);
             out[z].reserve(size_t(cells)*p*p);
             check(GPU_RUNTIME(Memset)(out[z].ptr(),0,size_t(cells)*p*p*sizeof(double)));
-            mpi_dense_product(grid,coeff.ptr(),g[z].ptr(),Product::X,x[z].ptr(),width,engine);
+            if (!c256_gfx906)
+                mpi_dense_product(grid,coeff.ptr(),g[z].ptr(),Product::X,x[z].ptr(),width,engine);
         }
+        if (c256_gfx906) mpi_dense_x_pair(grid,coeff.ptr(),g,x,width,engine);
         mpi_term22(grid,reversed.ptr(),weights.ptr(),x[0].ptr(),x[1].ptr(),out[0].ptr(),out[1].ptr(),width,engine);
         for (int z=0; z<2; ++z) {
             h[z].reserve(size_t(cells)*tile);
@@ -1421,8 +1427,8 @@ bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const
         }
         sigma=std::move(completed);
         if (grid.rank()==0 && experiment_flag("GDLA_DENSE22_AUDIT"))
-            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1 h11_nt=%d\n",
-                         n,grid.nrows(),grid.ncols(),width,int(c256_gfx906));
+            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1 h11_nt=%d x_share=%d\n",
+                         n,grid.nrows(),grid.ncols(),width,int(c256_gfx906),int(c256_gfx906));
     });
     return true;
 }

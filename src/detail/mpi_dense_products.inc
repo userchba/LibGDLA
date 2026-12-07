@@ -84,3 +84,39 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
                                                 rows, cols, y, !x && !y);
     check(GPU_RUNTIME(GetLastError)());
 }
+
+// Consume the same packed C strip for both signed X fields. Keep each
+// sign's GEMM accumulation in its X buffer and reuse one scratch buffer
+// to permute the two completed fields back to atom-pair tile order.
+void mpi_dense_x_pair(const Grid &grid, const double *coeff, const Buffer<double> (&g)[2],
+                      Buffer<double> (&x)[2], int width, Engine &engine) {
+    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+    const int nr = grid.row_atoms().size(), nc = grid.col_atoms().size();
+    const int m = nr * fused, n = nc * ao, atoms = grid.atoms().size();
+    const double one = 1.0, zero = 0.0;
+    MpiDenseStrip left, right;
+    Buffer<double> packed_c, packed_g, tile_order;
+    packed_c.reserve(size_t(m) * width * ao);
+    packed_g.reserve(size_t(n) * width * ao);
+    tile_order.reserve(size_t(m) * n);
+    for (int begin = 0; begin < atoms; begin += width) {
+        const int count = std::min(atoms - begin, width), k = count * ao;
+        const auto *cs = left.get(grid, coeff, fused * ao, true, begin, count);
+        pack_mpi_product<<<(m*k+255)/256,256>>>(cs, packed_c.ptr(), nr, count, fused, ao, true, false);
+        check(GPU_RUNTIME(GetLastError)());
+        for (int sign = 0; sign < 2; ++sign) {
+            const auto *gs = right.get(grid, g[sign].ptr(), ao * ao, false, begin, count);
+            pack_mpi_product<<<(k*n+255)/256,256>>>(gs, packed_g.ptr(), nc, count, ao, ao, false, false);
+            check(GPU_RUNTIME(GetLastError)());
+            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+                n, m, k, &one, packed_g.ptr(), n, packed_c.ptr(), k,
+                begin == 0 ? &zero : &one, x[sign].ptr(), n));
+        }
+    }
+    for (auto &field : x) {
+        scatter_mpi_product<<<(m*n+255)/256,256>>>(
+            field.ptr(), tile_order.ptr(), nr, nc, fused, ao, false, false);
+        check(GPU_RUNTIME(GetLastError)());
+        field.swap(tile_order);
+    }
+}
