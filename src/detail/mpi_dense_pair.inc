@@ -171,15 +171,18 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size(), m=nc*ao;
     const double one=1.0,zero=0.0;
     MpiDenseStrip xs,cs;
-    Buffer<double> c,x,wc,result;
+    Buffer<double> c,x,wc,result,transposed_x;
     c.reserve(size_t(width)*nc*tile); wc.reserve(size_t(width)*nc*tile);
     x.reserve(size_t(2)*width*nr*tile);
     constexpr int parts = 16;
     const int outputs = 2 * nc * ao * ao;
     // Full C256 panels on a 2x2 grid give the same 1664x26x25376 closure as single-rank C128.
-    const bool split_k = n == 256 && grid.nrows() == 2 && grid.ncols() == 2 &&
-                         width == 32 && supports_ct_pretranspose();
-    result.reserve(size_t(outputs) * (split_k ? parts : 1));
+    const bool gfx906 = supports_ct_pretranspose();
+    const bool split_k = n == 256 && grid.nrows() == 2 && grid.ncols() == 2 && width == 32 && gfx906;
+    const bool allow_nn = gfx906 && !experiment_flag("GDLA_TERM22_DISABLE_NN");
+    int nn_products = 0;
+    const int reserved_parts = use_term22_nn(allow_nn,width,nc) ? term22_nn_parts : (split_k ? parts : 1);
+    result.reserve(size_t(outputs) * reserved_parts);
     const dim3 threads(32,8);
     for (int begin=0; begin<n; begin+=width) {
         const int count=std::min(width,n-begin), k=count*ao*aux;
@@ -198,7 +201,11 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
                 aux,ao*count*ao,aux,&one,w+a*nc*aux*aux,aux,aux*aux,c.ptr(),aux,ao*k,
                 &zero,wc.ptr(),aux,ao*k,nc));
             const double *signed_x = x.ptr() + size_t(a) * 2 * ao * k;
-            if (split_k) {
+            if (use_term22_nn(allow_nn,count,nc)) {
+                term22_nn_product(engine,wc.ptr(),signed_x,m,k,0,transposed_x,result);
+                add_term22_panel<term22_nn_parts,true><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,a,nc);
+                ++nn_products;
+            } else if (split_k) {
                 const int chunk = k / parts;
                 blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
                     m, 2*ao, chunk, &one, wc.ptr(), k, chunk, signed_x, k, chunk,
@@ -212,6 +219,8 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
             check(GPU_RUNTIME(GetLastError)());
         }
     }
+    if (experiment_flag("GDLA_DENSE22_AUDIT"))
+        std::fprintf(stderr,"GDLA_MPI_TERM22_NN rank=%d products=%d\n",grid.rank(),nn_products);
 }
 
 __global__ void orient_local_weighted(const double *tmp, double *out, int count, bool h21) {

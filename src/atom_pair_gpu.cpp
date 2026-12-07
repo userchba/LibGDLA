@@ -1105,17 +1105,46 @@ __global__ void pack_term22_panel(const double *source, double *dest, int n, int
 
 // result[(sign,p),(B,s)] is stored contiguously in (B,s). Several
 // J panels contribute to the same Sigma[A,B,p,s] when memory is tight.
-template<int parts = 1>
+template<int parts = 1, bool transposed = false>
 __global__ void add_term22_panel(const double *result, double *s0, double *s1, int a, int n) {
     constexpr int ao = dense22::ao;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= 2 * n * ao * ao) return;
     const int s = idx % ao, b = idx / ao % n;
     const int p = idx / (n * ao) % ao, sign = idx / (n * ao * ao);
-    double value = result[idx];
+    const int offset = transposed ? (b * ao + s) * (2 * ao) + sign * ao + p : idx;
+    double value = result[offset];
     for (int part = 1; part < parts; ++part)
-        value += result[part * (2 * n * ao * ao) + idx];
+        value += result[part * (2 * n * ao * ao) + offset];
     (sign ? s1 : s0)[((a * n + b) * ao + p) * ao + s] += value;
+}
+
+constexpr int term22_nn_parts = 32;
+
+// The measured interval uses the existing packed WC, with only X transposed.
+// Gate by local geometry so adding atoms or ranks does not alter ownership.
+bool use_term22_nn(bool enabled, int panel_atoms, int partners) {
+    return enabled && panel_atoms == 32 && partners >= 4 && partners <= 128;
+}
+
+__global__ void transpose_term22_x(const double *source, double *out, int k) {
+    constexpr int channels = 2 * dense22::ao;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k * channels) out[(i % k) * channels + i / k] = source[i];
+}
+
+void term22_nn_product(Engine &engine, const double *wc, const double *x, int orbitals, int k,
+                       dense22::Stream stream, Buffer<double> &packed_x, Buffer<double> &partials) {
+    constexpr int channels = 2 * dense22::ao;
+    const int xwords = k * channels, outputs = orbitals * channels, chunk = k / term22_nn_parts;
+    const double one = 1.0, zero = 0.0;
+    packed_x.reserve(xwords);
+    partials.reserve(size_t(outputs) * term22_nn_parts);
+    transpose_term22_x<<<(xwords+255)/256,256,0,stream>>>(x,packed_x.ptr(),k);
+    check(GPU_RUNTIME(GetLastError)());
+    blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::no_transpose, gpu::no_transpose,
+        channels, orbitals, chunk, &one, packed_x.ptr(), channels, channels*chunk,
+        wc, k, chunk, &zero, partials.ptr(), channels, outputs, term22_nn_parts));
 }
 
 void dense_term22_pair(const Grid &grid, const double *c, const double *w,
@@ -1139,14 +1168,17 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
         // The 32-atom panel outperformed the full-width reduction for C128 on gfx906.
         width = std::min(width, 32);
     }
-    Buffer<double> packed_c, weighted, xs, result;
+    Buffer<double> packed_c, weighted, xs, result, transposed_x;
+    const bool allow_nn = supports_ct_pretranspose() && !experiment_flag("GDLA_TERM22_DISABLE_NN");
+    bool ran_nn = false;
     packed_c.reserve(size_t(n) * width * tile);
     weighted.reserve(size_t(n) * width * tile);
     xs.reserve(size_t(2) * width * tile);
     constexpr int parts = 16;
     const bool split_k = tune_panel && width == 32;
     const int outputs = 2 * n * ao * ao;
-    result.reserve(size_t(outputs) * (split_k ? parts : 1));
+    const int reserved_parts = use_term22_nn(allow_nn,width,n) ? term22_nn_parts : (split_k ? parts : 1);
+    result.reserve(size_t(outputs) * reserved_parts);
     const double one = 1.0, zero = 0.0;
     double *out0 = full_output(grid, s0), *out1 = full_output(grid, s1);
     const double *x[] = {x0.at(0), x1.at(0)};
@@ -1168,7 +1200,12 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
                     x[sign] + a*n*tile, xs.ptr() + sign*ao*k, n, first_j, count);
                 check(GPU_RUNTIME(GetLastError)());
             }
-            if (split_k) {
+            if (use_term22_nn(allow_nn, count, n)) {
+                term22_nn_product(engine,weighted.ptr(),xs.ptr(),orbitals,k,stream,transposed_x,result);
+                add_term22_panel<term22_nn_parts,true><<<(outputs+255)/256,256,0,stream>>>(
+                    result.ptr(),out0,out1,a,n);
+                ran_nn = true;
+            } else if (split_k) {
                 // Different slices of the long (J,q,u) axis are independent
                 // until the existing scatter adds their partial sums to Sigma.
                 const int chunk = k / parts;
@@ -1186,8 +1223,8 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
         }
     }
     if (audit)
-        std::fprintf(stderr, "GDLA_TERM22_DENSE n=%d j_panel=%d gemms=%d\n",
-                     n, width, n * ((n + width - 1) / width));
+        std::fprintf(stderr, "GDLA_TERM22_DENSE n=%d j_panel=%d gemms=%d term22_nn=%d\n",
+                     n, width, n * ((n + width - 1) / width), int(ran_nn));
 }
 
 #include "detail/mpi_dense_pair.inc"
