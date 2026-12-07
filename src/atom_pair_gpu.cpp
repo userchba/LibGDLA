@@ -464,6 +464,7 @@ class PointerTables {
     }
 };
 struct Engine {
+    bool weight_algo0 = false;
     gpu::BlasHandle handle;
     PointerTables pointer_arrays;
     size_t scratch_words;
@@ -505,7 +506,7 @@ struct Engine {
 
         batch.groups.clear();
     }
-    void run(Batch &batch, double beta) {
+    void run(Batch &batch, double beta, bool both_centers_second = false) {
         if (batch.groups.size() > 1) {
             variable(batch, beta);
             return;
@@ -520,6 +521,17 @@ struct Engine {
             const size_t count = ops.size();
             auto ap = pointer_arrays.upload(ops), bp = ap + count;
             auto cp = const_cast<double **>(bp + count);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+            if (weight_algo0 && both_centers_second && m == 13 && n == 13 && k == 793 &&
+                !s[0] && s[1] && beta == 1.0) {
+                blas(cublasGemmBatchedEx(handle, tb, ta, n, m, k, &one,
+                                         reinterpret_cast<const void *const *>(bp), CUDA_R_64F, k,
+                                         reinterpret_cast<const void *const *>(ap), CUDA_R_64F, k,
+                                         &beta, reinterpret_cast<void *const *>(cp), CUDA_R_64F, n,
+                                         static_cast<int>(count), CUBLAS_COMPUTE_64F, CUBLAS_GEMM_ALGO0));
+                continue;
+            }
+#endif
             blas(GPU_BLAS(DgemmBatched)(handle, tb, ta, n, m, k, &one, bp, s[1] ? k : n, ap, s[0] ? m : k,
                                         &beta, cp, n, static_cast<int>(count)));
         }
@@ -689,7 +701,7 @@ class WeightedBatch {
         }
         engine_.run(first, 0.0);
         engine_.swap(perms);
-        engine_.run(second, 1.0);
+        engine_.run(second, 1.0, kind_ == Weight::BothCenters);
         cells_.clear();
         words_ = 0;
     }
@@ -1305,6 +1317,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
     rccl_panels::Communicators collectives(grid);
 #endif
     Engine engine;
+    engine.weight_algo0 = experiment_flag("GDLA_EXPERIMENT_WEIGHT_ALGO0");
     const auto reversed_c = resident ? Map{} : reversed_coefficients(grid, c);
     const auto *device_c = resident ? resident->tiles.base : nullptr;
     CoefficientPanelCounts counts;
