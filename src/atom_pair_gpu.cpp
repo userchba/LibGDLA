@@ -11,6 +11,7 @@
 #include <RI/global/Tensor.hpp>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -128,7 +129,8 @@ struct Panel {
             packed.offsets[j] = src[first + j] - src[first];
         return packed.offsets.back() ? resident_weights->data.ptr() + src[first] : nullptr;
     }
-    template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false);
+    template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false,
+                                       bool allow_device_broadcast = true);
     void share(const Grid &grid, const CoefficientPanels &source, int atom, Scope scope) {
         if (!source.device_tiles) {
             share(grid, source.host_map, atom, scope);
@@ -228,6 +230,11 @@ class Field {
         live_[j] = 1;
         return data_.ptr() + offsets_[j];
     }
+    double *data() { return data_.ptr(); }
+    void clear_live() {
+        std::fill(live_.begin(), live_.end(), 0);
+        mirror_.clear();
+    }
     const double *at(size_t id) const { return live_[id] ? data_.ptr() + offsets_[id] : nullptr; }
 
     size_t tile_words(size_t index) const {
@@ -297,7 +304,8 @@ void panel_offsets(const Grid &grid, const Field &field, size_t ordinal, bool ro
     }
 }
 template <class Source>
-void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last) {
+void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last,
+                  [[maybe_unused]] bool allow_device_broadcast) {
     const bool row = scope == Scope::Row;
     if (!row && scope != Scope::Column) throw std::logic_error("unsupported GPU panel scope");
     const int root = grid.panel_root(atom, row);
@@ -1665,7 +1673,7 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
                 width,c256_gfx906,engine);
         std::array<Map,2> completed;
         for (int z=0; z<2; ++z) {
-            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine,triangular_h11);
+            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine,dense22::ao,dense22::aux,triangular_h11);
             if (!symmetric_crossed) {
                 // Each sign now needs one Y field. Its completed H field can hold T.
                 x[z].reserve(size_t(cells)*tile);
@@ -1889,15 +1897,15 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
 }
 
 void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &reversed_c,
-                 const Map &gp, Field &sum, Engine &engine) {
+                 const Map &gp, Field &sum, Engine &engine, bool allow_device_broadcast = true) {
     Panel weight;
     weight.set(local_weights(grid, gp));
     std::vector<double>().swap(weight.host);
     Panel left, right;
     Buffer<double> lp, rp;
     for (int j : grid.atoms()) {
-        left.share(grid, x, j, Scope::Row);
-        right.share(grid, reversed_c, j, Scope::Column);
+        left.share(grid, x, j, Scope::Row, false, allow_device_broadcast);
+        right.share(grid, reversed_c, j, Scope::Column, false, allow_device_broadcast);
         const auto &lo = left.packed.offsets;
         const auto &ro = right.packed.offsets;
         lp.reserve(lo.back());
@@ -1926,12 +1934,16 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
         batch.flush();
     }
 }
+
+#include "detail/dense_chi0.inc"
 } // namespace
 
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
                      const Map &minus) {
     DevicePanelScope collectives(grid);
     return run_sweep(grid, "atom pair chi0", [&] {
+        if (const auto plan = dense_chi0_plan(grid, ao, aux))
+            return chi0_dense(grid, ao, aux, *plan, c, plus, minus);
         Engine engine;
         Field sum(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), aux.at(b)}; });
         const auto reversed_c = reversed_coefficients(grid, c);

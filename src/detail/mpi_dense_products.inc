@@ -38,8 +38,9 @@ __global__ void scatter_mpi_product(const double *matrix, double *tiles, int loc
 // A process row shares left strips and a process column shares right
 // strips; every process accumulates its own output matrix across K panels.
 void mpi_dense_product(const Grid &grid, const double *first, const double *second, Product kind,
-                       double *output, int width, Engine &engine, bool upper = false) {
-    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+                       double *output, int width, Engine &engine,
+                       int ao = dense22::ao, int aux = dense22::aux, bool upper = false) {
+    const int fused = aux * ao;
     const bool x = kind == Product::X, y = kind == Product::Y;
     const int rows = x ? fused : ao, cols = y ? fused : ao;
     const int inner = (x || y) ? ao : fused;
