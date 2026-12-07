@@ -197,6 +197,8 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     if (plan.triangle && !coeff.triangle_norm)
         coeff.triangle_norm = chi0_coefficient_norm(grid, ao, aux, c);
     const bool upper_only = plan.triangle && chi0_symmetric_g(grid, ao, plus, minus, *coeff.triangle_norm);
+    // In atom-ID order, each upper column needs a prefix of the local rows.
+    const bool upper_y = upper_only && std::is_sorted(grid.atoms().begin(), grid.atoms().end());
     const Shape_Vector chi_shape{size_t(u), size_t(u)};
     const Shape_Vector half_shape{size_t(u), size_t(p), size_t(p)};
     Field sum(grid, [&](int, int) { return chi_shape; });
@@ -208,7 +210,7 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
         const auto x_rows = mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign], x, y,
                          atom_pair_direct ? nullptr : &sum);
         mpi_dense_product(grid, coeff.forward.ptr(), g[1 - sign].ptr(), Product::X, x.data(), width, engine, p, u);
-        mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u);
+        mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u, upper_y);
         chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
         if (plan.group_width > 1) {
             chi0_grouped_direct(grid, p, u, plan.group_width, x_rows, coeff.adjacency, g_pattern[sign],
@@ -222,6 +224,7 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
         }
     }
     if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT")) {
+        std::fprintf(stderr, "GDLA_CHI0_UPPER_Y active=%d\n", int(upper_y));
         if (plan.cache)
             std::fprintf(stderr, "GDLA_CHI0_CACHE hit=%d direct_panels=%zu\n", int(cached != nullptr),
                          plan.group_width > 1 ? coeff.grouped_panels.size() : coeff.direct_panels.size());

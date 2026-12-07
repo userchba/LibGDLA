@@ -210,11 +210,12 @@ void run(bool gpu, int rank, int ranks) {
 }
 
 #if GDLA_HAS_ATOM_PAIR_KERNELS
-void check_gamma_chi0(int rank, bool tiled) {
+void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
     namespace pair = gdla::contractions::detail::Pair2D;
     namespace loop = gdla::contractions::detail::Loop3;
-    const pair::Atoms ids{10, 11, 12, 13, tiled ? 27 : 14};
-    const pair::Grid grid(MPI_COMM_WORLD, ids);
+    pair::Atoms ids{10, 11, 12, 13, tiled ? 27 : 14};
+    if (permuted) std::swap(ids.front(), ids[3]);
+    const pair::Grid grid(MPI_COMM_WORLD, ids, pair::Grid::AtomOrder::AsGiven);
     pair::Sizes orbitals, auxiliaries;
     pair::Map c, gp, gn;
     for (int a : ids) {
@@ -376,6 +377,7 @@ int main(int argc, char** argv) {
 #if GDLA_HAS_ATOM_PAIR_KERNELS
         if (gpu || only_chi) {
             check_gamma_chi0(rank, false);
+            check_gamma_chi0(rank, false, true);
             check_gamma_chi0(rank, true);
         }
 #else
