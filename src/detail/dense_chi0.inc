@@ -6,13 +6,13 @@ enum class Chi0DirectMode { Dense = 1, AtomPairMPI = 2, AtomPairDevice = 3 };
 struct DenseChi0Plan {
     BasisPair basis;
     Chi0DirectMode direct;
-    bool triangle, cache, pack_output;
+    bool triangle, cache, reuse_y, pack_output;
     int group_width;
 };
 
 std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                             bool &triangle) {
-    std::array<int, 5> options{0, 0, 0, 1, 0};
+    std::array<int, 6> options{0, 0, 0, 1, 0, 0};
     auto &mode = options[0];
     if (grid.rank() == 0) {
         if (const char *value = std::getenv("GDLA_DENSE_CHI0")) {
@@ -23,7 +23,8 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
         if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
             options[2] = experiment_flag("GDLA_CHI0_CACHE");
-            options[4] = experiment_flag("GDLA_CHI0_PACK_OUTPUT");
+            options[4] = experiment_flag("GDLA_CHI0_REUSE_Y");
+            options[5] = experiment_flag("GDLA_CHI0_PACK_OUTPUT");
             if (const char *value = std::getenv("GDLA_CHI0_J_GROUP")) {
                 for (int width : {2, 4, 8})
                     if (std::to_string(width) == value) options[3] = width;
@@ -44,7 +45,7 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         if (ao.at(atom) != p || aux.at(atom) != u)
             return {};
     return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode),
-                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0, options[4] != 0, options[3]};
+                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0, options[4] != 0, options[5] != 0, options[3]};
 }
 
 // Preserve the symbolic output keys of the sparse contraction independently
@@ -71,7 +72,7 @@ Chi0Adjacency chi0_adjacency(const Grid &grid, const Map &source) {
 #include "chi0_triangle.inc"
 
 Chi0Adjacency mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const Chi0Adjacency &gp,
-                      const Chi0Adjacency &gn, Field &x, Field &y, Field *direct_sum) {
+                      const Chi0Adjacency &gn, Field &x, Field *y, Field *direct_sum) {
     Chi0Adjacency x_rows(c.size());
     for (size_t a = grid.myrow(); a < c.size(); a += grid.nrows())
         for (size_t j = 0; j < c.size(); ++j)
@@ -82,8 +83,8 @@ Chi0Adjacency mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const C
         const auto b = grid.mycol() + col * grid.ncols();
         if (x_rows[a].test(b))
             x.output(id);
-        if ((gp[a] & c[b]).any())
-            y.output(id);
+        if (y && (gp[a] & c[b]).any())
+            y->output(id);
         if (direct_sum && gp[a].test(b) && (x_rows[a] & c[b]).any())
             direct_sum->output(id);
     });
@@ -197,7 +198,12 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
         chi0_adjacency(grid, plus), chi0_adjacency(grid, minus)};
     if (plan.triangle && !coeff.triangle_norm)
         coeff.triangle_norm = chi0_coefficient_norm(grid, ao, aux, c);
-    const bool upper_only = plan.triangle && chi0_symmetric_g(grid, ao, plus, minus, *coeff.triangle_norm);
+    long double mirror_bound = 0.;
+    const bool upper_only = plan.triangle &&
+        chi0_symmetric_g(grid, ao, plus, minus, *coeff.triangle_norm, &mirror_bound);
+    // The crossed-term substitution contributes at most another quarter of
+    // the existing reflection bound. Budget both perturbations together.
+    const bool reuse_y = plan.reuse_y && grid.size() == 1 && upper_only && 1.25L*mirror_bound <= 1.e-10L;
     // In atom-ID order, each upper column needs a prefix of the local rows.
     const bool upper_y = upper_only && std::is_sorted(grid.atoms().begin(), grid.atoms().end());
     const Shape_Vector chi_shape{size_t(u), size_t(u)};
@@ -205,27 +211,36 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     Field sum(grid, [&](int, int) { return chi_shape; });
     Field x(grid, [&](int, int) { return half_shape; });
     Field y(grid, [&](int, int) { return half_shape; });
+    const auto build_x = [&](int sign, Field &target, Field *crossed_y) {
+        target.clear_live();
+        auto rows = mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign],
+                                     target, crossed_y, atom_pair_direct ? nullptr : &sum);
+        mpi_dense_product(grid, coeff.forward.ptr(), g[1 - sign].ptr(), Product::X, target.data(), width, engine, p, u);
+        return rows;
+    };
+    Chi0Adjacency second_rows;
+    if (reuse_y) second_rows = build_x(1, y, nullptr);
     for (int sign = 0; sign < 2; ++sign) {
-        x.clear_live();
-        y.clear_live();
-        const auto x_rows = mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign], x, y,
-                         atom_pair_direct ? nullptr : &sum);
-        mpi_dense_product(grid, coeff.forward.ptr(), g[1 - sign].ptr(), Product::X, x.data(), width, engine, p, u);
-        mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u, upper_y);
-        chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
+        if (!reuse_y) y.clear_live();
+        auto &left = reuse_y && sign ? y : x;
+        const auto x_rows = reuse_y && sign ? std::move(second_rows) : build_x(sign, left, reuse_y ? nullptr : &y);
+        if (!reuse_y)
+            mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u, upper_y);
+        chi0_cross(grid, ao, aux, left, reuse_y && sign ? x : y, sum, engine, upper_only, reuse_y);
         if (plan.group_width > 1) {
             chi0_grouped_direct(grid, p, u, plan.group_width, x_rows, coeff.adjacency, g_pattern[sign],
-                                x.data(), coeff.reverse.ptr(), g[sign].ptr(), sum, engine, upper_only,
+                                left.data(), coeff.reverse.ptr(), g[sign].ptr(), sum, engine, upper_only,
                                 plan.cache ? &coeff.grouped_panels : nullptr);
         } else if (atom_pair_direct) {
-            chi0_direct(grid, ao, aux, x, coeff.reversed_c, sign == 0 ? plus : minus, sum, engine,
+            chi0_direct(grid, ao, aux, left, coeff.reversed_c, sign == 0 ? plus : minus, sum, engine,
                         allow_device_broadcast, upper_only, plan.cache ? &coeff.direct_panels : nullptr);
         } else {
-            chi0_dense_direct(grid, p, u, coeff.reverse.ptr(), g[sign].ptr(), x.data(), sum.data(), width, engine);
+            chi0_dense_direct(grid, p, u, coeff.reverse.ptr(), g[sign].ptr(), left.data(), sum.data(), width, engine);
         }
     }
     if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT")) {
-        std::fprintf(stderr, "GDLA_CHI0_UPPER_Y active=%d\n", int(upper_y));
+        if (plan.reuse_y) std::fprintf(stderr, "GDLA_CHI0_REUSE_Y active=%d\n", int(reuse_y));
+        std::fprintf(stderr, "GDLA_CHI0_UPPER_Y active=%d\n", int(upper_y && !reuse_y));
         if (plan.cache)
             std::fprintf(stderr, "GDLA_CHI0_CACHE hit=%d direct_panels=%zu\n", int(cached != nullptr),
                          plan.group_width > 1 ? coeff.grouped_panels.size() : coeff.direct_panels.size());

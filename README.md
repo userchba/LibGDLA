@@ -149,6 +149,9 @@ selects distributed dense half-products and atom-pair closures.
   together in the direct term. Supported widths are 1 (default), 2, 4 and 8.
   Each output pair contracts only its contributing J atoms, including in a
   partial final group. The triangle and coefficient-cache options also apply.
+- In single-rank mode 3, `GDLA_CHI0_REUSE_Y=1` obtains the crossed term's
+  Y blocks from the reversed atom pairs of the signed X products. This
+  requires the combined transpose and mirroring error bound to pass.
 - In mode 3, `GDLA_CHI0_PACK_OUTPUT=1` compacts the live upper response tiles
   before device-to-host transfer. It applies to HIP and single-rank CUDA
   when the triangle check succeeds.

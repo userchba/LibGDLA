@@ -34,7 +34,7 @@ double chi0_coefficient_norm(const Grid &grid, const Sizes &ao, const Sizes &aux
 }
 
 bool chi0_symmetric_g(const Grid &grid, const Sizes &ao, const Map &plus, const Map &minus,
-                      double coefficient_norm) {
+                      double coefficient_norm, long double *mirror_bound = nullptr) {
     // The seventh statistic flags an unmatched off-diagonal sparse key.
     std::array<double, 7> stats{};
     const std::array<const Map *, 2> greens{&plus, &minus};
@@ -91,6 +91,7 @@ bool chi0_symmetric_g(const Grid &grid, const Sizes &ao, const Map &plus, const 
     const long double l = coefficient_norm;
     const long double bound = 4.L*l*l * (static_cast<long double>(stats[0])*stats[4] +
                                           static_cast<long double>(stats[3])*stats[1]) * (1.L+16.L*eps);
+    if (mirror_bound) *mirror_bound = bound;
     const bool symmetric = symmetric_keys && stats[0] <= 64.*eps*stats[1] && stats[3] <= 64.*eps*stats[4] &&
                            stats[2] <= block_tolerance && stats[5] <= block_tolerance &&
                            std::isfinite(bound) && bound <= 1.e-10L;

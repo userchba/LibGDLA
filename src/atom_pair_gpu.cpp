@@ -1897,7 +1897,7 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
 
 namespace {
 void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Field &y,
-                Field &sum, Engine &engine, bool upper_only = false) {
+                Field &sum, Engine &engine, bool upper_only = false, bool reverse_y = false) {
     // Chunk the Y permutation; X and the output stay resident throughout.
     struct Cell {
         size_t id;
@@ -1926,9 +1926,9 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
         pending.clear();
         words = 0;
     };
-    cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
+    cells(grid, [&](size_t id, size_t row, size_t col, int a, int b) {
         const auto *xp = x.at(id);
-        const auto *yp = y.at(id);
+        const auto *yp = y.at(reverse_y ? col*grid.col_atoms().size()+row : id);
         if ((upper_only && a > b) || !xp || !yp)
             return;
         const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
