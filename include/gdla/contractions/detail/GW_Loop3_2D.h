@@ -45,6 +45,11 @@ public:
     void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
                       const std::array<Position, 3> &lattice, const Cell &period) {
         mpi_dense_pair_ = false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        mpi_dense_cache_enabled_ = false;
+        mpi_dense_coefficients_.reset();
+        mpi_dense_c_name_.clear();
+#endif
         Cell root_period=period;
         MPI_Bcast(root_period.data(),3,MPI_INT,0,comm);
         periodic_detail::require(comm,root_period==period,"Inconsistent GW periods");
@@ -99,6 +104,15 @@ public:
                 }
                 MPI_Bcast(&enabled, 1, MPI_INT, 0, grid_->comm());
                 mpi_dense_pair_ = enabled != 0;
+                if (mpi_dense_pair_) {
+                    int cache = 0;
+                    if (grid_->rank() == 0) {
+                        const char* value = std::getenv("GDLA_MPI_DENSE_CACHE_C");
+                        cache = !value || std::string_view(value) == "1";
+                    }
+                    MPI_Bcast(&cache, 1, MPI_INT, 0, grid_->comm());
+                    mpi_dense_cache_enabled_ = cache != 0;
+                }
             }
 #endif
         }
@@ -109,7 +123,13 @@ public:
 
     void set_Cs(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Cs(in,threshold,suffix);
-        if (!uses_dense_blocks()) return GW_AtomPair::set_Cs(in, threshold, suffix);
+        if (!uses_dense_blocks()) {
+            GW_AtomPair::set_Cs(in, threshold, suffix);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
+#endif
+            return;
+        }
         set_field("Cs_", 'C', suffix, in, threshold);
 #if DDLA_HAS_GPU
         if (block_gpu_) block_gpu_->coefficients.erase(suffix);
@@ -129,6 +149,9 @@ public:
         if (periodic_) return periodic_->free_Cs(suffix);
         if (!uses_dense_blocks()) {
             GW_AtomPair::free_Cs(suffix);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
+#endif
             if (gpu_pair_products_) gpu_pair_products_->release_atom_pair_workspace();
             return;
         }
@@ -171,10 +194,21 @@ public:
         const auto& g0 = field("Gs_" + g_names[0]);
         const auto& g1 = field("Gs_" + g_names[1]);
         std::array<Tiles,2> tiles;
-        const bool ran = mpi_dense_pair_
-            ? Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles)
-            : Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
-                  block_gpu_->context.queue(), &block_gpu_->coefficients[c_name]);
+        bool ran;
+        if (mpi_dense_cache_enabled_) {
+            if (mpi_dense_c_name_ != c_name) {
+                mpi_dense_coefficients_.reset();
+                mpi_dense_c_name_ = c_name;
+            }
+            ran = Pair2D::try_contract_mpi_dense_cached_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
+                                                                    mpi_dense_coefficients_);
+        } else if (mpi_dense_pair_) {
+            ran = Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles);
+        } else {
+            ran = Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
+                                                                block_gpu_->context.queue(),
+                                                                &block_gpu_->coefficients[c_name]);
+        }
         if (!ran) return false;
         for (auto& sign : tiles) Block2D::detail::drop_zero_sigma_blocks(sign);
         result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
@@ -244,6 +278,11 @@ private:
         std::map<std::string,Pair2D::DenseFixedCache> coefficients;
     };
     std::unique_ptr<BlockGPU> block_gpu_;
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+    bool mpi_dense_cache_enabled_ = false;
+    std::string mpi_dense_c_name_;
+    Pair2D::MpiDenseCache mpi_dense_coefficients_;
+#endif
 #endif
 
     void contract_atom_pairs_gpu(const Tiles& c, const Tiles& w, const Tiles& g, Tiles& out) {

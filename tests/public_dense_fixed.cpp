@@ -192,6 +192,25 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
     compare_output(ao, paired[0], baseline.Sigmas, rank, ranks, zero);
     if (ran) baseline.cal_Sigmas({fields[0],fields[1],"other"});
     compare_output(ao, paired[1], baseline.Sigmas, rank, ranks, zero);
+    if (ran && mpi_pair && name == "full") {
+        // Warm cache hit, a rank-zero-owned in-place mutation, then a suffix replacement.
+        auto compare_pair = [&] {
+            if (!actual.try_cal_Sigmas_pair(fields[0],fields[1],{fields[2],"other"},paired))
+                throw std::runtime_error("Missing distributed signed pair");
+            baseline.cal_Sigmas(fields);
+            compare_output(ao,paired[0],baseline.Sigmas,rank,ranks);
+            baseline.cal_Sigmas({fields[0],fields[1],"other"});
+            compare_output(ao,paired[1],baseline.Sigmas,rank,ranks);
+        };
+        compare_pair();
+        c.begin()->second.begin()->second.ptr()[0] += 1;
+        baseline.set_Cs(scaled(c,1.0),0,fields[0]);
+        compare_pair();
+        auto replacement = scaled(c,0.75);
+        actual.set_Cs(rank == 0 ? replacement : empty,0,fields[0]);
+        baseline.set_Cs(replacement,0,fields[0]);
+        compare_pair();
+    }
     if (ran && name == "full") {
         other.begin()->second.erase(other.begin()->second.begin());
         actual.set_Gs(rank == 0 ? other : empty, 0, "other");

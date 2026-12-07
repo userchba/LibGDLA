@@ -28,4 +28,9 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
 bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                         const Map &c, const Map &w, const Map &g0, const Map &g1,
                                         std::array<Map,2> &sigma);
+struct MpiDenseCoefficients;
+using MpiDenseCache = std::shared_ptr<MpiDenseCoefficients>;
+bool try_contract_mpi_dense_cached_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                               const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                               std::array<Map,2> &sigma, MpiDenseCache &coefficients);
 } // namespace gdla::contractions::detail::Pair2D

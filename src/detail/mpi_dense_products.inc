@@ -19,11 +19,12 @@ __global__ void pack_mpi_closure_left(const double *strip, double *packed, int a
 }
 
 __global__ void scatter_mpi_product(const double *matrix, double *tiles, int local_rows, int local_cols,
-                                    int rows, int cols, bool transpose_tile, bool add) {
+                                    int rows, int cols, bool transpose_tile, bool add, int upper_offset = 0, bool upper = false) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int words = rows * cols;
     if (i >= local_rows * local_cols * words) return;
     const int tile = i / words, entry = i % words;
+    if (upper && tile % local_cols < tile / local_cols + upper_offset) return;
     const int row = transpose_tile ? entry % rows : entry / cols;
     const int col = transpose_tile ? entry / rows : entry % cols;
     const size_t matrix_row = (tile / local_cols) * rows + row;
@@ -37,7 +38,7 @@ __global__ void scatter_mpi_product(const double *matrix, double *tiles, int loc
 // A process row shares left strips and a process column shares right
 // strips; every process accumulates its own output matrix across K panels.
 void mpi_dense_product(const Grid &grid, const double *first, const double *second, Product kind,
-                       double *output, int width, Engine &engine) {
+                       double *output, int width, Engine &engine, bool upper = false) {
     constexpr int ao = dense22::ao, fused = dense22::aux * ao;
     const bool x = kind == Product::X, y = kind == Product::Y;
     const int rows = x ? fused : ao, cols = y ? fused : ao;
@@ -45,6 +46,7 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
     const int local_rows = static_cast<int>(grid.row_atoms().size());
     const int local_cols = static_cast<int>(grid.col_atoms().size());
     const int m = local_rows * rows, n = local_cols * cols;
+    const int upper_offset = grid.myrow() > grid.mycol();
     const int atoms = static_cast<int>(grid.atoms().size());
     const double one = 1., zero = 0.;
     // These full K panels selected a much faster vendor NT kernel on gfx906.
@@ -76,12 +78,31 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
                                                   inner, cols, false, y);
         check(GPU_RUNTIME(GetLastError)());
         // B^T A^T is column-major. The alternate pack stores A in column-major order.
-        blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose,
-             transpose_left ? gpu::transpose : gpu::no_transpose, n, m, k, &one, b.ptr(), n,
-             a.ptr(), transpose_left ? m : k, begin == 0 ? &zero : &one, result.ptr(), n));
+        const auto op = transpose_left ? gpu::transpose : gpu::no_transpose;
+        const auto *beta = begin == 0 ? &zero : &one;
+        if (upper) {
+            // Bands give the BLAS kernel rectangular blocks. Scatter still skips
+            // strictly lower pairs within the diagonal band.
+            constexpr int band = 16;
+            for (int first = 0; first < local_rows; first += band) {
+                const int col = first + upper_offset;
+                const int active_rows = std::min(band, local_rows - first) * rows;
+                if (col >= local_cols) continue;
+                const int active_cols = (local_cols - col) * cols;
+                const size_t row = size_t(first) * rows;
+                const size_t column = size_t(col) * cols;
+                const auto *left = a.ptr() + (transpose_left ? row : row * k);
+                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, op,
+                    active_cols, active_rows, k, &one, b.ptr() + column, n,
+                    left, transpose_left ? m : k, beta, result.ptr() + row * n + column, n));
+            }
+        } else {
+            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, op, n, m, k,
+                 &one, b.ptr(), n, a.ptr(), transpose_left ? m : k, beta, result.ptr(), n));
+        }
     }
     scatter_mpi_product<<<(m*n+255)/256, 256>>>(result.ptr(), output, local_rows, local_cols,
-                                                rows, cols, y, !x && !y);
+                                                rows, cols, y, !x && !y, upper_offset, upper);
     check(GPU_RUNTIME(GetLastError)());
 }
 
@@ -118,5 +139,91 @@ void mpi_dense_x_pair(const Grid &grid, const double *coeff, const Buffer<double
             field.ptr(), tile_order.ptr(), nr, nc, fused, ao, false, false);
         check(GPU_RUNTIME(GetLastError)());
         field.swap(tile_order);
+    }
+}
+
+__global__ void add_symmetric_crossed_sigma(const double *sigma21, const double *peer,
+                                           double *output, int local_atoms) {
+    constexpr int ao = dense22::ao;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= local_atoms * local_atoms * ao * ao) return;
+    const int q = i % ao, p = i / ao % ao;
+    const int b = i / (ao*ao) % local_atoms, a = i / (ao*ao*local_atoms);
+    const int mirror = ((b * local_atoms + a) * ao + q) * ao + p;
+    output[i] += sigma21[i] + peer[mirror];
+}
+
+__global__ void fill_term22_lower(double *output, const double *peer, int local_atoms, int row, int col) {
+    constexpr int ao = dense22::ao;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= local_atoms * local_atoms * ao * ao) return;
+    const int q = i % ao, p = i / ao % ao;
+    const int b = i / (ao*ao) % local_atoms, a = i / (ao*ao*local_atoms);
+    if (2*a+row > 2*b+col)
+        output[i] = peer[((b * local_atoms + a) * ao + q) * ao + p];
+}
+
+// The two off-diagonal ranks exchange complete AO tiles. On a diagonal
+// rank the caller can read the local upper tiles directly.
+class MpiSigmaTranspose {
+    const Grid &grid_;
+    int peer_;
+    std::vector<double> host_;
+    Buffer<double> received_;
+
+public:
+    MpiSigmaTranspose(const Grid &grid, int words)
+        : grid_(grid), peer_(grid.mycol() * grid.ncols() + grid.myrow()) {
+        if (peer_ != grid_.rank()) host_.resize(words);
+    }
+
+    const double *exchange(const double *local, const char *stage, int sign, bool audit) {
+        if (host_.empty()) return local;
+        const size_t bytes = host_.size() * sizeof(double);
+        check(GPU_RUNTIME(Memcpy)(host_.data(),local,bytes,gpu::device_to_host));
+        const double started = audit ? MPI_Wtime() : 0.0;
+        if (MPI_Sendrecv_replace(host_.data(),static_cast<int>(host_.size()),MPI_DOUBLE,peer_,0,peer_,0,
+                                 grid_.comm(),MPI_STATUS_IGNORE) != MPI_SUCCESS)
+            throw std::runtime_error("Symmetric CWCG output exchange failed");
+        if (audit)
+            std::fprintf(stderr,"GDLA_MPI_%s_EXCHANGE rank=%d sign=%d bytes=%zu mpi_s=%.9f\n",
+                         stage,grid_.rank(),sign,bytes,MPI_Wtime()-started);
+        received_.upload(host_);
+        return received_.ptr();
+    }
+};
+
+void mirror_mpi_term22(const Grid &grid, Buffer<double> (&out)[2]) {
+    constexpr int ao = dense22::ao;
+    const int local_atoms = grid.row_atoms().size(), words = local_atoms * local_atoms * ao * ao;
+    MpiSigmaTranspose transpose(grid,words);
+    const bool audit = experiment_flag("GDLA_DENSE22_AUDIT");
+    for (int sign = 0; sign < 2; ++sign) {
+        auto *local = out[sign].ptr();
+        const auto *peer = transpose.exchange(local,"TERM22",sign,audit);
+        fill_term22_lower<<<(words+255)/256,256>>>(local,peer,local_atoms,grid.myrow(),grid.mycol());
+        check(GPU_RUNTIME(GetLastError)());
+    }
+}
+
+// Both signs have the same atom ownership. The two off-diagonal ranks
+// exchange complete AO tiles, while the diagonal ranks transpose locally.
+void add_mpi_symmetric_crossed(const Grid &grid, const double *coeff, Buffer<double> (&h)[2],
+                             Buffer<double> (&out)[2], int width, Engine &engine) {
+    constexpr int ao = dense22::ao, tile = dense22::tile;
+    const int local_atoms = grid.row_atoms().size();
+    const int cells = local_atoms * local_atoms, words = cells * ao * ao;
+    MpiSigmaTranspose transpose(grid,words);
+    Buffer<double> sigma21;
+    sigma21.reserve(words);
+    const bool audit = experiment_flag("GDLA_DENSE22_AUDIT");
+    for (int sign = 0; sign < 2; ++sign) {
+        check(GPU_RUNTIME(Memset)(sigma21.ptr(), 0, size_t(words) * sizeof(double)));
+        mpi_dense_product(grid,h[sign].ptr(),coeff,Product::HC,sigma21.ptr(),width,engine);
+        const auto *mirror = transpose.exchange(sigma21.ptr(),"SIGMA21",sign,audit);
+        add_symmetric_crossed_sigma<<<(words+255)/256,256>>>(sigma21.ptr(),mirror,out[sign].ptr(),local_atoms);
+        check(GPU_RUNTIME(GetLastError)());
+        // Reuse the H21 buffer to accumulate H11 independently.
+        check(GPU_RUNTIME(Memset)(h[sign].ptr(),0,size_t(cells)*tile*sizeof(double)));
     }
 }

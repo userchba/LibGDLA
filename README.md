@@ -101,6 +101,21 @@ For Gamma calculations, call `use_gpu()` before `set_parallel`. In the GPU atom-
 
 For HIP builds, configure with `-DGDLA_ENABLE_RCCL=ON` to broadcast Gamma atom-pair self-energy panels directly between devices. This option requires RCCL headers and the RCCL library. With a distinct device per MPI rank, the panel owner gathers resident intermediate tiles on its device, and ranks exchange offsets for up to 64 inner atoms at once. The default build, single-rank calls, and configurations with ranks sharing a device use the MPI panel path.
 
+### Paired real Γ CWCG on multiple GPUs
+
+When the distributed paired path is enabled with `GDLA_MPI_DENSE_PAIR=1`,
+it retains both device layouts of the most recently used coefficient field
+across signed time pairs. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
+per-call upload. Replacing or freeing that coefficient field releases its
+device cache.
+
+The experimental symmetric route is limited to gfx906 with 256 atoms, DZP
+dimensions, a 2 × 2 grid, and 32-atom panels. Enable `GDLA_TEST_SYMMETRIC_CWCG=1`
+after checking block transpose symmetry in W and each signed G. It obtains the
+12 contribution from the transpose of 21. Set `GDLA_TEST_TRIANGULAR_TERM22=1`
+to compute upper atom pairs for 22, and additionally `GDLA_TEST_TRIANGULAR_H11=1`
+to do the same for the 11 closure. Each diagonal AO block is computed in full.
+
 ### Periodic CWCG on CPU and GPU
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. CPU and host-staged GPU panels default to 32 and 256 terms across the communicator. Resident GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.
