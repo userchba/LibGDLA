@@ -137,16 +137,19 @@ after checking block transpose symmetry in W and each signed G. It obtains the
 to compute upper atom pairs for 22, and additionally `GDLA_TEST_TRIANGULAR_H11=1`
 to do the same for the 11 closure. Each diagonal AO block is computed in full.
 
-For real Γ polarizability with uniform atom shapes, `GDLA_DENSE_CHI0=3`
-selects distributed dense half-products and atom-pair closures. Two
-independent options apply to this mode:
+Real Γ GPU polarizability uses atom-pair tiled products by default
+(`GDLA_DENSE_CHI0=0`). For uniform atom shapes, `GDLA_DENSE_CHI0=3`
+selects distributed dense half-products and atom-pair closures.
 
-- `GDLA_CHI0_CACHE=1` retains device coefficients and packed direct panels
+- In mode 3, `GDLA_CHI0_CACHE=1` retains device coefficients and packed direct panels
   across calls on the same grid. The cache keeps one host copy of C to detect
   changes in its values or sparse keys, including in-place changes on one rank.
   Releasing C through the adapter or destroying the grid releases the cache.
-- `GDLA_CHI0_TRIANGLE=1` computes upper atom pairs and restores the lower
-  output blocks after accumulating both signs. At each imaginary time the
+- In tiled mode and mode 3, `GDLA_CHI0_TRIANGLE=1` computes upper atom pairs
+  in the direct and crossed closures and restores the lower output blocks
+  after accumulating both signs. The tiled path supports unequal atom basis
+  sizes. It also skips lower blocks of the Y half-product, while all X blocks
+  remain available to the direct contraction. At each imaginary time the
   solver checks the keys and transpose residual of both real Green matrices.
   In FP64, each sign's maximum absolute difference must be within 64 machine
   epsilons of its maximum magnitude, and each atom-pair block's relative

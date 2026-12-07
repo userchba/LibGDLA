@@ -9,7 +9,8 @@ struct DenseChi0Plan {
     bool triangle, cache;
 };
 
-std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux) {
+std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                            bool &triangle) {
     std::array<int, 3> options{};
     auto &mode = options[0];
     if (grid.rank() == 0) {
@@ -18,13 +19,13 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
             if (std::string_view(value) == "2") mode = 2;
             if (std::string_view(value) == "3") mode = 3;
         }
-        if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
-            options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
+        options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
+        if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice))
             options[2] = experiment_flag("GDLA_CHI0_CACHE");
-        }
     }
     if (MPI_Bcast(options.data(), options.size(), MPI_INT, 0, grid.comm()) != MPI_SUCCESS)
         throw std::runtime_error("MPI failed to select the dense chi0 path");
+    triangle = options[1] != 0;
     const auto &atoms = grid.atoms();
     if (!mode || atoms.size() > dense_chi0_max_atoms ||
         atoms.size() < static_cast<size_t>(std::max(grid.nrows(), grid.ncols())))
@@ -36,7 +37,7 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         if (ao.at(atom) != p || aux.at(atom) != u)
             return {};
     return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode),
-                         options[1] != 0, options[2] != 0};
+                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0};
 }
 
 // Preserve the symbolic output keys of the sparse contraction independently
@@ -185,9 +186,8 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     const std::array<Chi0Adjacency, 2> g_pattern{
         chi0_adjacency(grid, plus), chi0_adjacency(grid, minus)};
     if (plan.triangle && !coeff.triangle_norm)
-        coeff.triangle_norm = chi0_coefficient_norm(grid, p, u, c);
-    const bool upper_only = plan.triangle && chi0_symmetric_g(grid, p, plus, minus, g_pattern,
-                                                              *coeff.triangle_norm);
+        coeff.triangle_norm = chi0_coefficient_norm(grid, ao, aux, c);
+    const bool upper_only = plan.triangle && chi0_symmetric_g(grid, ao, plus, minus, *coeff.triangle_norm);
     const Shape_Vector chi_shape{size_t(u), size_t(u)};
     const Shape_Vector half_shape{size_t(u), size_t(p), size_t(p)};
     Field sum(grid, [&](int, int) { return chi_shape; });

@@ -583,7 +583,7 @@ bool pretranspose_ct_panel(Panel &left, const Panel &right, std::vector<Perm> &t
 }
 template <class Left, class Right>
 void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &first, const Right &second,
-              Product kind, Field &result, Engine &engine) {
+              Product kind, Field &result, Engine &engine, bool upper_only = false) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     Panel left, right;
     std::vector<Perm> transposes;
@@ -598,9 +598,9 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
         const bool pretransposed = can_pretranspose && k_ao == ct_orbitals && k_aux == ct_auxiliaries &&
             pretranspose_ct_panel(left, right, transposes, engine);
         Batch batch;
-        cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
+        cells(grid, [&](size_t id, size_t x, size_t y, int a, int b) {
             const auto *l = left.at(x), *r = right.at(y);
-            if (!l || !r)
+            if ((upper_only && a > b) || !l || !r)
                 return;
             int m = rows[x].orbitals, n = cols[y].orbitals, inner = k_ao;
             if (kind == Product::Y) {
@@ -1965,8 +1965,13 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
                      const Map &minus) {
     DevicePanelScope collectives(grid);
     return run_sweep(grid, "atom pair chi0", [&] {
-        if (const auto plan = dense_chi0_plan(grid, ao, aux))
+        bool triangle = false;
+        if (const auto plan = dense_chi0_plan(grid, ao, aux, triangle))
             return chi0_dense(grid, ao, aux, *plan, c, plus, minus);
+        const bool upper_only = triangle &&
+            chi0_symmetric_g(grid, ao, plus, minus, chi0_coefficient_norm(grid, ao, aux, c));
+        if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT"))
+            std::fprintf(stderr, "GDLA_TILED_CHI0 atoms=%zu upper_only=%d\n", grid.atoms().size(), int(upper_only));
         Engine engine;
         Field sum(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), aux.at(b)}; });
         const auto reversed_c = reversed_coefficients(grid, c);
@@ -1975,15 +1980,19 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
             multiply(grid, ao, aux, c, gn, Product::X, x, engine);
             {
                 Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
-                multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine);
-                chi0_cross(grid, ao, aux, x, y, sum, engine);
+                // Y(A,B) only feeds the crossed closure at (A,B). Every X(A,J)
+                // can still contribute to an upper output through the direct sweep.
+                multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine, upper_only);
+                chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
             }
-            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine);
+            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine, true, upper_only);
         };
         accumulate(plus, minus);
         accumulate(minus, plus);
         auto blocks = sum.download();
-        return detail::release(grid, blocks);
+        auto result = detail::release(grid, blocks);
+        if (upper_only) complete_chi0_triangle(grid, result);
+        return result;
     });
 }
 
