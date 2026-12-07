@@ -137,6 +137,27 @@ after checking block transpose symmetry in W and each signed G. It obtains the
 to compute upper atom pairs for 22, and additionally `GDLA_TEST_TRIANGULAR_H11=1`
 to do the same for the 11 closure. Each diagonal AO block is computed in full.
 
+For real Γ polarizability with uniform atom shapes, `GDLA_DENSE_CHI0=3`
+selects distributed dense half-products and atom-pair closures. Two
+independent options apply to this mode:
+
+- `GDLA_CHI0_CACHE=1` retains device coefficients and packed direct panels
+  across calls on the same grid. The cache keeps one host copy of C to detect
+  changes in its values or sparse keys, including in-place changes on one rank.
+  Releasing C through the adapter or destroying the grid releases the cache.
+- `GDLA_CHI0_TRIANGLE=1` computes upper atom pairs and restores the lower
+  output blocks after accumulating both signs. At each imaginary time the
+  solver checks the keys and transpose residual of both real Green matrices.
+  In FP64, each sign's maximum absolute difference must be within 64 machine
+  epsilons of its maximum magnitude, and each atom-pair block's relative
+  difference must be at most `8 * n_AO * epsilon`. For each sign let `d`
+  be the maximum absolute transpose difference and `M` the maximum absolute
+  entry. With `L` the largest coefficient row one-norm (summed over both AO
+  indices), the absolute change from mirroring each response entry is bounded
+  by `4 L² (d_plus M_minus + d_minus M_plus)` before GEMM rounding. The
+  solver requires a finite bound at most `1e-10` and otherwise computes both
+  orientations. With coefficient caching enabled, it reuses `L` until C changes.
+
 ### Periodic CWCG on CPU and GPU
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. CPU panels default to 32 terms across the communicator. GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.

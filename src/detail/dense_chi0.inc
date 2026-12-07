@@ -6,17 +6,24 @@ enum class Chi0DirectMode { Dense = 1, AtomPairMPI = 2, AtomPairDevice = 3 };
 struct DenseChi0Plan {
     BasisPair basis;
     Chi0DirectMode direct;
+    bool triangle, cache;
 };
 
 std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux) {
-    int mode = 0;
-    if (grid.rank() == 0)
+    std::array<int, 3> options{};
+    auto &mode = options[0];
+    if (grid.rank() == 0) {
         if (const char *value = std::getenv("GDLA_DENSE_CHI0")) {
             if (std::string_view(value) == "1") mode = 1;
             if (std::string_view(value) == "2") mode = 2;
             if (std::string_view(value) == "3") mode = 3;
         }
-    if (MPI_Bcast(&mode, 1, MPI_INT, 0, grid.comm()) != MPI_SUCCESS)
+        if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
+            options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
+            options[2] = experiment_flag("GDLA_CHI0_CACHE");
+        }
+    }
+    if (MPI_Bcast(options.data(), options.size(), MPI_INT, 0, grid.comm()) != MPI_SUCCESS)
         throw std::runtime_error("MPI failed to select the dense chi0 path");
     const auto &atoms = grid.atoms();
     if (!mode || atoms.size() > dense_chi0_max_atoms ||
@@ -28,7 +35,8 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
     for (int atom : atoms)
         if (ao.at(atom) != p || aux.at(atom) != u)
             return {};
-    return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode)};
+    return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode),
+                         options[1] != 0, options[2] != 0};
 }
 
 // Preserve the symbolic output keys of the sparse contraction independently
@@ -51,6 +59,8 @@ Chi0Adjacency chi0_adjacency(const Grid &grid, const Map &source) {
             rows[i].set(j, present[i * n + j] != 0);
     return rows;
 }
+
+#include "chi0_triangle.inc"
 
 void mark_chi0_blocks(const Grid &grid, const Chi0Adjacency &c, const Chi0Adjacency &gp,
                       const Chi0Adjacency &gn, Field &x, Field &y, Field *direct_sum) {
@@ -133,27 +143,51 @@ void chi0_dense_direct(const Grid &grid, int p, int u, const double *c, const do
     }
 }
 
+#include "chi0_coefficients.inc"
+
 Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Plan plan,
                const Map &c, const Map &plus, const Map &minus) {
     const int p = plan.basis.orbitals, u = plan.basis.auxiliaries;
     const int tile = u * p * p, width = mpi_dense_width(grid);
     const bool atom_pair_direct = plan.direct != Chi0DirectMode::Dense;
     const bool allow_device_broadcast = plan.direct == Chi0DirectMode::AtomPairDevice;
-#ifdef GDLA_ENABLE_RCCL
+#ifdef GDLA_ENABLE_NCCL
+    int nccl = grid.rank() == 0 && experiment_flag("GDLA_CHI0_NCCL");
+    rccl_panels::check_mpi(MPI_Bcast(&nccl, 1, MPI_INT, 0, grid.comm()));
+    rccl_panels::Communicators collectives(grid, nccl && allow_device_broadcast);
+#elif defined(GDLA_ENABLE_RCCL)
     rccl_panels::Communicators collectives(grid);
 #endif
     Engine engine;
-    Buffer<double> coeff, reversed, g[2];
-    upload_fixed_owned(grid, c, tile, coeff);
-    auto reversed_c = reversed_coefficients(grid, c);
-    upload_fixed_owned(grid, reversed_c, tile, reversed);
-    if (!atom_pair_direct)
-        reversed_c.clear();
+    int device = -1;
+    if (plan.cache) check(GPU_RUNTIME(GetDevice)(&device));
+    auto *cached = plan.cache ? find_chi0_coefficients(grid, c, p, u, device) : nullptr;
+    std::unique_ptr<Chi0Coefficients> fresh;
+    if (!cached) {
+        fresh = std::make_unique<Chi0Coefficients>();
+        if (plan.cache) {
+            fresh->device = device;
+            fresh->ao = p;
+            fresh->aux = u;
+            for (const auto &[key, tile] : c)
+                fresh->reference.emplace(key, tile.copy());
+        }
+        upload_fixed_owned(grid, c, tile, fresh->forward);
+        fresh->reversed_c = reversed_coefficients(grid, plan.cache ? fresh->reference : c);
+        upload_fixed_owned(grid, fresh->reversed_c, tile, fresh->reverse);
+        if (!atom_pair_direct) fresh->reversed_c.clear();
+        fresh->adjacency = chi0_adjacency(grid, c);
+    }
+    auto &coeff = cached ? *cached : *fresh;
+    Buffer<double> g[2];
     upload_fixed_owned(grid, plus, p * p, g[0]);
     upload_fixed_owned(grid, minus, p * p, g[1]);
-    const auto c_pattern = chi0_adjacency(grid, c);
     const std::array<Chi0Adjacency, 2> g_pattern{
         chi0_adjacency(grid, plus), chi0_adjacency(grid, minus)};
+    if (plan.triangle && !coeff.triangle_norm)
+        coeff.triangle_norm = chi0_coefficient_norm(grid, p, u, c);
+    const bool upper_only = plan.triangle && chi0_symmetric_g(grid, p, plus, minus, g_pattern,
+                                                              *coeff.triangle_norm);
     const Shape_Vector chi_shape{size_t(u), size_t(u)};
     const Shape_Vector half_shape{size_t(u), size_t(p), size_t(p)};
     Field sum(grid, [&](int, int) { return chi_shape; });
@@ -162,24 +196,29 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     for (int sign = 0; sign < 2; ++sign) {
         x.clear_live();
         y.clear_live();
-        mark_chi0_blocks(grid, c_pattern, g_pattern[sign], g_pattern[1 - sign], x, y,
+        mark_chi0_blocks(grid, coeff.adjacency, g_pattern[sign], g_pattern[1 - sign], x, y,
                          atom_pair_direct ? nullptr : &sum);
-        mpi_dense_product(grid, coeff.ptr(), g[1 - sign].ptr(), Product::X, x.data(), width, engine, p, u);
-        mpi_dense_product(grid, g[sign].ptr(), reversed.ptr(), Product::Y, y.data(), width, engine, p, u);
-        chi0_cross(grid, ao, aux, x, y, sum, engine);
+        mpi_dense_product(grid, coeff.forward.ptr(), g[1 - sign].ptr(), Product::X, x.data(), width, engine, p, u);
+        mpi_dense_product(grid, g[sign].ptr(), coeff.reverse.ptr(), Product::Y, y.data(), width, engine, p, u);
+        chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
         if (atom_pair_direct) {
-            chi0_direct(grid, ao, aux, x, reversed_c, sign == 0 ? plus : minus, sum, engine,
-                        allow_device_broadcast);
+            chi0_direct(grid, ao, aux, x, coeff.reversed_c, sign == 0 ? plus : minus, sum, engine,
+                        allow_device_broadcast, upper_only, plan.cache ? &coeff.direct_panels : nullptr);
         } else {
-            chi0_dense_direct(grid, p, u, reversed.ptr(), g[sign].ptr(), x.data(), sum.data(), width, engine);
+            chi0_dense_direct(grid, p, u, coeff.reverse.ptr(), g[sign].ptr(), x.data(), sum.data(), width, engine);
         }
     }
     if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT")) {
+        if (plan.cache)
+            std::fprintf(stderr, "GDLA_CHI0_CACHE hit=%d direct_panels=%zu\n", int(cached != nullptr),
+                         coeff.direct_panels.size());
         std::fprintf(stderr, "GDLA_DENSE_CHI0 atoms=%zu ao=%d aux=%d grid=%dx%d panel=%d mode=%d\n",
                      grid.atoms().size(), p, u, grid.nrows(), grid.ncols(), width, static_cast<int>(plan.direct));
         if (atom_pair_direct) {
             const char *transport = "mpi";
-#ifdef GDLA_ENABLE_RCCL
+#ifdef GDLA_ENABLE_NCCL
+            if (allow_device_broadcast && rccl_panels::Communicators::active()) transport = "nccl";
+#elif defined(GDLA_ENABLE_RCCL)
             if (allow_device_broadcast && rccl_panels::Communicators::active()) transport = "rccl";
 #endif
             std::fprintf(stderr, "GDLA_CHI0_DIRECT_TRANSPORT mode=%d transport=%s\n",
@@ -187,5 +226,15 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
         }
     }
     auto blocks = sum.download();
-    return detail::release(grid, blocks);
+    auto result = detail::release(grid, blocks);
+    if (upper_only) complete_chi0_triangle(grid, result);
+    if (plan.cache && fresh) {
+        // The complete J sweep stored offsets even for an empty coefficient
+        // panel. Subsequent calls consume only the resident permuted panels.
+        fresh->reversed_c.clear();
+        if (MPI_Comm_set_attr(grid.comm(), chi0_cache_key(), fresh.get()) != MPI_SUCCESS)
+            throw std::runtime_error("Failed to retain the chi0 coefficients");
+        fresh.release();
+    }
+    return result;
 }

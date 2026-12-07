@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -1852,7 +1853,7 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
 
 namespace {
 void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Field &y,
-                Field &sum, Engine &engine) {
+                Field &sum, Engine &engine, bool upper_only = false) {
     // Chunk the Y permutation; X and the output stay resident throughout.
     struct Cell {
         size_t id;
@@ -1884,7 +1885,7 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
     cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
         const auto *xp = x.at(id);
         const auto *yp = y.at(id);
-        if (!xp || !yp)
+        if ((upper_only && a > b) || !xp || !yp)
             return;
         const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
         const size_t span = size_t(v) * p * s;
@@ -1896,8 +1897,15 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
     flush();
 }
 
+struct Chi0DirectPanel {
+    std::vector<unsigned long long> offsets;
+    Buffer<double> data;
+};
+using Chi0DirectPanels = std::map<int, Chi0DirectPanel>;
+
 void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &reversed_c,
-                 const Map &gp, Field &sum, Engine &engine, bool allow_device_broadcast = true) {
+                 const Map &gp, Field &sum, Engine &engine, bool allow_device_broadcast = true,
+                 bool upper_only = false, Chi0DirectPanels *panels = nullptr) {
     Panel weight;
     weight.set(local_weights(grid, gp));
     std::vector<double>().swap(weight.host);
@@ -1905,11 +1913,17 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
     Buffer<double> lp, rp;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row, false, allow_device_broadcast);
-        right.share(grid, reversed_c, j, Scope::Column, false, allow_device_broadcast);
+        auto *saved = panels ? &(*panels)[j] : nullptr;
+        const bool pack_right = !saved || saved->offsets.empty();
+        if (pack_right) {
+            right.share(grid, reversed_c, j, Scope::Column, false, allow_device_broadcast);
+            if (saved) saved->offsets = right.packed.offsets;
+        }
         const auto &lo = left.packed.offsets;
-        const auto &ro = right.packed.offsets;
+        const auto &ro = saved ? saved->offsets : right.packed.offsets;
+        auto &right_data = saved ? saved->data : rp;
         lp.reserve(lo.back());
-        rp.reserve(ro.back());
+        right_data.reserve(ro.back());
         std::vector<Perm> perms;
         const int q = ao.at(j);
         for (size_t ix = 0; ix < grid.row_atoms().size(); ++ix)
@@ -1918,17 +1932,17 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
                 perms.push_back({left.at(ix), lp.ptr() + lo[ix], int(aux.at(a)), int(ao.at(a)), q, false});
             }
         for (size_t iy = 0; iy < grid.col_atoms().size(); ++iy)
-            if (right.at(iy)) {
+            if (pack_right && ro[iy] != ro[iy + 1]) {
                 int b = grid.col_atoms()[iy];
-                perms.push_back({right.at(iy), rp.ptr() + ro[iy], int(aux.at(b)), int(ao.at(b)), q, true});
+                perms.push_back({right.at(iy), right_data.ptr() + ro[iy], int(aux.at(b)), int(ao.at(b)), q, true});
             }
         engine.swap(perms);
         WeightedBatch batch(engine, Weight::BothCenters);
         cells(grid, [&](size_t id, size_t ix, size_t iy, int a, int b) {
-            if (!left.at(ix) || !right.at(iy) || !weight.at(id))
+            if ((upper_only && a > b) || !left.at(ix) || ro[iy] == ro[iy + 1] || !weight.at(id))
                 return;
             int u = ao.at(a), p = aux.at(a), v = ao.at(b), s = aux.at(b);
-            batch.push({u, v, p, s, q, lp.ptr() + lo[ix], rp.ptr() + ro[iy], weight.at(id), sum.output(id),
+            batch.push({u, v, p, s, q, lp.ptr() + lo[ix], right_data.ptr() + ro[iy], weight.at(id), sum.output(id),
                         size_t(v) * p * q});
         });
         batch.flush();
@@ -1937,6 +1951,15 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
 
 #include "detail/dense_chi0.inc"
 } // namespace
+
+void release_chi0_coefficients(const Grid &grid) {
+    int present = 0;
+    Chi0Coefficients *value = nullptr;
+    const int key = chi0_cache_key();
+    if (MPI_Comm_get_attr(grid.comm(), key, &value, &present) != MPI_SUCCESS ||
+        (present && MPI_Comm_delete_attr(grid.comm(), key) != MPI_SUCCESS))
+        throw std::runtime_error("Failed to release the chi0 coefficient cache");
+}
 
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
                      const Map &minus) {

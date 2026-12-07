@@ -3,6 +3,7 @@
 #include <RI/physics/RPA.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
@@ -207,6 +208,117 @@ void run(bool gpu, int rank, int ranks) {
         if (!rank) std::cout << '\n';
     }
 }
+
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+void check_gamma_chi0(int rank) {
+    namespace pair = gdla::contractions::detail::Pair2D;
+    namespace loop = gdla::contractions::detail::Loop3;
+    const pair::Atoms ids{10, 11, 12, 13, 14};
+    const pair::Grid grid(MPI_COMM_WORLD, ids);
+    pair::Sizes orbitals, auxiliaries;
+    pair::Map c, gp, gn;
+    for (int a : ids) {
+        orbitals[a] = 2;
+        auxiliaries[a] = 3;
+        for (int b : ids) {
+            if (grid.owner(a,b) != rank) continue;
+            if (a != ids.back() && (a + b) % 4 != 1) {
+                pair::Tile tile({3,2,2});
+                for (int k = 0; k < 12; ++k) tile.ptr()[k] = std::sin(3*a + b + k);
+                c.emplace(std::make_pair(a,b), std::move(tile));
+            }
+            if (std::min(a,b) == 12 && std::max(a,b) == 13) continue;
+            pair::Tile pos({2,2}), neg({2,2});
+            for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) {
+                const int lo = std::min(2*a+i, 2*b+j), hi = std::max(2*a+i, 2*b+j);
+                pos.ptr()[2*i+j] = std::sin(2*lo + hi);
+                neg.ptr()[2*i+j] = std::cos(lo + 3*hi);
+            }
+            gp.emplace(std::make_pair(a,b), std::move(pos));
+            gn.emplace(std::make_pair(a,b), std::move(neg));
+        }
+    }
+    const loop::Dims dims{auxiliaries, orbitals, orbitals};
+    loop::Contractions reference(grid, dims, dims, 0, false), candidate(grid, dims, dims, 0, true);
+    setenv("GDLA_DENSE_CHI0", "3", 1);
+    setenv("GDLA_CHI0_CACHE", "1", 1);
+    setenv("GDLA_CHI0_TRIANGLE", "1", 1);
+    auto compare_chi = [&] {
+        const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn);
+        int valid = ref.size() == got.size();
+        double error = 0;
+        for (const auto &[key, value] : ref) {
+            auto found = got.find(key);
+            if (found == got.end() || grid.owner(key.first,key.second) != rank ||
+                found->second.shape.size() != 2 || found->second.shape[0] != 3 || found->second.shape[1] != 3) {
+                valid = 0;
+                continue;
+            }
+            for (int k = 0; k < 9; ++k) {
+                const auto delta = std::abs(value.ptr()[k] - found->second.ptr()[k]);
+                if (!std::isfinite(delta)) valid = 0;
+                error = std::max(error, delta);
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, grid.comm());
+        MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, grid.comm());
+        if (!valid || error > 1e-11) throw std::runtime_error("Gamma chi0 cache or triangle regression");
+    };
+    compare_chi(); // symmetric signed G, cold cache
+    compare_chi(); // same inputs, warm cache
+    if (grid.owner(10,10) == rank) c.at({10,10}).ptr()[0] += 2.0;
+    compare_chi(); // a mutable tile on one rank invalidates all C panels
+    if (grid.owner(10,10) == rank) c.erase({10,10});
+    compare_chi(); // changed coefficient sparsity
+    double original = 0;
+    if (grid.owner(10,11) == rank) {
+        auto &element = gp.at({10,11}).ptr()[0];
+        original = element;
+        element += 0.25;
+    }
+    compare_chi(); // nonsymmetric values with symmetric keys
+    if (grid.owner(10,11) == rank) {
+        gp.at({10,11}).ptr()[0] = original;
+        gn.erase({10,11});
+    }
+    compare_chi(); // only one orientation of a signed G tile is retained
+    candidate.release_gpu_workspace();
+    compare_chi(); // explicit release permits a fresh build on the same grid
+    // Only AO 0 and auxiliary 0 participate. With C_AA=C_BB=1e8,
+    // chi_AB=4*C_AA*C_BB*Gplus_AB*Gminus_AB for both orientations.
+    c.clear(); gp.clear(); gn.clear();
+    for (int a : {10,11}) for (int b : {10,11}) {
+        if (grid.owner(a,b) != rank) continue;
+        if (a == b) {
+            pair::Tile coefficient({3,2,2});
+            coefficient.ptr()[0] = 1e8;
+            c.emplace(std::make_pair(a,b),std::move(coefficient));
+        }
+        pair::Tile pos({2,2}), neg({2,2});
+        pos.ptr()[0] = a == b ? 1.0 : (a < b ? 1e-16 : 2e-16);
+        neg.ptr()[0] = a == b ? 0.0 : 1.0;
+        gp.emplace(std::make_pair(a,b),std::move(pos));
+        gn.emplace(std::make_pair(a,b),std::move(neg));
+    }
+    for (bool unit_entry_in_weak_block : {false, true}) {
+        if (unit_entry_in_weak_block) {
+            // AO 1 does not enter C. Adding a symmetric O(1) entry to the
+            // very same block hides AO 0's asymmetry from block-relative tests.
+            for (auto &[key, tile] : gp)
+                if (key.first != key.second) tile.ptr()[3] = 1.;
+        }
+        const auto weak = candidate.chi0(c, gp, gn);
+        for (int a : {10,11}) {
+            const int b = 21-a;
+            if (grid.owner(a,b) != rank) continue;
+            const double expected = a == 10 ? 4.0 : 8.0;
+            if (!(std::abs(weak.at({a,b}).ptr()[0] - expected) < 1e-12))
+                throw std::runtime_error("Weak asymmetric Green component was mirrored");
+        }
+    }
+    if (!rank) std::cout << "Gamma chi0 cache and triangle passed\n";
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
@@ -216,7 +328,14 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
-        run(argc == 2 && std::string(argv[1]) == "--gpu", rank, ranks);
+        const bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        const bool only_chi = argc == 2 && std::string(argv[1]) == "--gamma-chi0";
+        if (!only_chi) run(gpu, rank, ranks);
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu || only_chi) check_gamma_chi0(rank);
+#else
+        if (only_chi) throw std::runtime_error("Gamma chi0 test requires GPU atom-pair kernels");
+#endif
     } catch (const std::exception& e) {
         std::cerr << "rank " << rank << ": " << e.what() << '\n';
         MPI_Abort(MPI_COMM_WORLD, 1);
