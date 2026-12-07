@@ -88,17 +88,19 @@ __global__ void pack_mpi_h11_c(const double *strip, double *packed, int nr, int 
     packed[i]=strip[(((a*nr+partner)*aux+u)*ao+p)*ao+orb];
 }
 
+template<bool transposed>
 __global__ void pack_mpi_h11_g(const double *g0, const double *g1, double *packed, int nc, int count) {
     constexpr int ao=dense22::ao;
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= nc*count*2*ao*ao) return;
     const int p=i%ao, a=i/ao%count, s=i/(ao*count)%ao, sign=i/(ao*count*ao)%2;
     const int b=i/(count*2*ao*ao);
-    packed[i]=(sign ? g1 : g0)[((a*nc+b)*ao+p)*ao+s];
+    const int offset = transposed ? ((b*count+a)*ao+p)*2*ao+sign*ao+s : i;
+    packed[offset]=(sign ? g1 : g0)[((a*nc+b)*ao+p)*ao+s];
 }
 
 void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *g0,
-             const double *g1, double *h0, double *h1, int width, Engine &engine) {
+             const double *g1, double *h0, double *h1, int width, bool transposed, Engine &engine) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size();
     const int rows=nr*ao, m=rows*aux;
@@ -116,7 +118,10 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
         const int cwords=count*nr*tile, gwords=count*nc*2*ao*ao;
         pack_mpi_h11_c<<<(cwords+255)/256,256>>>(cs,c.ptr(),nr,count);
         check(GPU_RUNTIME(GetLastError)());
-        pack_mpi_h11_g<<<(gwords+255)/256,256>>>(gp,gm,greens.ptr(),nc,count);
+        if (transposed)
+            pack_mpi_h11_g<true><<<(gwords+255)/256,256>>>(gp,gm,greens.ptr(),nc,count);
+        else
+            pack_mpi_h11_g<false><<<(gwords+255)/256,256>>>(gp,gm,greens.ptr(),nc,count);
         check(GPU_RUNTIME(GetLastError)());
         for (int b=0; b<nc; ++b) {
             for (int p=0; p<ao; ++p) {
@@ -124,9 +129,18 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
                     rows,aux,aux,&one,c.ptr()+p*m,rows,ao*m,ws+b*aux*aux,aux,nc*aux*aux,
                     &zero,wg.ptr()+p*m,rows,ao*m,count));
             }
-            blas(GPU_BLAS(Dgemm)(engine.handle,gpu::no_transpose,gpu::no_transpose,m,2*ao,k,
-                &one,wg.ptr(),m,greens.ptr()+b*2*ao*k,k,&zero,result.ptr(),m));
-            add_h11_panel<<<(2*nr*tile+255)/256,256>>>(result.ptr(),h0,h1,nc,b,0,nr);
+            const auto *gb = greens.ptr() + size_t(b)*2*ao*k;
+            const int blocks = (2*nr*tile+255)/256;
+            if (transposed) {
+                // Form G^T (C^T W)^T with the signed orbitals as rows.
+                blas(GPU_BLAS(Dgemm)(engine.handle,gpu::no_transpose,gpu::transpose,2*ao,m,k,
+                    &one,gb,2*ao,wg.ptr(),m,&zero,result.ptr(),2*ao));
+                add_h11_panel<true><<<blocks,256>>>(result.ptr(),h0,h1,nc,b,0,nr);
+            } else {
+                blas(GPU_BLAS(Dgemm)(engine.handle,gpu::no_transpose,gpu::no_transpose,m,2*ao,k,
+                    &one,wg.ptr(),m,gb,k,&zero,result.ptr(),m));
+                add_h11_panel<false><<<blocks,256>>>(result.ptr(),h0,h1,nc,b,0,nr);
+            }
             check(GPU_RUNTIME(GetLastError)());
         }
     }

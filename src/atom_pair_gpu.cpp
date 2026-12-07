@@ -1367,6 +1367,9 @@ bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const
     detail::check_field(grid,g1,ao,aux,'G');
     run_sweep(grid,"distributed dense signed pair",[&] {
         const int width = mpi_dense_width(grid);
+        // The C256, 2x2, J=32 geometry was benchmarked on gfx906.
+        const bool c256_gfx906 = n == 256 && grid.nrows() == 2 && grid.ncols() == 2 &&
+                                width == 32 && supports_ct_pretranspose();
         const int cells = static_cast<int>(grid.row_atoms().size()*grid.col_atoms().size());
         constexpr int p=dense22::ao, u=dense22::aux, tile=dense22::tile;
 #ifdef GDLA_ENABLE_RCCL
@@ -1391,7 +1394,8 @@ bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const
             mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),true,engine);
             x[z].release();
         }
-        mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),width,engine);
+        mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),
+                width,c256_gfx906,engine);
         std::array<Map,2> completed;
         for (int z=0; z<2; ++z) {
             mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine);
@@ -1417,8 +1421,8 @@ bool try_contract_mpi_dense_pair_device(const Grid &grid, const Sizes &ao, const
         }
         sigma=std::move(completed);
         if (grid.rank()==0 && experiment_flag("GDLA_DENSE22_AUDIT"))
-            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1\n",
-                         n,grid.nrows(),grid.ncols(),width);
+            std::fprintf(stderr,"GDLA_MPI_DENSE_PAIR n=%d grid=%dx%d panel=%d h11_gemm=1 term22_gemm=1 h11_nt=%d\n",
+                         n,grid.nrows(),grid.ncols(),width,int(c256_gfx906));
     });
     return true;
 }
