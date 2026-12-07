@@ -6,13 +6,13 @@ enum class Chi0DirectMode { Dense = 1, AtomPairMPI = 2, AtomPairDevice = 3 };
 struct DenseChi0Plan {
     BasisPair basis;
     Chi0DirectMode direct;
-    bool triangle, cache;
+    bool triangle, cache, pack_output;
     int group_width;
 };
 
 std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                             bool &triangle) {
-    std::array<int, 4> options{0, 0, 0, 1};
+    std::array<int, 5> options{0, 0, 0, 1, 0};
     auto &mode = options[0];
     if (grid.rank() == 0) {
         if (const char *value = std::getenv("GDLA_DENSE_CHI0")) {
@@ -23,6 +23,7 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
         if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
             options[2] = experiment_flag("GDLA_CHI0_CACHE");
+            options[4] = experiment_flag("GDLA_CHI0_PACK_OUTPUT");
             if (const char *value = std::getenv("GDLA_CHI0_J_GROUP")) {
                 for (int width : {2, 4, 8})
                     if (std::to_string(width) == value) options[3] = width;
@@ -43,7 +44,7 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
         if (ao.at(atom) != p || aux.at(atom) != u)
             return {};
     return DenseChi0Plan{{static_cast<int>(p), static_cast<int>(u)}, static_cast<Chi0DirectMode>(mode),
-                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0, options[3]};
+                         mode == static_cast<int>(Chi0DirectMode::AtomPairDevice) && triangle, options[2] != 0, options[4] != 0, options[3]};
 }
 
 // Preserve the symbolic output keys of the sparse contraction independently
@@ -244,7 +245,13 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
                          static_cast<int>(plan.direct), transport);
         }
     }
-    auto blocks = sum.download();
+    bool pack_output = plan.pack_output && upper_only;
+#if !defined(__HIP_PLATFORM_AMD__)
+    pack_output = pack_output && grid.size() == 1;
+#endif
+    if (pack_output && !grid.rank() && experiment_flag("GDLA_DENSE_CHI0_AUDIT"))
+        std::fprintf(stderr, "GDLA_CHI0_PACK_OUTPUT active=1\n");
+    auto blocks = pack_output ? sum.download_upper() : sum.download();
     auto result = detail::release(grid, blocks);
     if (upper_only) complete_chi0_triangle(grid, result);
     if (plan.cache && fresh) {

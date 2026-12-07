@@ -210,6 +210,14 @@ template <class Func> void cells(const Grid &grid, Func work) {
 }
 // Keep output accumulators on device over the entire MPI inner-atom sweep.
 // A missing atom-pair contribution is distinct from allocating a numerical zero.
+// Pack only initialized, uniform output tiles for a bounded device-to-host copy.
+__global__ void gather_output_tiles(const double *tiles, double *packed, const size_t *ids, size_t words) {
+    const size_t tile = blockIdx.y;
+    for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x; i < words;
+         i += size_t(gridDim.x)*blockDim.x)
+        packed[tile*words+i] = tiles[ids[tile]*words+i];
+}
+
 class Field {
     std::vector<Shape_Vector> shapes_;
     std::vector<size_t> offsets_{0};
@@ -267,6 +275,42 @@ class Field {
                    panel.data.ptr(), panel.segments.ptr(), segments.size());
         check(GPU_RUNTIME(GetLastError)());
     }
+    std::vector<Tile> download_upper() {
+        std::vector<Tile> result(shapes_.size());
+        if (shapes_.empty()) return result;
+        const size_t words = offsets_[1];
+        if (!words || offsets_.back() != words*shapes_.size())
+            throw std::logic_error("packed chi0 download requires uniform tiles");
+        std::vector<size_t> ids;
+        ids.reserve(shapes_.size());
+        for (size_t tile = 0; tile < live_.size(); ++tile)
+            if (live_[tile]) ids.push_back(tile);
+        if (ids.empty()) return result;
+        if (ids.size() == shapes_.size()) return download();
+
+        const size_t bytes = words*sizeof(double);
+        const size_t capacity = std::min({ids.size(), size_t(4096), std::max<size_t>(1, (32u<<20)/bytes)});
+        Buffer<size_t> selected;
+        selected.upload(ids);
+        Buffer<double> packed;
+        packed.reserve(capacity*words);
+        std::unique_ptr<double[]> host(new double[capacity*words]);
+        const auto blocks = std::min<size_t>(65535, (words+255)/256);
+        for (size_t first = 0; first < ids.size(); first += capacity) {
+            const size_t count = std::min(capacity, ids.size()-first);
+            gather_output_tiles<<<dim3(blocks,count),256>>>(data_.ptr(), packed.ptr(), selected.ptr()+first, words);
+            check(GPU_RUNTIME(GetLastError)());
+            check(GPU_RUNTIME(Memcpy)(host.get(), packed.ptr(), count*bytes, gpu::device_to_host));
+#pragma omp parallel for schedule(static) if (count*words > 65536)
+            for (size_t i = 0; i < count; ++i) {
+                const size_t tile = ids[first+i];
+                result[tile] = Tile(shapes_[tile]);
+                std::copy_n(host.get()+i*words, words, result[tile].ptr());
+            }
+        }
+        return result;
+    }
+
     std::vector<Tile> download() {
         std::vector<Tile> result(shapes_.size());
         std::vector<double> host(offsets_.back());
