@@ -8,15 +8,17 @@
 
 #if DDLA_HAS_GPU
 #include "GPU_Backend.h"
-#include <exception>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -324,41 +326,166 @@ struct SummaPanels {
     double* right;
 };
 
-// Each process row and column receives a panel for the current K block.
-template<class PreparePanels, class Multiply>
-void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
-           const PreparePanels& prepare_panels, const Multiply& multiply) {
+inline bool summa_has_work(const Matrix& a, const Matrix& b, Matrix& c, double beta) {
     const auto& grid = a.layout();
     if (&grid != &b.layout() || &grid != &c.layout() || a.cols() != b.rows() ||
         a.rows() != c.rows() || b.cols() != c.cols() || &a == &c || &b == &c)
         throw std::invalid_argument("Incompatible block-cyclic GEMM operands");
-    if (!c.rows() || !c.cols()) return;
+    if (!c.rows() || !c.cols()) return false;
+    if (a.cols()) return true;
+    for (std::size_t i = 0; i < c.local_rows() * c.local_cols(); ++i)
+        c.data()[i] = beta == 0.0 ? 0.0 : c.data()[i] * beta;
+    return false;
+}
+
+struct SummaPanel {
+    std::size_t first, blocks, stride, k;
+    int a_root, b_root;
+};
+
+template<class Visit>
+void for_summa_panel(const Matrix& a, std::size_t tiles, const Visit& visit) {
+    const auto& grid = a.layout();
+    const std::size_t width = grid.block(), blocks = (a.cols() + width - 1) / width;
+    const std::size_t period = std::lcm(grid.nrows(), grid.ncols());
+    // Blocks separated by the process-grid period share both broadcast roots.
+    for (std::size_t base = 0; base < blocks; base += tiles * period) {
+        for (std::size_t first = base; first < std::min(base + period, blocks); ++first) {
+            const auto count = std::min(tiles, 1 + (blocks - 1 - first) / period);
+            const auto last = first + (count - 1) * period;
+            const auto k = (count - 1) * width + std::min(width, a.cols() - last * width);
+            visit(SummaPanel{first, count, period, k, int(first % grid.ncols()), int(first % grid.nrows())});
+        }
+    }
+}
+
+inline void pack_summa_panel(const Matrix& a, const Matrix& b, const SummaPanel& panel, SummaPanels data) {
+    const auto& grid = a.layout();
+    const std::size_t m = a.local_rows(), n = b.local_cols(), width = grid.block();
+    const std::size_t first = panel.first * width;
+    if (grid.mycol() == panel.a_root && m) {
+        if (panel.blocks == 1 || panel.stride == std::size_t(grid.ncols())) {
+            const auto col = a.local_col(first);
+            for (std::size_t row = 0; row < m; ++row)
+                std::copy_n(a.data() + row * a.local_cols() + col, panel.k, data.left + row * panel.k);
+        } else {
+            for (std::size_t q = 0; q < panel.blocks; ++q) {
+                const auto col = a.local_col(first + q * panel.stride * width);
+                const auto k = std::min(width, panel.k - q * width);
+                for (std::size_t row = 0; row < m; ++row)
+                    std::copy_n(a.data() + row * a.local_cols() + col, k, data.left + row * panel.k + q * width);
+            }
+        }
+    }
+    if (grid.myrow() == panel.b_root && n) {
+        if (panel.blocks == 1 || panel.stride == std::size_t(grid.nrows())) {
+            std::copy_n(b.data() + b.local_row(first) * n, panel.k * n, data.right);
+        } else {
+            for (std::size_t q = 0; q < panel.blocks; ++q) {
+                const auto row = b.local_row(first + q * panel.stride * width);
+                const auto k = std::min(width, panel.k - q * width);
+                std::copy_n(b.data() + row * n, k * n, data.right + q * width * n);
+            }
+        }
+    }
+}
+
+template<class PreparePanels, class Multiply>
+void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
+           const PreparePanels& prepare_panels, const Multiply& multiply, std::size_t tiles = 1) {
+    if (!summa_has_work(a, b, c, beta)) return;
+    const auto& grid = a.layout();
     const std::size_t m = c.local_rows(), n = c.local_cols();
-    if (!a.cols()) {
-        for (std::size_t i = 0; i < m * n; ++i)
-            c.data()[i] = beta == 0.0 ? 0.0 : c.data()[i] * beta;
-        return;
+    const auto capacity = std::min(tiles * grid.block(), a.cols());
+    const auto data = prepare_panels(m * capacity, capacity * n);
+    for_summa_panel(a, tiles, [&](const SummaPanel& panel) {
+        pack_summa_panel(a, b, panel, data);
+        detail::broadcast(data.left, m * panel.k, panel.a_root, grid.row_comm());
+        detail::broadcast(data.right, panel.k * n, panel.b_root, grid.col_comm());
+        if (m && n)
+            multiply(data.left, data.right, int(m), int(n), int(panel.k), panel.first == 0 ? beta : 1.0);
+    });
+}
+
+class PendingSummaPanel {
+public:
+    ~PendingSummaPanel() { wait(); }
+
+    void reserve(std::size_t left, std::size_t right) {
+        left_.resize(left);
+        right_.resize(right);
+        const auto requests = chunks(left) + chunks(right);
+        if (requests > INT_MAX) throw std::length_error("Too many nonblocking CWCG broadcasts");
+        requests_.resize(requests, MPI_REQUEST_NULL);
     }
 
-    const std::size_t width = grid.block();
-    const std::size_t capacity = std::min(width, a.cols());
-    const auto panels = prepare_panels(m * capacity, capacity * n);
-    for (std::size_t k0 = 0; k0 < a.cols(); k0 += width) {
-        const std::size_t block = k0 / width;
-        const std::size_t k = std::min(width, a.cols() - k0);
-        const int a_root = int(block % grid.ncols()), b_root = int(block % grid.nrows());
-        if (grid.mycol() == a_root) {
-            const std::size_t col = a.local_col(k0);
-            for (std::size_t row = 0; row < m; ++row)
-                std::copy_n(a.data() + row * a.local_cols() + col, k, panels.left + row * k);
-        }
-        if (grid.myrow() == b_root && n)
-            std::copy_n(b.data() + b.local_row(k0) * n, k * n, panels.right);
-        detail::broadcast(panels.left, m * k, a_root, grid.row_comm());
-        detail::broadcast(panels.right, k * n, b_root, grid.col_comm());
-        if (m && n)
-            multiply(panels.left, panels.right, int(m), int(n), int(k), k0 == 0 ? beta : 1.0);
+    void start(const Matrix& a, const Matrix& b, const SummaPanel& panel) {
+        panel_ = panel;
+        pack_summa_panel(a, b, panel, {left_.data(), right_.data()});
+        const auto& grid = a.layout();
+        post(left_.data(), a.local_rows() * panel.k, panel.a_root, grid.row_comm());
+        post(right_.data(), panel.k * b.local_cols(), panel.b_root, grid.col_comm());
     }
+
+    template<class Multiply>
+    void consume(int m, int n, double beta, const Multiply& multiply) {
+        wait();
+        if (m && n)
+            multiply(left_.data(), right_.data(), m, n, int(panel_.k), panel_.first == 0 ? beta : 1.0);
+    }
+
+private:
+    static std::size_t chunks(std::size_t n) { return n / INT_MAX + (n % INT_MAX != 0); }
+
+    void post(double* data, std::size_t n, int root, MPI_Comm group) {
+        while (n) {
+            const int count = int(std::min<std::size_t>(n, INT_MAX));
+            MPI_Ibcast(data, count, MPI_DOUBLE, root, group, &requests_[active_++]);
+            data += count;
+            n -= count;
+        }
+    }
+
+    void wait() {
+        if (active_) MPI_Waitall(active_, requests_.data(), MPI_STATUSES_IGNORE);
+        active_ = 0;
+    }
+
+    std::vector<double> left_, right_;
+    std::vector<MPI_Request> requests_;
+    int active_ = 0;
+    SummaPanel panel_{};
+};
+
+template<class Multiply>
+void summa_overlapped(const Matrix& a, const Matrix& b, Matrix& c, double beta,
+                      std::size_t tiles, const Multiply& multiply) {
+    if (!summa_has_work(a, b, c, beta)) return;
+    const std::size_t m = c.local_rows(), n = c.local_cols();
+    const auto capacity = std::min(tiles * a.layout().block(), a.cols());
+    std::array<PendingSummaPanel, 2> panels;
+    std::exception_ptr error;
+    try {
+        for (auto& panel : panels) panel.reserve(m * capacity, capacity * n);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    int failed = bool(error);
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, a.layout().comm());
+    if (error) std::rethrow_exception(error);
+    if (failed) throw std::runtime_error("Could not allocate CWCG panel buffers on a peer rank");
+
+    auto* previous = &panels[0];
+    auto* next = &panels[1];
+    bool pending = false;
+    for_summa_panel(a, tiles, [&](const SummaPanel& panel) {
+        next->start(a, b, panel);
+        // Post the next collectives before waiting for and multiplying the preceding panel.
+        if (pending) previous->consume(int(m), int(n), beta, multiply);
+        std::swap(previous, next);
+        pending = true;
+    });
+    previous->consume(int(m), int(n), beta, multiply);
 }
 
 #if DDLA_HAS_GPU
@@ -509,16 +636,25 @@ inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorksp
 
 } // namespace detail
 
-inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
+inline void gemm_cpu(const Matrix& a, const Matrix& b, Matrix& c, double beta,
+                     int tiles_per_panel, bool overlap) {
+    auto multiply = [&](const double* left, const double* right, int m, int n, int k, double scale) {
+        RI::Blas_Interface::gemm('N', 'N', m, n, k, 1.0, left, k, right, n, scale, c.data(), n);
+    };
+    if (overlap && a.layout().size() > 1) {
+        detail::summa_overlapped(a, b, c, beta, tiles_per_panel, multiply);
+        return;
+    }
     std::vector<double> left_panel, right_panel;
     detail::summa(a, b, c, beta, [&](std::size_t left, std::size_t right) {
         left_panel.resize(left);
         right_panel.resize(right);
         return detail::SummaPanels{left_panel.data(), right_panel.data()};
-    },
-                  [&](const double* left, const double* right, int m, int n, int k, double scale) {
-        RI::Blas_Interface::gemm('N', 'N', m, n, k, 1.0, left, k, right, n, scale, c.data(), n);
-    });
+    }, multiply, tiles_per_panel);
+}
+
+inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
+    gemm_cpu(a, b, c, beta, 1, false);
 }
 
 #if DDLA_HAS_GPU

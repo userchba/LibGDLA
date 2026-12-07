@@ -284,8 +284,12 @@ void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
 
 inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
                            const BasisAxes& axes, const Layout& layout,
-                           const Map& c, const Map& w, const Map& g, Map& sigma) {
-    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma, BlockCyclic::gemm,
+                           const Map& c, const Map& w, const Map& g, Map& sigma,
+                           int tiles_per_panel = 1, bool overlap = false) {
+    const auto multiply = [=](const Matrix& a, const Matrix& b, Matrix& out, double beta) {
+        BlockCyclic::gemm_cpu(a, b, out, beta, tiles_per_panel, overlap);
+    };
+    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma, multiply,
                            Pair2D::weight_x, Pair2D::weight_y);
 }
 

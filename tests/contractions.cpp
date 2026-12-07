@@ -112,6 +112,37 @@ void compare(const Native& local, const Native& serial, int rank, int ranks) {
     if (!valid) throw std::runtime_error("LibRI agreement, ownership, or output shape failed");
     if (!rank) std::cout << " max_abs=" << max_error;
 }
+
+void check_async_panels() {
+    namespace Block = gdla::contractions::detail::BlockCyclic;
+    const gdla::contractions::detail::Pair2D_Grid grid(MPI_COMM_WORLD, {2, 4, 7, 9});
+    const Block::Layout layout(grid, 3);
+    // Partial K panel and, on multi-rank grids, empty local output partitions.
+    for (std::size_t k : {0, 35}) {
+        Block::Matrix a(layout, 2, k), b(layout, k, 2), c(layout, 2, 2);
+        const auto left = [](std::size_t r, std::size_t s) { return double((r + 2 * s) % 7) - 3; };
+        const auto right = [](std::size_t s, std::size_t t) { return double((s + 3 * t) % 5) - 2; };
+        for (std::size_t i = 0; i < a.local_rows(); ++i)
+            for (std::size_t j = 0; j < a.local_cols(); ++j)
+                a.local(i, j) = left(a.global_row(i), a.global_col(j));
+        for (std::size_t i = 0; i < b.local_rows(); ++i)
+            for (std::size_t j = 0; j < b.local_cols(); ++j)
+                b.local(i, j) = right(b.global_row(i), b.global_col(j));
+        for (std::size_t i = 0; i < c.local_rows(); ++i)
+            for (std::size_t j = 0; j < c.local_cols(); ++j)
+                c.local(i, j) = 6;
+        Block::gemm_cpu(a, b, c, -0.5, 2, true);
+        for (std::size_t i = 0; i < c.local_rows(); ++i)
+            for (std::size_t j = 0; j < c.local_cols(); ++j) {
+                double expected = -3;
+                for (std::size_t s = 0; s < k; ++s)
+                    expected += left(c.global_row(i), s) * right(s, c.global_col(j));
+                if (c.local(i, j) != expected)
+                    throw std::runtime_error("Asynchronous CWCG panel GEMM failed");
+            }
+    }
+}
+
 void run(bool gpu, int rank, int ranks) {
     const std::array<std::string, 3> gw_names{"basis", "screened", "green"};
     const std::array<std::string, 3> exx_names{"basis", "bare", "density"};
@@ -148,6 +179,31 @@ void run(bool gpu, int rank, int ranks) {
         compare(raw_exchange(gw, exx_names), legacy_gw.Sigmas, rank, ranks);
         chi.cal_chi0s(chi_names);
         compare(chi.chi0s, legacy_chi.chi0s, rank, ranks);
+        if (!rank) std::cout << '\n';
+    }
+    if (!gpu) {
+        check_async_panels();
+        if (ranks > 1) {
+            GW inconsistent;
+            inconsistent.use_dense_blocks(ao, aux, 3);
+            inconsistent.use_dense_panels(2, rank != 0);
+            bool rejected = false;
+            try {
+                setup(inconsistent, MPI_COMM_WORLD);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected) throw std::runtime_error("Inconsistent GW panel options were accepted");
+        }
+        GW gw;
+        gw.use_dense_blocks(ao, aux, 3);
+        gw.use_dense_panels(2);
+        setup(gw, MPI_COMM_WORLD);
+        set_gw(gw, rank, ranks, true);
+        if (!rank) std::cout << "scalar blocks CPU, asynchronous panels";
+        gw.cal_Sigmas(gw_names);
+        compare(gw.Sigmas, sigma, rank, ranks);
+        compare(raw_exchange(gw, exx_names), legacy_gw.Sigmas, rank, ranks);
         if (!rank) std::cout << '\n';
     }
 }

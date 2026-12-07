@@ -6,6 +6,7 @@
 #include "../periodic_gw.hpp"
 #include "GW_Block2D.h"
 #include "Loop3_2D.h"
+#include <array>
 #include <cstdlib>
 #include <memory>
 #include <string_view>
@@ -37,6 +38,11 @@ public:
         selected_ = true;
         edge_ = block_size;
     }
+    void use_dense_panels(int tiles_per_panel = 8, bool overlap = true) {
+        if (grid_ || periodic_) throw std::logic_error("Configure CWCG panels before set_parallel");
+        tiles_per_panel_ = tiles_per_panel;
+        overlap_panels_ = overlap;
+    }
     void use_atom_pairs(Basis ao, Basis aux) {
         if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
         GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
@@ -50,9 +56,14 @@ public:
         mpi_dense_coefficients_.reset();
         mpi_dense_c_name_.clear();
 #endif
-        Cell root_period=period;
-        MPI_Bcast(root_period.data(),3,MPI_INT,0,comm);
-        periodic_detail::require(comm,root_period==period,"Inconsistent GW periods");
+        const std::array<int, 5> options{period[0], period[1], period[2], tiles_per_panel_, overlap_panels_};
+        auto root_options = options;
+        MPI_Bcast(root_options.data(), int(root_options.size()), MPI_INT, 0, comm);
+        const bool custom_panels = tiles_per_panel_ != 1 || overlap_panels_;
+        const bool valid_panels = tiles_per_panel_ > 0 &&
+            (!custom_panels || (period == Cell{1,1,1} && selected_ && !gpu_requested_));
+        periodic_detail::require(comm, root_options == options && valid_panels,
+                                 "GW periods and positive panel options must agree. Custom panels require CPU dense Gamma GW");
         if (period != Cell{1,1,1}) {
             periodic_detail::require(comm,!selected_,
                                      "Multi-k GW requires the image-resolved atom-pair layout");
@@ -254,7 +265,8 @@ public:
         }
 #endif
         else {
-            Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out);
+            Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out,
+                                    tiles_per_panel_, overlap_panels_);
         }
         Sigmas = gw_output(std::move(out));
     }
@@ -265,6 +277,8 @@ private:
     bool gpu_requested_ = false, resident_requested_ = false, resident_explicit_ = false;
     bool mpi_dense_pair_ = false;
     int edge_ = 64;
+    int tiles_per_panel_ = 1;
+    bool overlap_panels_ = false;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
     std::unique_ptr<Loop3::detail::Products> gpu_pair_products_;

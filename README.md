@@ -82,6 +82,14 @@ Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and u
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
+For real Gamma CPU GW, call `gw.use_dense_blocks(ao, aux, 64)` and then
+`gw.use_dense_panels(8)` before `set_parallel` on all ranks. Each of the four
+dense products groups up to eight contracted blocks that share broadcast roots
+and posts the next panel with `MPI_Ibcast` before computing the current panel.
+`gw.use_dense_panels(8, false)` uses the same grouping with blocking
+broadcasts. The default is one block per panel with blocking broadcasts.
+Actual overlap depends on MPI progress during BLAS execution.
+
 For real Gamma GW, select `gw.use_dense_blocks(ao, aux, block_size)` and
 `gw.use_gpu()` before `set_parallel`. With one GPU rank, up to 128 atoms,
 13 orbitals and 61 auxiliary functions per atom, and complete C, W and G
