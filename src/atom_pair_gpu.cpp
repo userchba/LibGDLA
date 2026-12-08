@@ -130,8 +130,7 @@ struct Panel {
             packed.offsets[j] = src[first + j] - src[first];
         return packed.offsets.back() ? resident_weights->data.ptr() + src[first] : nullptr;
     }
-    template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false,
-                                       bool allow_device_broadcast = true);
+    template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false);
     void share(const Grid &grid, const CoefficientPanels &source, int atom, Scope scope) {
         if (!source.device_tiles) {
             share(grid, source.host_map, atom, scope);
@@ -242,7 +241,6 @@ class Field {
     double *data() { return data_.ptr(); }
     void clear_live() {
         std::fill(live_.begin(), live_.end(), 0);
-        mirror_.clear();
     }
     const double *at(size_t id) const { return live_[id] ? data_.ptr() + offsets_[id] : nullptr; }
 
@@ -349,8 +347,7 @@ void panel_offsets(const Grid &grid, const Field &field, size_t ordinal, bool ro
     }
 }
 template <class Source>
-void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last,
-                  [[maybe_unused]] bool allow_device_broadcast) {
+void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last) {
     const bool row = scope == Scope::Row;
     if (!row && scope != Scope::Column) throw std::logic_error("unsupported GPU panel scope");
     const int root = grid.panel_root(atom, row);
@@ -1948,7 +1945,7 @@ struct Chi0DirectPanel {
 using Chi0DirectPanels = std::map<int, Chi0DirectPanel>;
 
 void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &reversed_c,
-                 const Map &gp, Field &sum, Engine &engine, bool allow_device_broadcast = true,
+                 const Map &gp, Field &sum, Engine &engine,
                  bool upper_only = false, Chi0DirectPanels *panels = nullptr) {
     Panel weight;
     weight.set(local_weights(grid, gp));
@@ -1956,11 +1953,11 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
     Panel left, right;
     Buffer<double> lp, rp;
     for (int j : grid.atoms()) {
-        left.share(grid, x, j, Scope::Row, false, allow_device_broadcast);
+        left.share(grid, x, j, Scope::Row);
         auto *saved = panels ? &(*panels)[j] : nullptr;
         const bool pack_right = !saved || saved->offsets.empty();
         if (pack_right) {
-            right.share(grid, reversed_c, j, Scope::Column, false, allow_device_broadcast);
+            right.share(grid, reversed_c, j, Scope::Column);
             if (saved) saved->offsets = right.packed.offsets;
         }
         const auto &lo = left.packed.offsets;
@@ -2029,7 +2026,7 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
                 multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine, upper_only);
                 chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
             }
-            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine, true, upper_only);
+            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine, upper_only);
         };
         accumulate(plus, minus);
         accumulate(minus, plus);

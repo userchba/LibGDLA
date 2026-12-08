@@ -64,7 +64,7 @@ void chi0_grouped_direct(const Grid &grid, int p, int u, int width, const Chi0Ad
                          Engine &engine, bool upper_only, std::map<int, Buffer<double>> *panels) {
     const int atoms = static_cast<int>(grid.atoms().size()), tile = u*p*p;
     const int rows = static_cast<int>(grid.row_atoms().size()), cols = static_cast<int>(grid.col_atoms().size());
-    MpiDenseStrip x_strip, c_strip;
+    MpiDenseStrip x_strip(engine.mpi_dense_payload), c_strip(engine.mpi_dense_payload);
     Buffer<double> packed_x, packed_c;
     Chi0SelectedOperand selected_x, selected_c;
     for (int begin = 0; begin < atoms; begin += width) {

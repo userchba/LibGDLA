@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 using namespace gdla::contractions;
@@ -365,14 +367,17 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool only_chi = argc == 2 && std::string_view(argv[1]) == "--gamma-chi0";
+    // The focused check uses LibGDLA's CPU reference. The general test also
+    // calls the LibRI reference, which needs MPI_THREAD_MULTIPLE.
+    const int thread_level = only_chi ? MPI_THREAD_FUNNELED : MPI_THREAD_MULTIPLE;
     int provided, rank, ranks;
-    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
+    MPI_Init_thread(&argc, &argv, thread_level, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
-        const bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
-        const bool only_chi = argc == 2 && std::string(argv[1]) == "--gamma-chi0";
+        if (provided < thread_level) throw std::runtime_error("Insufficient MPI thread support for the contraction test");
+        const bool gpu = argc == 2 && std::string_view(argv[1]) == "--gpu";
         if (!only_chi) run(gpu, rank, ranks);
 #if GDLA_HAS_ATOM_PAIR_KERNELS
         if (gpu || only_chi) {

@@ -161,14 +161,6 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
     const int p = plan.basis.orbitals, u = plan.basis.auxiliaries;
     const int tile = u * p * p, width = mpi_dense_width(grid);
     const bool atom_pair_direct = plan.direct != Chi0DirectMode::Dense;
-    const bool allow_device_broadcast = plan.direct == Chi0DirectMode::AtomPairDevice;
-#ifdef GDLA_ENABLE_NCCL
-    int nccl = grid.rank() == 0 && experiment_flag("GDLA_CHI0_NCCL");
-    rccl_panels::check_mpi(MPI_Bcast(&nccl, 1, MPI_INT, 0, grid.comm()));
-    rccl_panels::Communicators collectives(grid, nccl && allow_device_broadcast);
-#elif defined(GDLA_ENABLE_RCCL)
-    rccl_panels::Communicators collectives(grid);
-#endif
     Engine engine;
     int device = -1;
     if (plan.cache) check(GPU_RUNTIME(GetDevice)(&device));
@@ -233,7 +225,7 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
                                 plan.cache ? &coeff.grouped_panels : nullptr);
         } else if (atom_pair_direct) {
             chi0_direct(grid, ao, aux, left, coeff.reversed_c, sign == 0 ? plus : minus, sum, engine,
-                        allow_device_broadcast, upper_only, plan.cache ? &coeff.direct_panels : nullptr);
+                        upper_only, plan.cache ? &coeff.direct_panels : nullptr);
         } else {
             chi0_dense_direct(grid, p, u, coeff.reverse.ptr(), g[sign].ptr(), left.data(), sum.data(), width, engine);
         }
@@ -249,16 +241,9 @@ Map chi0_dense(const Grid &grid, const Sizes &ao, const Sizes &aux, DenseChi0Pla
                          (grid.atoms().size() + plan.group_width - 1) / plan.group_width);
         std::fprintf(stderr, "GDLA_DENSE_CHI0 atoms=%zu ao=%d aux=%d grid=%dx%d panel=%d mode=%d\n",
                      grid.atoms().size(), p, u, grid.nrows(), grid.ncols(), width, static_cast<int>(plan.direct));
-        if (atom_pair_direct) {
-            const char *transport = "mpi";
-#ifdef GDLA_ENABLE_NCCL
-            if (allow_device_broadcast && rccl_panels::Communicators::active()) transport = "nccl";
-#elif defined(GDLA_ENABLE_RCCL)
-            if (allow_device_broadcast && rccl_panels::Communicators::active()) transport = "rccl";
-#endif
+        if (atom_pair_direct)
             std::fprintf(stderr, "GDLA_CHI0_DIRECT_TRANSPORT mode=%d transport=%s\n",
-                         static_cast<int>(plan.direct), transport);
-        }
+                         static_cast<int>(plan.direct), panel_transport_name());
     }
     bool pack_output = plan.pack_output && upper_only;
 #if !defined(__HIP_PLATFORM_AMD__)
