@@ -1,4 +1,5 @@
 #include <gdla/gdla.hpp>
+#include "backend_args.hpp"
 #include <cmath>
 #include <complex>
 #include <iostream>
@@ -280,12 +281,10 @@ int main(int argc,char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     try {
-        const bool gpu=argc==2 && std::string(argv[1])=="--gpu";
-        check(argc==1 || gpu,"usage: factor_test [--gpu]");
+        const auto config = gdla::test::backend_args(argc, argv);
         check(provided>=MPI_THREAD_FUNNELED,"MPI thread support insufficient");
         const int pr=ranks%2==0 ? 2 : 1;
-        auto ctx=gdla::init(MPI_COMM_WORLD,gpu ? gdla::Backend::GPU : gdla::Backend::CPU,
-                            pr,ranks/pr,'C',gpu ? gdla::Communication::HostStagedMPI : gdla::Communication::MPI);
+        auto ctx = gdla::init(MPI_COMM_WORLD, config.backend, pr, ranks/pr, 'C', config.communication);
         const auto g=ctx.grid();
         suite<float>(g);
         suite<double>(g);

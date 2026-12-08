@@ -56,7 +56,7 @@ Use `Axis::atom({4,7,3}, {10,42,19})` to define atom widths and IDs in logical o
 
 For half storage, pass `Structure::Hermitian` or `Structure::Triangular` and `Uplo::Upper` or `Uplo::Lower` to a Tiled or AtomPair matrix. Both axes must have the same cuts. Supply only tiles on the selected side. A diagonal tile has its full physical size. Import reconstructs the Hermitian half, including a real scalar diagonal, or zeros the unused triangular half.
 
-The `N`, `T`, and `C` operations apply before alignment is checked. Contracted logical boundaries must match. Two fixed-format operands must also have the same nominal contracted block size. Matching is by logical position in the supplied axis order. Dense × Dense produces Dense. Every other product preserves the outer axis IDs and produces Tiled when both outer axes are regular, allowing a short final logical block. Otherwise it produces AtomPair. These format rules apply to the allocating convenience function `multiply`. For `gemm` and `pgemm`, the caller chooses C’s format and supplies matching outer axes. Existing dense buffers and surviving sparse tile addresses stay valid across the call. New sparse fill-in is allocated on C’s backend. An input aliased with C is snapshotted on the same backend. GPU dense GEMM on compatible regular axes passes the three local backend pointers directly to LibDDLA. Products with irregular dense axes and GPU tiled GEMM pack only rank-local panels. Each panel moves once to its process row or column and is broadcast there. A `HostStagedMPI` handle broadcasts with MPI through host buffers. MPI and CCL handles keep LibDDLA’s device-to-device distributed copy. LibGDLA allocates its panel buffers, pointer arrays, partial sums and C fill-in before C changes. An allocation failure there throws on every rank and leaves C unchanged. With MPI or CCL, LibDDLA’s copy also allocates transfer scratch while the product runs, so a failure there can leave C partially updated. Dense C blocks are updated in place by batched GEMM. A caller-supplied triangular or Hermitian `C` selects the triangle to update. With nonzero beta, existing output tiles survive. With zero alpha, the result is beta times C.
+The `N`, `T`, and `C` operations apply before alignment is checked. Contracted logical boundaries must match. Two fixed-format operands must also have the same nominal contracted block size. Matching is by logical position in the supplied axis order. Dense × Dense produces Dense. Every other product preserves the outer axis IDs and produces Tiled when both outer axes are regular, allowing a short final logical block. Otherwise it produces AtomPair. These format rules apply to the allocating convenience function `multiply`. For `gemm` and `pgemm`, the caller chooses C’s format and supplies matching outer axes. Existing dense buffers and surviving sparse tile addresses stay valid across the call. New sparse fill-in is allocated on C’s backend. An input aliased with C is snapshotted on the same backend. GPU dense GEMM on compatible regular axes passes the three local backend pointers directly to LibDDLA. Products with irregular dense axes and GPU tiled GEMM pack only rank-local panels. Each panel moves once to its process row or column and is broadcast there. GPU numerical panels use LibDDLA’s device-to-device distributed copy with GPU-aware MPI or CCL (RCCL on HIP and NCCL on CUDA). Use a verified device-aware MPI runtime for the GPU MPI mode. LibGDLA allocates its panel buffers, pointer arrays, partial sums and C fill-in before C changes. An allocation failure there throws on every rank and leaves C unchanged. With MPI or CCL, LibDDLA’s copy also allocates transfer scratch while the product runs, so a failure there can leave C partially updated. Dense C blocks are updated in place by batched GEMM. A caller-supplied triangular or Hermitian `C` selects the triangle to update. With nonzero beta, existing output tiles survive. With zero alpha, the result is beta times C.
 
 ## Triangular updates and factorizations
 
@@ -102,18 +102,31 @@ calls with the same C suffix reuse its device tiles for CG, the fixed-partner
 contraction and the H11, HC, Y and CT panels. Replacing or freeing that C
 suffix releases its device copy. Resetting the process grid releases all
 copies. Changes to W or G preserve the C cache.
-Other bases, incomplete pair tables and distributed runs use the general
-block-cyclic contraction at the requested block size.
+Other bases, incomplete pair tables and distributed GPU runs use the native
+atom-pair kernels. The public output uses the same atom-pair owners.
+The CPU dense route uses the requested block size.
 
-For Gamma calculations, call `use_gpu()` before `set_parallel`. In the GPU atom-pair layout, CUDA and HIP share the MPI panel schedule and contraction kernels. Each rank keeps its accumulated response or self-energy and the intermediate fields on its device. A finished field is copied to host once when MPI needs its panels. Both layouts batch the direct and crossed polarizability contractions on the device. The scalar block-cyclic GW route also batches the local Coulomb weighting and keeps intermediate products of chained GEMMs on the device. Its SUMMA multiplication broadcasts through reusable pinned host panels. Each rank can refill a panel once its upload completes while the GPU executes the preceding GEMM.
-
-For HIP builds, configure with `-DGDLA_ENABLE_RCCL=ON` to broadcast Gamma atom-pair self-energy panels directly between devices. This option requires RCCL headers and the RCCL library. With a distinct device per MPI rank, the panel owner gathers resident intermediate tiles on its device, and ranks exchange offsets for up to 64 inner atoms at once. The default build, single-rank calls, and configurations with ranks sharing a device use the MPI panel path.
+Gamma GPU self-energy and polarizability require the native LibGDLA kernels.
+Numerical intermediates stay on the device through each contraction. The
+completed output is returned as host tensors. Multi-rank runs require one
+distinct device per local MPI rank for RCCL or NCCL. Enable
+`-DGDLA_ENABLE_RCCL=ON` for HIP or `-DGDLA_ENABLE_NCCL=ON` for CUDA with the
+corresponding headers and library. With a verified CUDA-aware or ROCm-aware
+MPI runtime, enable `-DGDLA_ENABLE_GPU_AWARE_MPI=ON` and link a LibDDLA build
+that provides `ddlaBroadcast` and `ddlaExchange`. When both transports are
+built, LibDDLA MPI is the default. Set `GDLA_GAMMA_GPU_TRANSPORT=ccl` to select
+the collective library. MPI panel offsets are host metadata. Numerical
+buffers are device-resident with either transport.
+Single-rank calls gather their panels locally on the device.
 
 ### Paired real Γ CWCG on multiple GPUs
 
 When the distributed paired path is enabled with `GDLA_MPI_DENSE_PAIR=1`,
 it retains both device layouts of the most recently used coefficient field
-across signed time pairs. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
+across signed time pairs. With GPU-aware MPI it also reuses one device
+broadcast buffer per rank across the contraction phases and cached time pairs.
+Its capacity follows the largest local owner contribution for the selected
+panel width. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
 per-call upload. Replacing or freeing that coefficient field releases its
 device cache.
 
@@ -185,5 +198,9 @@ cmake --install build --prefix /path/to/libgdla
 ```
 
 Use `-DGDLA_TEST_GPU=ON` with a GPU-enabled dependency and a GPU allocation. The matrix, triangular-update, and factorization suites use 1, 4, and 6 CPU ranks and 1 and 4 GPU ranks. A two-rank failure-injection test verifies that all ranks can catch a panel allocation or decoding failure, preserve the previous output, and retry the multiplication. GPU contraction tests require one visible device per node-local rank. Use `-DBUILD_TESTING=OFF` to build and install the library, headers and CMake package without building reference tests.
+
+The matrix, factorization, triangular-update, and panel-failure test executables
+accept `--mpi` for a verified GPU-aware MPI runtime or `--ccl` for the vendor
+collective library. With `--gpu` they use LibDDLA's default GPU transport.
 
 An installed consumer can use `find_package(LibGDLA CONFIG REQUIRED)` and link `gdla::gdla`. Make LibDDLA, LibRI, and cereal discoverable to the consumer. The license notice for the ported LibRI code is in [licenses/LibRI-NOTICE.md](licenses/LibRI-NOTICE.md).

@@ -10,9 +10,6 @@
 #include <cstdlib>
 #include <memory>
 #include <string_view>
-#if DDLA_HAS_GPU
-#include <optional>
-#endif
 
 namespace gdla::contractions::detail {
 
@@ -72,10 +69,10 @@ public:
             if (resident_explicit_) next->use_device_residency(resident_requested_);
             next->set_parallel(comm,positions,lattice,period);
             GW_BlockCyclic::Sigmas.clear();
-            inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset(); gpu_pair_products_.reset();
 #if DDLA_HAS_GPU
             block_gpu_.reset();
 #endif
+            inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset();
             periodic_=std::move(next);
             return;
         }
@@ -85,27 +82,25 @@ public:
         int mode = selected_ ? edge_ : 0;
         if ((selected_ && mode <= 0) || (!gamma && (selected_ || gpu_requested_))) mode = -1;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
+#if !GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu_requested_)
+            throw std::invalid_argument("Gamma GPU GW requires LibGDLA native atom-pair kernels");
+#endif
 #if DDLA_HAS_GPU
         block_gpu_.reset();
 #endif
-        gpu_pair_products_.reset();
         layout_.reset();
         axes_.reset();
         GW_AtomPair::set_parallel(comm, positions, lattice, period);
         if (selected_) {
             axes_ = std::make_unique<Block2D::BasisAxes>(*grid_, ao_, aux_);
             layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
-#if DDLA_HAS_GPU
-            if (gpu_requested_)
-                block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
-#endif
-        } else if (gpu_requested_) {
-            Pair2D::detail::check_basis(*grid_, ao_, aux_);
-            auto products = std::make_unique<Loop3::detail::Products>(*grid_);
-            products->enable_gpu();
-            gpu_pair_products_ = std::move(products);
+        }
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-            if (grid_->size() > 1) {
+        if (gpu_requested_) {
+            if (!selected_) Pair2D::detail::check_basis(*grid_, ao_, aux_);
+            block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
+            if (!selected_ && grid_->size() > 1) {
                 int enabled = 0;
                 if (grid_->rank() == 0) {
                     const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
@@ -125,8 +120,8 @@ public:
                     mpi_dense_cache_enabled_ = cache != 0;
                 }
             }
-#endif
         }
+#endif
     }
     bool uses_reordered_pairs() const { return !periodic_ && GW_AtomPair::uses_reordered_pairs(); }
     bool uses_atom_pairs() const { return bool(periodic_) || GW_AtomPair::uses_atom_pairs(); }
@@ -163,16 +158,11 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
 #endif
-            if (gpu_pair_products_) gpu_pair_products_->release_atom_pair_workspace();
             return;
         }
         inputs_.erase("Cs_" + suffix);
 #if DDLA_HAS_GPU
-        if (block_gpu_) {
-            block_gpu_->coefficients.erase(suffix);
-            block_gpu_->workspace.reset();
-            block_gpu_->batches.reset();
-        }
+        if (block_gpu_) block_gpu_->coefficients.erase(suffix);
 #endif
     }
     void free_Ws(const std::string &suffix = "") {
@@ -188,7 +178,7 @@ public:
     // All ranks agree at setup. The data-dependent check follows the G setters.
     bool can_try_Sigmas_pair() const {
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        return mpi_dense_pair_ || (block_gpu_ && grid_->size() == 1);
+        return mpi_dense_pair_ || (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
 #else
         return false;
 #endif
@@ -235,7 +225,7 @@ public:
             Sigmas=std::move(periodic_->Sigmas);
             return;
         }
-        if (!layout_ && !gpu_pair_products_) return GW_AtomPair::cal_Sigmas(suffix);
+        if (!layout_ && !gpu_requested_) return GW_AtomPair::cal_Sigmas(suffix);
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto w = inputs_.find("Ws_" + suffix[1]);
         const auto g = inputs_.find("Gs_" + suffix[2]);
@@ -243,28 +233,18 @@ public:
         MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!available) throw std::invalid_argument("Missing C, W or G for 2D GW");
         Tiles out;
-        if (gpu_pair_products_) {
-#if GDLA_HAS_ATOM_PAIR_KERNELS
-            Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
-#else
-            contract_atom_pairs_gpu(c->second, w->second, g->second, out);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (block_gpu_) {
+            const bool dense = uses_dense_blocks();
+            const bool ran_fixed = dense && grid_->size() == 1 &&
+                Pair2D::try_contract_dense_fixed_device(*grid_, ao_, aux_, c->second, w->second, g->second,
+                    out, block_gpu_->context.queue(), &block_gpu_->coefficients[suffix[0]]);
+            if (!ran_fixed)
+                Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
+            if (dense) Block2D::detail::drop_zero_sigma_blocks(out);
+        } else
 #endif
-        }
-#if DDLA_HAS_GPU
-        else if (block_gpu_) {
-            auto& workspace = block_gpu_->workspace;
-            if (!workspace) workspace.emplace(block_gpu_->context.queue());
-            if (!block_gpu_->batches) block_gpu_->batches.emplace(block_gpu_->context.queue());
-            Pair2D::DenseFixedCache* coefficients = nullptr;
-#if GDLA_HAS_ATOM_PAIR_KERNELS
-            if (grid_->size() == 1)
-                coefficients = &block_gpu_->coefficients[suffix[0]];
-#endif
-            Block2D::detail::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
-                                               c->second, w->second, g->second, out, *workspace, *block_gpu_->batches, coefficients);
-        }
-#endif
-        else {
+        {
             Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out,
                                     tiles_per_panel_, overlap_panels_);
         }
@@ -281,13 +261,10 @@ private:
     bool overlap_panels_ = false;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
-    std::unique_ptr<Loop3::detail::Products> gpu_pair_products_;
 #if DDLA_HAS_GPU
     struct BlockGPU {
         explicit BlockGPU(MPI_Comm comm) : context(comm) {}
         GPU_Backend::Context context;
-        std::optional<BlockCyclic::detail::GPUSummaWorkspace> workspace;
-        std::optional<Loop3::detail::GPUAtomPairBatches> batches;
         // Entries belong to the current grid and are destroyed before its queue.
         std::map<std::string,Pair2D::DenseFixedCache> coefficients;
     };
@@ -298,38 +275,6 @@ private:
     Pair2D::MpiDenseCache mpi_dense_coefficients_;
 #endif
 #endif
-
-    void contract_atom_pairs_gpu(const Tiles& c, const Tiles& w, const Tiles& g, Tiles& out) {
-        const auto& grid = *grid_;
-        Pair2D::detail::check_field(grid, c, ao_, aux_, 'C');
-        Pair2D::detail::check_field(grid, w, ao_, aux_, 'W');
-        Pair2D::detail::check_field(grid, g, ao_, aux_, 'G');
-
-        const auto compound = Loop3::detail::compound(aux_, ao_);
-        const auto weights = Pair2D::local_weights(grid, w);
-        auto& products = *gpu_pair_products_;
-        auto add = [&out](Tiles contribution) {
-            for (auto& item : contribution) {
-                auto entry = out.try_emplace(item.first, std::move(item.second));
-                if (!entry.second) *entry.first->second.data += *item.second.data;
-            }
-        };
-        {
-            // Reuse X for the direct term and the weighted intermediate H.
-            auto x = products(c, false, g, false, compound, ao_, ao_);
-            auto direct = Pair2D::detail::slots(grid);
-            auto h = Pair2D::weight_x(grid, ao_, aux_, c, w, g, weights, std::move(x), direct);
-            out = Pair2D::detail::release(grid, direct);
-            add(products(h, false, c, false, ao_, compound, ao_));
-        }
-
-        const Loop3::Dims dims{aux_, ao_, ao_};
-        auto t = [&] {
-            auto y = products(g, false, c, true, ao_, ao_, compound);
-            return Loop3::detail::close_right(grid, dims, dims, y, w, false);
-        }();
-        add(products(c, true, t, false, ao_, compound, ao_));
-    }
 
     void set_field(const std::string &prefix, char role, const std::string &suffix,
                    const Native &input, double threshold) {

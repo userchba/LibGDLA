@@ -4,9 +4,10 @@
 #include <gdla/pgemm.hpp>
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/dense22_cuda.cuh"
-#ifdef GDLA_ENABLE_RCCL
+#ifdef GDLA_HAS_PANEL_CCL
 #include "detail/rccl_panels.hpp"
 #endif
+#include "detail/panel_offsets.hpp"
 #include <RI/global/Tensor.hpp>
 #include <algorithm>
 #include <array>
@@ -24,6 +25,10 @@
 #include <string_view>
 namespace gdla::contractions::detail::Pair2D {
 namespace {
+void broadcast_panel(double *data, size_t words, int root, bool row);
+void exchange_panel(int peer, const double *send, double *recv, size_t words);
+const char *panel_transport_name();
+
 void check(gpu::Status status) {
     if (status != gpu::success)
         throw std::runtime_error(std::string("GPU CWCG: ") + GPU_RUNTIME(GetErrorString)(status));
@@ -41,7 +46,7 @@ template <class T> class Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
     ~Buffer() {
-#ifdef GDLA_ENABLE_RCCL
+#ifdef GDLA_HAS_PANEL_CCL
         rccl_panels::Communicators::abort_if_unwinding();
 #endif
         if (p_)
@@ -87,15 +92,28 @@ struct CoefficientPanels {
     bool reversed_keys;
     CoefficientPanelCounts *audit;
 };
+struct FieldSegment {
+    const double *source;
+    size_t offset, words;
+};
+
+__global__ void gather_field(double *out, const FieldSegment *segments, size_t count) {
+    for (size_t j = blockIdx.y; j < count; j += gridDim.y) {
+        const auto segment = segments[j];
+        for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < segment.words;
+             i += size_t(gridDim.x) * blockDim.x)
+            out[segment.offset + i] = segment.source[i];
+    }
+}
+
 struct Panel {
     Buffer<double> data;
     Grid::PackedPanel packed;
     std::vector<double> &host = packed.values;
     const double *base = nullptr;
-#ifdef GDLA_ENABLE_RCCL
-    Buffer<rccl_panels::Segment> segments;
-    std::vector<rccl_panels::Segment> host_segments;
-    rccl_panels::OffsetWindow window;
+    Buffer<FieldSegment> segments;
+    std::vector<FieldSegment> host_segments;
+    PanelOffsetWindow window;
     const Panel *resident_weights = nullptr;
 
     double *weight_row(const Grid &grid, int atom) {
@@ -110,7 +128,6 @@ struct Panel {
             packed.offsets[j] = src[first + j] - src[first];
         return packed.offsets.back() ? resident_weights->data.ptr() + src[first] : nullptr;
     }
-#endif
     template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false);
     void share(const Grid &grid, const CoefficientPanels &source, int atom, Scope scope) {
         if (!source.device_tiles) {
@@ -195,7 +212,6 @@ class Field {
     std::vector<size_t> offsets_{0};
     std::vector<unsigned char> live_;
     Buffer<double> data_;
-    mutable std::vector<double> mirror_;
 
   public:
     template <class Shape> Field(const Grid &grid, Shape shape) {
@@ -214,7 +230,6 @@ class Field {
     }
     const double *at(size_t id) const { return live_[id] ? data_.ptr() + offsets_[id] : nullptr; }
 
-#ifdef GDLA_ENABLE_RCCL
     size_t tile_words(size_t index) const {
         return live_[index] ? offsets_[index + 1] - offsets_[index] : 0;
     }
@@ -240,47 +255,9 @@ class Field {
         panel.data.reserve(offsets.back());
         panel.segments.upload(segments);
         const dim3 blocks(16, std::min<size_t>(65535, segments.size()));
-        GPU_LAUNCH(rccl_panels::gather_field, blocks, dim3(256), 0, 0,
+        GPU_LAUNCH(gather_field, blocks, dim3(256), 0, 0,
                    panel.data.ptr(), panel.segments.ptr(), segments.size());
         check(GPU_RUNTIME(GetLastError)());
-    }
-#endif
-    void prepare_mirror() const {
-        if (mirror_.empty() && offsets_.back()) {
-            mirror_.resize(offsets_.back());
-            check(GPU_RUNTIME(Memcpy)(mirror_.data(), data_.ptr(), mirror_.size() * sizeof(double),
-                                      gpu::device_to_host));
-        }
-    }
-    // MPI uses host buffers on this backend. Mirror a finished rank-owned field
-    // once, then pack strips directly using its existing offsets and live mask.
-    // Local W products continue reading the same original device allocation.
-    void pack(const Grid &grid, int k, Scope scope, Grid::PackedPanel &packed) const {
-        prepare_mirror();
-        grid.natural_panel(k, scope, packed, [&](const Atoms &atoms) {
-            const bool row = scope == Scope::Row;
-            const auto &fixed = row ? grid.col_atoms() : grid.row_atoms();
-            const size_t col_count = grid.col_atoms().size();
-            const auto where = std::find(fixed.begin(), fixed.end(), k);
-            if (where == fixed.end() || *where != k)
-                throw std::logic_error("Pair field panel owner mismatch");
-            const size_t index = where - fixed.begin();
-            auto tile = [&](size_t n) { return row ? n * col_count + index : index * col_count + n; };
-            packed.offsets.resize(atoms.size() + 1);
-            packed.offsets[0] = 0;
-            for (size_t n = 0; n < atoms.size(); ++n) {
-                const size_t id = tile(n);
-                packed.offsets[n + 1] = packed.offsets[n] + (live_[id] ? offsets_[id + 1] - offsets_[id] : 0);
-            }
-            packed.values.resize(packed.offsets.back());
-#pragma omp parallel for schedule(static) if (packed.values.size() > 65536)
-            for (size_t n = 0; n < atoms.size(); ++n) {
-                const auto count = packed.offsets[n + 1] - packed.offsets[n];
-                if (count)
-                    std::copy_n(mirror_.data() + offsets_[tile(n)], count,
-                                packed.values.data() + packed.offsets[n]);
-            }
-        });
     }
     std::vector<Tile> download() {
         std::vector<Tile> result(shapes_.size());
@@ -297,14 +274,6 @@ class Field {
         return result;
     }
 };
-void fill(const Map &field, const Grid &grid, int atom, Scope scope, bool aux_last,
-          Grid::PackedPanel &packed) {
-    grid.atom_panel(field, atom, scope, packed, false, aux_last);
-}
-void fill(const Field &field, const Grid &grid, int atom, Scope scope, bool, Grid::PackedPanel &packed) {
-    field.pack(grid, atom, scope, packed);
-}
-#ifdef GDLA_ENABLE_RCCL
 void panel_offsets(const Grid &grid, const Map &field, size_t ordinal, bool row,
                    unsigned long long *offsets) {
     const int atom = grid.atoms()[ordinal];
@@ -327,47 +296,39 @@ void panel_offsets(const Grid &grid, const Field &field, size_t ordinal, bool ro
         offsets[j + 1] = offsets[j] + field.tile_words(tile);
     }
 }
-#endif
 template <class Source>
 void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last) {
-#ifdef GDLA_ENABLE_RCCL
-    if (const auto *transport = rccl_panels::Communicators::active()) {
-        const bool row = scope == Scope::Row;
-        if (!row && scope != Scope::Column) throw std::logic_error("unsupported RCCL panel scope");
-        const int root = grid.panel_root(atom, row);
-        const bool owner = root == (row ? grid.mycol() : grid.myrow());
-        double *payload = nullptr;
-        if (owner) {
-            if constexpr (std::is_same_v<Source, Field>) {
-                field.pack_root(grid, atom, row, *this);
-            } else if (resident_weights) {
-                payload = weight_row(grid, atom);
-            } else {
-                grid.pack_local_map(field, atom, row, aux_last, packed);
-                data.upload(host);
-            }
+    const bool row = scope == Scope::Row;
+    if (!row && scope != Scope::Column) throw std::logic_error("unsupported GPU panel scope");
+    const int root = grid.panel_root(atom, row);
+    const bool owner = root == (row ? grid.mycol() : grid.myrow());
+    double *payload = nullptr;
+    if (owner) {
+        if constexpr (std::is_same_v<Source, Field>) {
+            field.pack_root(grid, atom, row, *this);
+        } else if (resident_weights) {
+            payload = weight_row(grid, atom);
         } else {
-            packed.offsets.resize((row ? grid.row_atoms() : grid.col_atoms()).size() + 1);
+            grid.pack_local_map(field, atom, row, aux_last, packed);
+            data.upload(host);
         }
-        if ((row ? grid.ncols() : grid.nrows()) > 1)
-            window.receive(grid, row, atom, packed.offsets, [&](size_t k, auto *out) {
-                panel_offsets(grid, field, k, row, out);
-            });
-        const size_t words = packed.offsets.back();
+    } else {
+        packed.offsets.resize((row ? grid.row_atoms() : grid.col_atoms()).size() + 1);
+    }
+    if ((row ? grid.ncols() : grid.nrows()) > 1) {
+        window.receive(grid, row, atom, packed.offsets, [&](size_t k, auto *out) {
+            panel_offsets(grid, field, k, row, out);
+        });
+        const auto words = packed.offsets.back();
         if (words) {
             if (!payload) {
                 data.reserve(words);
                 payload = data.ptr();
             }
-            transport->broadcast(payload, words, root, row);
+            broadcast_panel(payload, words, root, row);
         }
-        base = payload;
-        return;
     }
-#endif
-    fill(field, grid, atom, scope, aux_last, packed);
-    data.upload(host);
-    base = data.ptr();
+    base = payload ? payload : data.ptr();
 }
 struct Operands {
     const double *a, *b;
@@ -483,6 +444,7 @@ struct Engine {
     size_t scratch_words;
     Buffer<Perm> perms;
     Buffer<double> tmp1;
+    double *mpi_dense_payload = nullptr;
     Buffer<VariableOp> device_ops;
     std::vector<VariableOp> descriptions;
     explicit Engine(const BlasContext *context = nullptr) {
@@ -747,9 +709,7 @@ size_t add_h11(const Grid &grid, const Sizes &ao, const Sizes &aux, const Coeffi
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     size_t products = 0;
     Panel cp, wp, gp, second_gp;
-#ifdef GDLA_ENABLE_RCCL
     wp.resident_weights = &weight;
-#endif
     for (int a : grid.atoms()) {
         cp.share(grid, reversed_c, a, Scope::Row);
         wp.share(grid, w, a, Scope::Column);
@@ -1313,12 +1273,153 @@ template <class Work> auto run_sweep(const Grid &grid, const char *stage, Work w
     }
 }
 
+class DevicePanelScope {
+#ifdef GDLA_HAS_PANEL_CCL
+    std::optional<rccl_panels::Communicators> transport_;
+#endif
+#ifdef GDLA_HAS_PANEL_MPI
+    static inline thread_local ddla::DdlaHandle_t mpi_queue_ = nullptr;
+    ddla::DdlaHandle_t previous_ = mpi_queue_;
+    std::shared_ptr<ddla::DdlaStream> mpi_;
+    bool mpi_reused_ = false;
+
+    void connect_mpi(const Grid &grid, bool reuse) {
+        if (reuse) {
+            int hit = grid.device_mpi() != nullptr;
+            MPI_Allreduce(MPI_IN_PLACE, &hit, 1, MPI_INT, MPI_MIN, grid.comm());
+            if (hit) {
+                mpi_ = grid.device_mpi();
+                mpi_reused_ = true;
+                mpi_queue_ = mpi_.get();
+                return;
+            }
+        }
+
+        run_sweep(grid, "LibDDLA MPI panel setup", [&] {
+            auto handle = ddla::DdlaHandle_t{};
+            ddla::DDLA_CHECK(ddla::ddlaInit(handle, ddla::DdlaBackend::GPU));
+            mpi_.reset(handle, [](ddla::DdlaHandle_t queue) { ddla::ddlaDestroy(queue); });
+            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, ddla::DdlaCommunication::MPI));
+            ddla::DDLA_CHECK(ddla::ddlaSet(handle, grid.comm(), grid.nrows(), grid.ncols(), 'R'));
+            // Panel kernels and the native BLAS calls use the native default stream.
+            ddla::DDLA_CHECK(ddla::ddlaSetStream(handle, nullptr));
+        });
+        if (reuse) grid.device_mpi() = mpi_;
+        mpi_queue_ = mpi_.get();
+    }
+#endif
+
+public:
+    explicit DevicePanelScope(const Grid &grid, [[maybe_unused]] bool reuse = true) {
+        if (grid.size() == 1) return;
+#ifdef GDLA_HAS_PANEL_MPI
+#ifdef GDLA_HAS_PANEL_CCL
+        int use_mpi = 1;
+        if (grid.rank() == 0) {
+            const char *transport = std::getenv("GDLA_GAMMA_GPU_TRANSPORT");
+            use_mpi = !transport || std::string_view(transport) != "ccl";
+        }
+        MPI_Bcast(&use_mpi, 1, MPI_INT, 0, grid.comm());
+        if (use_mpi) {
+            connect_mpi(grid, reuse);
+            return;
+        }
+#else
+        connect_mpi(grid, reuse);
+        return;
+#endif
+#endif
+#ifdef GDLA_HAS_PANEL_CCL
+        using Lifetime = rccl_panels::Communicators::Lifetime;
+        run_sweep(grid, "GPU panel transport setup", [&] {
+            transport_.emplace(grid, true, reuse ? Lifetime::Grid : Lifetime::Call);
+        });
+        if (rccl_panels::Communicators::active()) return;
+#endif
+        throw std::runtime_error("Distributed Gamma GPU contractions require RCCL or NCCL with a distinct GPU "
+                                 "per local rank, or a verified GPU-aware MPI build");
+    }
+
+    ~DevicePanelScope() {
+#ifdef GDLA_HAS_PANEL_MPI
+        mpi_queue_ = previous_;
+#endif
+    }
+
+    bool reused() const {
+#ifdef GDLA_HAS_PANEL_MPI
+        if (mpi_) return mpi_reused_;
+#endif
+#ifdef GDLA_HAS_PANEL_CCL
+        return transport_ && transport_->reused();
+#else
+        return false;
+#endif
+    }
+
+    bool uses_mpi() const {
+#ifdef GDLA_HAS_PANEL_MPI
+        return mpi_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+#ifdef GDLA_HAS_PANEL_MPI
+    static ddla::DdlaHandle_t mpi_queue() { return mpi_queue_; }
+#endif
+};
+
+void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t words,
+                     [[maybe_unused]] int root, [[maybe_unused]] bool row) {
+#ifdef GDLA_HAS_PANEL_MPI
+    if (auto queue = DevicePanelScope::mpi_queue()) {
+        const auto scope = row ? ddla::DdlaCommScope::Row : ddla::DdlaCommScope::Col;
+        ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue, scope, data, words * sizeof(double), root));
+        return;
+    }
+#endif
+#ifdef GDLA_HAS_PANEL_CCL
+    if (auto *transport = rccl_panels::Communicators::active()) {
+        transport->broadcast(data, words, root, row);
+        return;
+    }
+#endif
+    throw std::logic_error("Missing transport for a distributed device panel");
+}
+
+void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *send,
+                    [[maybe_unused]] double *recv, [[maybe_unused]] size_t words) {
+#ifdef GDLA_HAS_PANEL_MPI
+    if (auto queue = DevicePanelScope::mpi_queue()) {
+        ddla::DDLA_CHECK(ddla::ddlaExchange(queue, ddla::DdlaCommScope::Grid, send, recv,
+                                            words * sizeof(double), peer));
+        return;
+    }
+#endif
+#ifdef GDLA_HAS_PANEL_CCL
+    if (auto *transport = rccl_panels::Communicators::active()) {
+        transport->exchange_transpose(peer, send, recv, words);
+        return;
+    }
+#endif
+    throw std::logic_error("Missing transport for a distributed device exchange");
+}
+
+const char *panel_transport_name() {
+#ifdef GDLA_HAS_PANEL_MPI
+    if (DevicePanelScope::mpi_queue()) return "MPI";
+#endif
+#ifdef GDLA_HAS_PANEL_CCL
+    return rccl_panels::transport_name;
+#else
+    return "none";
+#endif
+}
+
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                    const Map &g, Map &sigma, int width, bool use_dense_x, ddla::DdlaHandle_t queue,
     DenseFixedCoefficients *resident = nullptr) {
-#ifdef GDLA_ENABLE_RCCL
-    rccl_panels::Communicators collectives(grid);
-#endif
     Engine engine;
     const auto reversed_c = resident ? Map{} : reversed_coefficients(grid, c);
     const auto *device_c = resident ? resident->tiles.base : nullptr;
@@ -1402,6 +1503,7 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     detail::check_field(grid, g, ao, aux, 'G');
     const int width = dense22_panel(grid, ao, aux, c, w, g);
     const bool use_dense_x = width && experiment_flag("GDLA_DENSE22_X");
+    DevicePanelScope collectives(grid);
     run_sweep(grid, "atom-pair contraction", [&] {
         contract_impl(grid, ao, aux, c, w, g, sigma, width, use_dense_x, nullptr);
     });
@@ -1410,6 +1512,7 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 struct MpiDenseCoefficients {
     struct DeviceCopies {
         Buffer<double> forward, reversed;
+        Buffer<double> panel_payload;
         std::optional<BlasContext> blas_context;
     };
     std::unique_ptr<DeviceCopies> device_copies;
@@ -1473,6 +1576,10 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
     detail::check_field(grid,w,ao,aux,'W');
     detail::check_field(grid,g0,ao,aux,'G');
     detail::check_field(grid,g1,ao,aux,'G');
+    int reuse_setup = 0;
+    if (grid.rank() == 0) reuse_setup = !experiment_flag("GDLA_MPI_DENSE_REINIT");
+    MPI_Bcast(&reuse_setup,1,MPI_INT,0,grid.comm());
+    DevicePanelScope transports(grid, reuse_setup != 0);
     run_sweep(grid,"distributed dense signed pair",[&] {
         const int width = mpi_dense_width(grid);
         // The C256, 2x2, J=32 geometry was benchmarked on gfx906.
@@ -1491,20 +1598,6 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         const bool triangular_h11 = symmetry_options[2];
         const int cells = static_cast<int>(grid.row_atoms().size()*grid.col_atoms().size());
         constexpr int p=dense22::ao, u=dense22::aux, tile=dense22::tile;
-        int runtime_options[2]{};
-        if (grid.rank() == 0) {
-            runtime_options[0] = !experiment_flag("GDLA_MPI_DENSE_REINIT");
-            runtime_options[1] = !experiment_flag("GDLA_MPI_DENSE_HOST_TRANSPOSE");
-        }
-        MPI_Bcast(runtime_options,2,MPI_INT,0,grid.comm());
-        const bool reuse_setup = runtime_options[0], device_transpose = runtime_options[1];
-#ifdef GDLA_ENABLE_RCCL
-        using TransportLifetime = rccl_panels::Communicators::Lifetime;
-        rccl_panels::Communicators transports(grid,true,reuse_setup ? TransportLifetime::Grid : TransportLifetime::Call);
-        const bool reused_transport = transports.reused();
-#else
-        const bool reused_transport = false;
-#endif
         Buffer<double> local_coeff, local_reversed, weights, g[2], x[2], h[2], out[2];
         if (cache) {
             int device;
@@ -1533,9 +1626,21 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
             context = saved ? &*saved : &saved.emplace();
         }
         Engine engine(context);
+        Buffer<double> local_payload;
+        if (transports.uses_mpi()) {
+            const auto panel_words = [&](bool row) {
+                const auto roots = static_cast<size_t>(row ? grid.ncols() : grid.nrows());
+                const auto outer = (row ? grid.row_atoms() : grid.col_atoms()).size();
+                const auto panel_atoms = static_cast<size_t>(std::min(n, width));
+                return ((panel_atoms + roots - 1) / roots) * outer * tile;
+            };
+            auto &payload = cache ? (*cache)->device_copies->panel_payload : local_payload;
+            payload.reserve(std::max(panel_words(true), panel_words(false)));
+            engine.mpi_dense_payload = payload.ptr();
+        }
         if (experiment_flag("GDLA_DENSE22_AUDIT"))
             std::fprintf(stderr,"GDLA_MPI_DENSE_SETUP rank=%d blas_reused=%d transport_reused=%d\n",
-                         grid.rank(),int(reused_blas),int(reused_transport));
+                         grid.rank(),int(reused_blas),int(transports.reused()));
         upload_fixed_owned(grid,w,u*u,weights);
         const Map *greens[2]={&g0,&g1};
         for (int z=0; z<2; ++z) {
@@ -1549,13 +1654,13 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         if (c256_gfx906) mpi_dense_x_pair(grid,coeff.ptr(),g,x,width,engine);
         mpi_term22(grid,reversed.ptr(),weights.ptr(),x[0].ptr(),x[1].ptr(),out[0].ptr(),out[1].ptr(),
                    width,triangular_term22,engine);
-        if (triangular_term22 && !triangular_h11) mirror_mpi_term22(grid,out,device_transpose);
+        if (triangular_term22 && !triangular_h11) mirror_mpi_term22(grid,out);
         for (int z=0; z<2; ++z) {
             h[z].reserve(size_t(cells)*tile);
             mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),true,engine);
             x[z].release();
         }
-        if (symmetric_crossed) add_mpi_symmetric_crossed(grid,coeff.ptr(),h,out,width,engine,device_transpose);
+        if (symmetric_crossed) add_mpi_symmetric_crossed(grid,coeff.ptr(),h,out,width,engine);
         mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),
                 width,c256_gfx906,engine);
         std::array<Map,2> completed;
@@ -1571,7 +1676,7 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
             }
             h[z].release();
         }
-        if (triangular_h11) mirror_mpi_term22(grid,out,device_transpose);
+        if (triangular_h11) mirror_mpi_term22(grid,out);
         for (int z=0; z<2; ++z) {
             std::vector<double> host(size_t(cells)*p*p);
             check(GPU_RUNTIME(Memcpy)(host.data(),out[z].ptr(),host.size()*sizeof(double),gpu::device_to_host));
@@ -1825,6 +1930,7 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
 
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
                      const Map &minus) {
+    DevicePanelScope collectives(grid);
     return run_sweep(grid, "atom pair chi0", [&] {
         Engine engine;
         Field sum(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), aux.at(b)}; });

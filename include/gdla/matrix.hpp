@@ -27,6 +27,11 @@ enum class Uplo { Upper, Lower };
 
 namespace detail {
 template <class T> struct MatrixAccess;
+
+inline void require_device_transport(ddla::DdlaCommunication mode) {
+    if (mode != ddla::DdlaCommunication::MPI && mode != ddla::DdlaCommunication::CCL)
+        throw std::invalid_argument("LibGDLA GPU matrices require GPU-aware MPI or CCL communication");
+}
 }
 
 // Borrow a configured LibDDLA handle. The caller owns its lifetime and must

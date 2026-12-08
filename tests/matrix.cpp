@@ -1,4 +1,5 @@
 #include <gdla/pgemm.hpp>
+#include "backend_args.hpp"
 
 #include <cmath>
 #include <complex>
@@ -328,15 +329,12 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD,&size);
     try {
         require(provided >= MPI_THREAD_FUNNELED,"MPI_THREAD_FUNNELED required");
-        bool ccl = argc == 2 && std::string(argv[1]) == "--ccl";
-        bool gpu = ccl || (argc == 2 && std::string(argv[1]) == "--gpu");
-        require(argc == 1 || gpu, "usage: matrix_test [--gpu|--ccl]");
+        const auto config = gdla::test::backend_args(argc, argv);
         int rows = size % 2 == 0 ? 2 : 1, cols = size/rows;
         ddla::DdlaHandle_t handle = nullptr;
-        ddla::DDLA_CHECK(ddla::ddlaInit(handle,gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU));
-        if (gpu)
-            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(
-                handle, ccl ? ddla::DdlaCommunication::CCL : ddla::DdlaCommunication::HostStagedMPI));
+        ddla::DDLA_CHECK(ddla::ddlaInit(handle, config.backend));
+        if (config.communication)
+            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, *config.communication));
         ddla::DDLA_CHECK(ddla::ddlaSet(handle,MPI_COMM_WORLD,rows,cols));
         {
             const Grid grid(handle);
@@ -352,7 +350,7 @@ int main(int argc, char** argv) {
             rejection(grid);
         }
         ddla::DDLA_CHECK(ddla::ddlaDestroy(handle));
-        if (rank==0) std::cout << "PASS LibGDLA matrix acceptance, " << (gpu ? "GPU" : "CPU")
+        if (rank==0) std::cout << "PASS LibGDLA matrix acceptance, " << (config.on_device() ? "GPU" : "CPU")
                                << ", " << rows << "x" << cols << " MPI grid\n";
     } catch (const std::exception& ex) {
         std::cerr << "Rank " << rank << ": " << ex.what() << '\n';

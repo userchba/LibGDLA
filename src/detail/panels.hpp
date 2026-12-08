@@ -38,11 +38,6 @@ public:
         MPI_Comm_free(&work_);
     }
 
-    // Private copies of the process row and column. Rank order follows the
-    // other grid coordinate.
-    MPI_Comm row() const { return row_; }
-    MPI_Comm col() const { return col_; }
-
     using Bytes = std::vector<unsigned char>;
     using Mail = std::vector<Bytes>;
 

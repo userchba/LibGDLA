@@ -4,7 +4,6 @@
 #include "Loop3_Product2D.h"
 #include "AtomPair_Device.h"
 #include "Pair2D_Chi0.h"
-#include "Loop3_Chi0_GPU.h"
 #include <RI/ri/Label_Tools.h>
 #include <climits>
 #include <memory>
@@ -179,9 +178,14 @@ public:
         detail::validate(grid, positive, ao, ao, nullptr);
         detail::validate(grid, negative, ao, ao, nullptr);
 
+#if DDLA_HAS_GPU
+        if (products.gpu()) {
 #if GDLA_HAS_ATOM_PAIR_KERNELS
-        if (!layout && products.gpu())
             return Pair2D::chi0_atom_device(grid, ao, aux, c, positive, negative);
+#else
+            throw std::invalid_argument("Gamma GPU chi0 requires LibGDLA native atom-pair kernels");
+#endif
+        }
 #endif
         const auto compound = detail::compound(aux, ao);
         auto sums = Pair2D::detail::slots(grid);
@@ -189,19 +193,9 @@ public:
             auto x = products(c, false, gn, false, compound, ao, ao);
             {
                 auto y = products(gp, false, c, true, ao, ao, compound);
-#if DDLA_HAS_GPU
-                if (auto* gpu = products.gpu())
-                    detail::close_chi0_crossed_gpu(grid, ao, aux, x, y, sums, *gpu);
-                else
-#endif
-                    detail::close_right_into(grid, left, right, y, x, true, sums);
+                detail::close_right_into(grid, left, right, y, x, true, sums);
             }
-#if DDLA_HAS_GPU
-            if (auto* gpu = products.gpu())
-                detail::close_chi0_direct_gpu(grid, ao, aux, x, c, gp, sums, *gpu);
-            else
-#endif
-                Pair2D::chi0_detail::add_direct(grid, ao, aux, x, c, gp, sums);
+            Pair2D::chi0_detail::add_direct(grid, ao, aux, x, c, gp, sums);
         };
         accumulate(positive, negative);
         accumulate(negative, positive);

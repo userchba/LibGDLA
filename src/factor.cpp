@@ -45,6 +45,8 @@ bool square_pivot_blocks(const Matrix<T>& a) {
 template<class T>
 void validate_factor_triangle(const Matrix<T>& a, Uplo uplo) {
     (void)factor_uplo(uplo);
+    if (a.on_device())
+        require_device_transport(ddla::ddlaGetCommunication(a.grid().handle()));
     if (a.rows().size() != a.cols().size())
         throw std::invalid_argument("Cholesky requires a square coefficient matrix");
     if (!square_pivot_blocks(a))
@@ -79,6 +81,8 @@ int potrf(Uplo uplo, Matrix<T>& a) {
 template<class T>
 int pgetrf_nopiv(Matrix<T>& a) {
     detail::collective_try(a.grid(), [&] {
+        if (a.on_device())
+            detail::require_device_transport(ddla::ddlaGetCommunication(a.grid().handle()));
         if (a.structure() != Structure::General)
             throw std::invalid_argument("Pivot-free LU requires general matrix storage");
         if (!detail::square_pivot_blocks(a))
