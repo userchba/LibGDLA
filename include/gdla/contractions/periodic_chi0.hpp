@@ -2,6 +2,8 @@
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/periodic_chi_resident.hpp"
+#include <cstdlib>
+#include <string_view>
 
 namespace gdla::contractions {
 template<class T=double> class PeriodicPolarizability {
@@ -21,13 +23,34 @@ public:
         gpu_=enabled;
     }
     // Spread translations of each atom pair across the communicator.
-    void use_translation_grid(bool enabled=true) {
+    // Sharing X also requires an MPI provider that can transport device pointers.
+    void use_translation_grid(bool enabled=true,bool share_x_with_gpu_mpi=false) {
         if (comm_) throw std::logic_error("Select the periodic chi0 grid before set_parallel");
         translation_grid_=enabled;
+        shared_x_=enabled && share_x_with_gpu_mpi;
+        layout_explicit_=true;
+    }
+    void use_local_crossed_half(bool enabled=true) {
+        if (comm_) throw std::logic_error("Select the periodic chi0 half-product layout before set_parallel");
+        local_y_=enabled;
+        layout_explicit_=true;
     }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
         bool ok=!ao_.empty() && ao_.size()==aux_.size() && atoms.size()==ao_.size() && ao_.size()<=INT_MAX/3;
+        bool translation_grid=layout_explicit_ && translation_grid_;
+        bool shared_x=layout_explicit_ && shared_x_;
+        bool local_y=layout_explicit_ && local_y_;
+        if (gpu_ && !layout_explicit_) {
+            // The shared-x route requires MPI support for device buffers.
+            if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_LAYOUT")) {
+                const std::string_view value(mode);
+                ok=ok && (value=="atom-pair" || value=="local-y" || value=="shared-x");
+                shared_x=value=="shared-x";
+                translation_grid=shared_x;
+                local_y=value=="local-y";
+            }
+        }
         Verdict verdict(comm);
         std::vector<int> spec,ref;
         verdict.run([&] {
@@ -38,11 +61,13 @@ public:
                 ok=ok && atoms.count(a) && n && u && n<=INT_MAX && u<=INT_MAX;
                 spec.insert(spec.end(),{a,int(n),int(u)});
             }
-            spec.push_back(int(translation_grid_));
+            spec.push_back(int(translation_grid));
+            spec.push_back(int(shared_x));
+            spec.push_back(int(local_y));
             ref=spec;
         });
         verdict.agree();
-        require(comm,ok && spec.size()<=INT_MAX,"Invalid periodic chi0 basis or cell");
+        require(comm,ok && spec.size()<=INT_MAX,"Invalid periodic chi0 basis, cell or layout");
         int len=int(spec.size());
         MPI_Bcast(&len,1,MPI_INT,0,comm);
         require(comm,len==int(spec.size()),"Inconsistent periodic chi0 atom count");
@@ -58,6 +83,7 @@ public:
 #endif
         verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
+        translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
         clear_site_cache();
@@ -206,32 +232,45 @@ public:
             Tiles pos=fetch_needed(G,pos_store,want_pos,verdict);
             Tiles neg=fetch_needed(G,neg_store,want_neg,verdict);
 
-            verdict.run([&] {
-                const auto& cs=cached_sites_;
-                const auto& left=left_all[rank_];
-                const auto& right=right_all[rank_];
+            const auto& cs=cached_sites_;
+            const auto& left=left_all[rank_];
+            const auto& right=right_all[rank_];
+            MPI_Comm x_comm=MPI_COMM_NULL;
 #if DDLA_HAS_GPU
-                std::unique_ptr<ChiDeviceClosures<T>> device_closures;
+            std::unique_ptr<ChiDeviceClosures<T>> device_closures;
+            verdict.run([&] {
                 if (blas_->uses_gpu() && period_!=Cell{1,1,1} && !local.empty()) {
                     auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
                     if (candidate->begin(local,cs)) device_closures=std::move(candidate);
                 }
+            });
+#if defined(GDLA_HAS_CHI0_KERNELS)
+            // Equal left atom sets give all ranks the same X panels and offsets.
+            if (shared_x_ && ranks_>1 &&
+                std::all_of(left_all.begin(),left_all.end(),[&](const auto& atoms){return atoms==left;})) {
+                verdict.agree();
+                int ready=device_closures!=nullptr;
+                MPI_Allreduce(MPI_IN_PLACE,&ready,1,MPI_INT,MPI_MIN,comm_->value);
+                if (ready) x_comm=comm_->value;
+            }
 #endif
-                Tiles sums;
-                for (bool swapped:{false,true}) {
+#endif
+            Tiles sums;
+            for (bool swapped:{false,true}) {
+                verdict.run([&] {
                     const auto& outer=swapped?neg:pos;
                     const auto& inner=swapped?pos:neg;
 #if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
                     if (device_closures && device_closures->add_resident_sign(
-                            cs,left,right,ao_,period_,inner,outer,translation_grid_))
-                        continue;
+                            cs,left,right,ao_,period_,inner,outer,translation_grid_ || local_y_,x_comm))
+                        return;
 #endif
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
                     auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
 #if DDLA_HAS_GPU
                     if (device_closures) {
                         device_closures->add_sign(period_,x,y,outer);
-                        continue;
+                        return;
                     }
 #endif
                     if (!blas_->uses_gpu() && local.size()>1) {
@@ -263,7 +302,10 @@ public:
                                 sums.erase(it);
                         }
                     }
-                }
+                });
+                if (x_comm!=MPI_COMM_NULL) verdict.agree();
+            }
+            verdict.run([&] {
 #if DDLA_HAS_GPU
                 if (device_closures) device_closures->finish(result);
 #endif
@@ -374,6 +416,9 @@ private:
     Cell period_{};
     bool gpu_=false;
     bool translation_grid_=false;
+    bool shared_x_=false;
+    bool local_y_=false;
+    bool layout_explicit_=false;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;

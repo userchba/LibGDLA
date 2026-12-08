@@ -39,20 +39,23 @@ public:
     bool plan(const std::vector<ChiHalfPanel<T>>& panels,std::size_t budget) {
         offsets_.clear();
         size_=0;
+        return append(panels,budget);
+    }
+    bool append(const std::vector<ChiHalfPanel<T>>& panels,std::size_t budget) {
         for (const auto& panel:panels) {
             const auto rows=count({std::size_t(panel.site->aux),std::size_t(panel.site->ao)});
             for (const auto& col:panel.columns) {
                 const auto words=std::size_t(rows)*col.width;
-                if (words>budget) return false;
+                if (words>budget-size_) return false;
                 offsets_.emplace(col.key,size_);
                 size_+=words;
-                budget-=words;
             }
         }
         return true;
     }
     std::size_t size() const { return size_; }
     void allocate(std::size_t words) { data_.resize(words); }
+    T* data() { return data_.data(); }
     T* find(const Key& key) {
         const auto it=offsets_.find(key);
         return it==offsets_.end() ? nullptr : data_.data()+it->second;
@@ -63,10 +66,16 @@ public:
 template<class T>
 bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
-        const ChiTiles<T>& outer,bool stream_y) {
+        const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
     constexpr std::size_t budget=std::size_t(2)*1024*1024*1024/sizeof(T);
-    const auto x_panels=chi_half_panels(sites,inner,left,ao,period,false);
+    std::vector<ChiHalfPanel<T>> x_panels;
+    std::vector<int> x_offsets;
+    int rank=0,ranks=1;
+    if (shared_x!=MPI_COMM_NULL) {
+        MPI_Comm_rank(shared_x,&rank);
+        MPI_Comm_size(shared_x,&ranks);
+    }
     struct YGroup {
         std::vector<ChiHalfPanel<T>> panels;
         std::vector<Output*> outputs;
@@ -75,31 +84,66 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     auto crossed_key=[&](const Key& k) {
         return key(k[1],k[0],displacement({},{},cell(k),period));
     };
-    if (stream_y) {
-        std::map<int,std::vector<Output*>> by_site;
-        for (auto& out:outputs_) by_site[(*out.key)[1]].push_back(&out);
-        for (auto& [atom,owned]:by_site) {
-            std::set<Key> required;
-            for (const auto* out:owned) required.insert(crossed_key(*out->key));
-            groups.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),std::move(owned)});
-        }
-    } else {
-        auto& group=groups.emplace_back();
-        group.panels=chi_half_panels(sites,outer,right,ao,period,true);
-        for (auto& out:outputs_) group.outputs.push_back(&out);
-    }
-
     ChiResidentField<T> x(queue_),y(queue_);
-    // Fit every group before updating output. All Y groups share one arena.
-    if (!x.plan(x_panels,budget)) return false;
-    const auto remaining=budget-x.size();
+    std::size_t remaining=0;
     std::size_t y_peak=0;
-    for (const auto& group:groups) {
-        if (!y.plan(group.panels,remaining)) return false;
-        y_peak=std::max(y_peak,y.size());
+    auto plan_half=[&] {
+        x_panels=chi_half_panels(sites,inner,left,ao,period,false);
+        if (shared_x!=MPI_COMM_NULL) {
+            // Every rank plans the same arena. Each producer owns one contiguous
+            // span containing its share of the panels for all active atoms.
+            std::vector<std::vector<ChiHalfPanel<T>>> owned(ranks);
+            for (std::size_t i=0;i<x_panels.size();++i)
+                owned[i%ranks].push_back(std::move(x_panels[i]));
+            x_offsets.push_back(0);
+            for (const auto& panels:owned) {
+                if (!x.append(panels,budget)) return false;
+                x_offsets.push_back(int(x.size()));
+            }
+            x_panels=std::move(owned[rank]);
+        } else if (!x.plan(x_panels,budget)) return false;
+
+        if (stream_y) {
+            std::map<int,std::vector<Output*>> by_site;
+            for (auto& out:outputs_) by_site[(*out.key)[1]].push_back(&out);
+            for (auto& [atom,owned]:by_site) {
+                std::set<Key> required;
+                for (const auto* out:owned) required.insert(crossed_key(*out->key));
+                groups.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),
+                                  std::move(owned)});
+            }
+        } else {
+            auto& group=groups.emplace_back();
+            group.panels=chi_half_panels(sites,outer,right,ao,period,true);
+            for (auto& out:outputs_) group.outputs.push_back(&out);
+        }
+
+        remaining=budget-x.size();
+        // Fit every group before updating output. All Y groups share one arena.
+        for (const auto& group:groups) {
+            if (!y.plan(group.panels,remaining)) return false;
+            y_peak=std::max(y_peak,y.size());
+        }
+        return true;
+    };
+    Verdict exchange(shared_x);
+    if (shared_x!=MPI_COMM_NULL) {
+        int fits=0;
+        exchange.run([&] { fits=plan_half(); });
+        exchange.agree();
+        MPI_Allreduce(MPI_IN_PLACE,&fits,1,MPI_INT,MPI_MIN,shared_x);
+        if (!fits) return false;
+    } else if (!plan_half()) return false;
+    auto allocate_half=[&] {
+        x.allocate(x.size());
+        y.allocate(y_peak);
+    };
+    if (shared_x!=MPI_COMM_NULL) {
+        exchange.run(allocate_half);
+        exchange.agree();
+    } else {
+        allocate_half();
     }
-    x.allocate(x.size());
-    y.allocate(y_peak);
 
     ChiCopyBatch copies(queue_);
     ddla::vector<T> direct_g(queue_);
@@ -131,7 +175,28 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     };
 
     try {
-        build_half(x,x_panels,inner,false);
+        if (shared_x!=MPI_COMM_NULL) {
+            exchange.run([&] { build_half(x,x_panels,inner,false); });
+            exchange.agree();
+            // Existing queue syncs complete all local writes before device MPI.
+            if (x.size()) {
+                const int next=(rank+1)%ranks,prev=(rank+ranks-1)%ranks;
+                bool exchanged=true;
+                for (int step=0;step<ranks-1;++step) {
+                    const int from=(rank+ranks-step)%ranks;
+                    const int to=(from+ranks-1)%ranks;
+                    const auto send_count=x_offsets[from+1]-x_offsets[from];
+                    const auto recv_count=x_offsets[to+1]-x_offsets[to];
+                    const int status=MPI_Sendrecv(x.data()+x_offsets[from],send_count,datatype<T>(),next,0,
+                                                x.data()+x_offsets[to],recv_count,datatype<T>(),prev,0,
+                                                shared_x,MPI_STATUS_IGNORE);
+                    exchanged=exchanged && status==MPI_SUCCESS;
+                }
+                require(shared_x,exchanged,"Periodic chi0 X exchange failed");
+            }
+        } else {
+            build_half(x,x_panels,inner,false);
+        }
         if (!stream_y) build_half(y,groups.front().panels,outer,true);
 
         // G for the direct closures is small and reused by every reduction slice.

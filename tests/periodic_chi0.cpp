@@ -41,11 +41,13 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 }
 
 template<class T>
-void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false) {
+void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false,
+            bool local_y=false,bool share_x=false) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
     PeriodicPolarizability<T> solver(ao,aux);
     solver.use_gpu(gpu);
-    solver.use_translation_grid(translation_grid);
+    if (translation_grid) solver.use_translation_grid(true,share_x);
+    if (local_y) solver.use_local_crossed_half();
     solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     solver.set_Cs(field(0),.15,"c"); solver.set_Gs_pos(field(1),.15,"w"); solver.set_Gs_neg(field(2),.15,"g");
     solver.cal_chi0s({"c","w","g"});
@@ -106,6 +108,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false)
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"LibRI chi0 reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]
                         <<" scalar_bytes="<<sizeof(T)<<" translation_grid="<<translation_grid
+                        <<" local_y="<<local_y<<" shared_x="<<share_x
                         <<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
@@ -114,21 +117,25 @@ int main(int argc,char** argv) {
     MPI_Init(&argc,&argv);
     int rank,ranks;
     MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
-    bool gpu=argc==2 && std::string(argv[1])=="--gpu";
+    const bool share_x=argc==2 && std::string(argv[1])=="--shared-x";
+    const bool gpu=share_x || (argc==2 && std::string(argv[1])=="--gpu");
     for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
         verify<double>(rank,ranks,period,gpu);
         verify<std::complex<double>>(rank,ranks,period,gpu);
     }
     if (ranks>1) {
-        verify<double>(rank,ranks,Cell{3,2,1},gpu,true);
-        verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,true);
+        verify<double>(rank,ranks,Cell{3,2,1},gpu,true,false,share_x);
+        verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,true,false,share_x);
     }
 #if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
     // The sparse C fixture still spans more than 128 AO columns here.
     // This also exercises partial neighbors at a reduction-slice boundary.
     if (gpu) {
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu);
-        if (ranks>1) verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,true);
+        if (ranks>1) {
+            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,false,true);
+            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,true,false,share_x);
+        }
     }
 #endif
     MPI_Finalize();

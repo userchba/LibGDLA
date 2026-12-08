@@ -582,7 +582,7 @@ public:
 #if defined(GDLA_HAS_CHI0_KERNELS)
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
                            const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
-                           bool stream_y);
+                           bool stream_y,MPI_Comm shared_x);
 #endif
     void finish(Native<T>& result) {
         host_left_.resize(output_.size());
