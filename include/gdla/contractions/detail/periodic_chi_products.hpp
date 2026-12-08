@@ -58,6 +58,9 @@ public:
     }
 #if DDLA_HAS_GPU
     gpu::Queue queue() const { return device_->queue; }
+    T* half_to_device(int m,int n,int k,const T* coefficient,const T* panel) {
+        return multiply_device(m,n,k,coefficient,panel,nullptr,false,true);
+    }
     T* right_coefficient(const T* c,std::size_t size) {
         auto& d=*device_;
         auto [it,inserted]=d.coefficients.try_emplace(c,d.queue);
@@ -104,26 +107,32 @@ public:
         multiply_impl(m,n,k,a,b,c,bt,add,false);
     }
 private:
+#if DDLA_HAS_GPU
+    T* multiply_device(int m,int n,int k,const T* a,const T* b,const T* prior,bool bt,bool cache_left) {
+        auto& d=*device_;
+        const auto q=d.queue;
+        const auto na=std::size_t(m)*k,nb=std::size_t(k)*n,nc=std::size_t(m)*n;
+        d.left.resize(na); d.right.resize(nb); d.result.resize(nc);
+        // Consecutive image panels for one site use the same packed C.
+        if (!cache_left || d.half_coefficient!=a) {
+            d.half_coefficient=nullptr;
+            gpu::upload(na,a,d.left.data(),q);
+            if (cache_left) d.half_coefficient=a;
+        }
+        gpu::upload(nb,b,d.right.data(),q);
+        if (prior) gpu::upload(nc,prior,d.result.data(),q);
+        ddla::gemm(q,bt?'T':'N','N',n,m,k,T(1),d.right.data(),bt?k:n,
+                   d.left.data(),k,prior?T(1):T(0),d.result.data(),n);
+        return d.result.data();
+    }
+#endif
     void multiply_impl(int m,int n,int k,const T* a,const T* b,T* c,bool bt,bool add,
                        [[maybe_unused]] bool cache_left) {
 #if DDLA_HAS_GPU
         if (device_) {
-            namespace g=detail::GPU_Backend;
-            auto& d=*device_;
-            auto q=d.queue;
-            auto na=std::size_t(m)*k,nb=std::size_t(k)*n,nc=std::size_t(m)*n;
-            d.left.resize(na); d.right.resize(nb); d.result.resize(nc);
-            // Consecutive image panels for one site use the same packed C.
-            if (!cache_left || d.half_coefficient!=a) {
-                d.half_coefficient=nullptr;
-                g::upload(na,a,d.left.data(),q);
-                if (cache_left) d.half_coefficient=a;
-            }
-            g::upload(nb,b,d.right.data(),q);
-            if (add) g::upload(nc,c,d.result.data(),q);
-            ddla::gemm(q,bt?'T':'N','N',n,m,k,T(1),d.right.data(),bt?k:n,
-                       d.left.data(),k,add?T(1):T(0),d.result.data(),n);
-            g::download(nc,d.result.data(),c,q); g::sync(q);
+            auto* result=multiply_device(m,n,k,a,b,add?c:nullptr,bt,cache_left);
+            gpu::download(std::size_t(m)*n,result,c,queue());
+            gpu::sync(queue());
             return;
         }
 #endif
@@ -187,13 +196,69 @@ std::map<int,ChiSite<T>> pack_chi_sites(const ChiTiles<T>& cs) {
 
 // X_A,K(V) = sum_(I,T) C_A,I(T) G_I,K(V-T).
 // In the crossed term the right C uses G_K,I(T-V) with a plain transpose.
+template<class T> struct ChiHalfPanel {
+    const ChiSite<T>* site;
+    int width;
+    std::vector<ChiNeighbor> columns;
+};
+
+template<class T>
+std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
+        const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse) {
+    std::map<int,std::vector<Key>> next;
+    for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
+    std::vector<ChiHalfPanel<T>> panels;
+    for (int atom:active) {
+        const auto& a=sites.at(atom);
+        std::set<Key> keys;
+        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
+            const auto r=reverse?displacement(cell(e.key),{},cell(g),period):
+                                 displacement(cell(e.key),cell(g),{},period);
+            keys.insert(key(atom,g[reverse?0:1],r));
+        }
+        for (auto it=keys.begin();it!=keys.end();) {
+            // Bound the translation expansion of G to a panel of AO columns.
+            ChiHalfPanel<T> panel{&a,0,{}};
+            do {
+                const int width=int(ao.at((*it)[1]));
+                if (panel.width && width>256-panel.width) break;
+                panel.columns.push_back({*it++,panel.width,width});
+                panel.width+=width;
+            } while (it!=keys.end() && panel.width<256);
+            panels.push_back(std::move(panel));
+        }
+    }
+    return panels;
+}
+
+template<class T>
+void pack_chi_half(const ChiHalfPanel<T>& task,const ChiTiles<T>& gs,Cell period,bool reverse,
+                   std::vector<T>& panel) {
+    const auto& a=*task.site;
+    const int n=task.width;
+    panel.assign(std::size_t(a.width)*n,T(0));
+    for (const auto& e:a.neighbors) for (const auto& col:task.columns) {
+        const auto delta=reverse?displacement(cell(e.key),{},cell(col.key),period):
+                                 displacement(cell(col.key),{},cell(e.key),period);
+        const auto k=reverse?key(col.key[1],e.key[1],delta):key(e.key[1],col.key[1],delta);
+        const auto g=gs.find(k);
+        if (g==gs.end()) continue;
+        const auto* src=g->second.ptr();
+        for (int i=0;i<e.width;++i) {
+            T* dst=panel.data()+std::size_t(e.offset+i)*n+col.offset;
+            if (reverse) for (int j=0;j<col.width;++j) dst[j]=src[j*e.width+i];
+            else std::copy_n(src+i*col.width,col.width,dst);
+        }
+    }
+}
+
 template<class T>
 ChiTiles<T> chi_half(ChiProducts<T>& blas,const std::map<int,ChiSite<T>>& sites,
                      const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse) {
-    std::map<int,std::vector<Key>> next;
-    for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
     ChiTiles<T> result;
     if (!blas.uses_gpu()) {
+        std::map<int,std::vector<Key>> next;
+        for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
         struct PanelTask {
             const ChiSite<T>* site;
             int n;
@@ -267,50 +332,24 @@ ChiTiles<T> chi_half(ChiProducts<T>& blas,const std::map<int,ChiSite<T>>& sites,
         errors.rethrow();
         return result;
     }
-    for (int atom:active) {
-        const auto& a=sites.at(atom);
-        std::set<Key> keys;
-        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
-            auto r=reverse?displacement(cell(e.key),{},cell(g),period):
-                           displacement(cell(e.key),cell(g),{},period);
-            keys.insert(key(atom,g[reverse?0:1],r));
-        }
-        for (auto it=keys.begin();it!=keys.end();) {
-            // Bound the translation expansion of G to a panel of AO columns.
-            std::vector<ChiNeighbor> cols;
-            int n=0;
-            do {
-                int width=int(ao.at((*it)[1]));
-                if (n && width>256-n) break;
-                cols.push_back({*it++,n,width}); n+=width;
-            } while (it!=keys.end() && n<256);
-            auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
-            std::vector<T> panel(std::size_t(a.width)*n), x(std::size_t(rows)*n);
-            for (const auto& e:a.neighbors) for (const auto& col:cols) {
-                auto delta=reverse?displacement(cell(e.key),{},cell(col.key),period):
-                                   displacement(cell(col.key),{},cell(e.key),period);
-                auto k=reverse?key(col.key[1],e.key[1],delta):key(e.key[1],col.key[1],delta);
-                auto g=gs.find(k);
-                if (g==gs.end()) continue;
-                auto src=g->second.ptr();
-                for (int i=0;i<e.width;++i) {
-                    T* dst=panel.data()+std::size_t(e.offset+i)*n+col.offset;
-                    if (reverse) for (int j=0;j<col.width;++j) dst[j]=src[j*e.width+i];
-                    else std::copy_n(src+i*col.width,col.width,dst);
-                }
-            }
-            blas.half(rows,n,a.width,a.left.data(),panel.data(),x.data(),period!=Cell{1,1,1});
-            for (const auto& col:cols) {
-                auto& tile=result.try_emplace(col.key,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:col.width),std::size_t(reverse?col.width:a.ao)}).first->second;
-                // Normal X is stored (u,j,p), reverse Y is stored (u,p,j).
-                // Both closures then consume contiguous AO pairs.
-                if (reverse) {
-                    for (int r=0;r<rows;++r)
-                        std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,tile.ptr()+r*col.width);
-                } else {
-                    for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
-                        tile.ptr()[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
-                }
+    std::vector<T> panel,x;
+    for (const auto& task:chi_half_panels(sites,gs,active,ao,period,reverse)) {
+        const auto& a=*task.site;
+        const int n=task.width;
+        const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
+        pack_chi_half(task,gs,period,reverse,panel);
+        x.resize(std::size_t(rows)*n);
+        blas.half(rows,n,a.width,a.left.data(),panel.data(),x.data(),period!=Cell{1,1,1});
+        for (const auto& col:task.columns) {
+            auto& tile=result.try_emplace(col.key,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:col.width),std::size_t(reverse?col.width:a.ao)}).first->second;
+            // Normal X is stored (u,j,p), reverse Y is stored (u,p,j).
+            // Both closures then consume contiguous AO pairs.
+            if (reverse) {
+                for (int r=0;r<rows;++r)
+                    std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,tile.ptr()+r*col.width);
+            } else {
+                for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
+                    tile.ptr()[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
             }
         }
     }
@@ -525,6 +564,10 @@ public:
         }
         crossed_batch();
     }
+#if defined(GDLA_HAS_CHI0_KERNELS)
+    bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
+                           const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer);
+#endif
     void finish(Native<T>& result) {
         host_left_.resize(output_.size());
         if (!host_left_.empty()) {

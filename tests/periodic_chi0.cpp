@@ -117,5 +117,10 @@ int main(int argc,char** argv) {
         verify<double>(rank,ranks,period,gpu);
         verify<std::complex<double>>(rank,ranks,period,gpu);
     }
+#if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
+    // The sparse C fixture still spans more than 128 AO columns here.
+    // This also exercises partial neighbors at a reduction-slice boundary.
+    if (gpu) verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu);
+#endif
     MPI_Finalize();
 }

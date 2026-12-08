@@ -26,9 +26,9 @@ public:
         // MAGMA's batched dimension arrays have a spare sentinel slot.
         sizes_.assign(6*(n+1),0);
     }
-    void add(int m,int n,int k,T* a,T* b,T* c) {
+    void add(int m,int n,int k,T* a,T* b,T* c,int stride_b=0) {
         auto i=used_++;
-        const std::array<int,6> sizes{n,m,k,transpose_b_?k:n,transpose_a_?m:k,n};
+        const std::array<int,6> sizes{n,m,k,stride_b ? stride_b : (transpose_b_?k:n),transpose_a_?m:k,n};
         for (std::size_t s=0;s<sizes.size();++s) {
             auto offset=s*(entries_+1);
             sizes_[offset+i]=sizes[s];

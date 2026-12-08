@@ -1,7 +1,7 @@
 // Image-resolved independent-particle response for periodic unit cells.
 #pragma once
 #include "periodic_gw.hpp"
-#include "detail/periodic_chi_products.hpp"
+#include "detail/periodic_chi_resident.hpp"
 
 namespace gdla::contractions {
 template<class T=double> class PeriodicPolarizability {
@@ -210,6 +210,10 @@ public:
                 for (bool swapped:{false,true}) {
                     const auto& outer=swapped?neg:pos;
                     const auto& inner=swapped?pos:neg;
+#if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
+                    if (device_closures && device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer))
+                        continue;
+#endif
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
                     auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
 #if DDLA_HAS_GPU
