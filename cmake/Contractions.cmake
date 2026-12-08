@@ -95,7 +95,7 @@ if(BUILD_TESTING)
     target_link_libraries(gdla_periodic_failure_test PRIVATE gdla)
     set(gdla_periodic_failure_modes cpu)
     if(GDLA_TEST_GPU)
-        list(APPEND gdla_periodic_failure_modes gpu resident)
+        list(APPEND gdla_periodic_failure_modes gpu)
     endif()
     foreach(mode IN LISTS gdla_periodic_failure_modes)
         set(flag)
@@ -119,11 +119,6 @@ if(BUILD_TESTING)
                 COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(periodic_gw_gpu_${np} PROPERTIES
-                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
-            add_test(NAME periodic_gw_resident_${np}
-                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
-                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --resident)
-            set_tests_properties(periodic_gw_resident_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
             if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
                 add_test(NAME contractions_gpu_${np}

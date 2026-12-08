@@ -92,14 +92,13 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        if (argc > 2 || (argc == 2 && mode != "--gpu" && mode != "--resident"))
-            throw std::runtime_error("usage: periodic_failure_test [--gpu|--resident]");
+        if (argc > 2 || (argc == 2 && mode != "--gpu"))
+            throw std::runtime_error("usage: periodic_failure_test [--gpu]");
         // The solver, including any GPU context, ends before MPI_Finalize.
         {
             // Two terms per batch give many exchanges for a failure to interrupt.
             PeriodicGW<double> gw(ao, aux, 2);
             gw.use_gpu(!mode.empty());
-            gw.use_device_residency(mode == "--resident");
             check_setup_failure(gw, 3 * sizeof(int), rank);
             check_setup_failure(gw, sizeof(periodic_detail::Comm), rank);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);

@@ -59,25 +59,13 @@ public:
 
 template<class T>
 class PeriodicDevice {
-    using Tile=RI::Tensor<T>;
-    using Ref=std::pair<Field,Key>;
-    using Stores=std::array<const Store<T>*,5>;
     std::shared_ptr<gpu::Context> context_;
     gpu::Queue queue_;
-    ddla::vector<T> local_,remote_,target_,tmp_,partials_,ones_;
+    ddla::vector<T> tmp_,partials_,ones_;
     BatchGemm<T> first_,second_,reduce_;
-    std::map<Ref,std::size_t> local_offsets_;
-    std::map<Key,std::size_t> output_offsets_;
-    std::vector<T> host_;
 public:
     gpu::Queue queue() const { return queue_; }
     struct View { T* ptr; const RI::Shape_Vector& shape; };
-    static std::size_t append(std::vector<T>& host,const Tile& t,Stage stage,Field f) {
-        auto offset=host.size();
-        host.resize(offset+count(t.shape));
-        pack(host.data()+offset,t.ptr(),t.shape,stage,f);
-        return offset;
-    }
     static void pack(T* dst,const T* src,const RI::Shape_Vector& dims,Stage stage,Field f) {
         bool close22=stage==Stage::Close22;
         if (f!=C || !(close22 || stage==Stage::Close21 || stage==Stage::Close12)) {
@@ -99,75 +87,19 @@ public:
         device.resize(host.size());
         gpu::upload(host.size(),host.data(),device.data(),queue_);
     }
-public:
     explicit PeriodicDevice(std::shared_ptr<gpu::Context> context)
-        : context_(std::move(context)),queue_(context_->queue()),local_(queue_),remote_(queue_),
-          target_(queue_),tmp_(queue_),partials_(queue_),ones_(queue_),
-          first_(queue_),second_(queue_),reduce_(queue_) {}
-
-    void begin(Stage stage,const Stores& fields,Store<T>& result,Field kind,
-               const Basis& ao,const Basis& aux,int rank) {
-        local_offsets_.clear(); output_offsets_.clear(); host_.clear();
-        auto ops=operands(stage);
-        for (int i=0;i<ops.count;++i) {
-            Field f=ops.field[i];
-            for (const auto& [k,t]:fields[f]->local)
-                local_offsets_.emplace(Ref{f,k},append(host_,t,stage,f));
-        }
-        upload(host_,local_); gpu::sync(queue_);
-        host_.clear();
-        for (const auto& [k,r]:result.owner) if (r==rank) {
-            auto& t=result.local.try_emplace(k,shape(kind,k,ao,aux)).first->second;
-            output_offsets_.emplace(k,host_.size());
-            host_.insert(host_.end(),t.ptr(),t.ptr()+count(t.shape));
-        }
-        upload(host_,target_); gpu::sync(queue_);
-    }
-
-    void finish(Store<T>& result) {
-        host_.resize(target_.size());
-        gpu::download(host_.size(),target_.data(),host_.data(),queue_); gpu::sync(queue_);
-        for (const auto& [k,offset]:output_offsets_) {
-            auto& t=result.local.at(k);
-            std::copy_n(host_.data()+offset,count(t.shape),t.ptr());
-        }
-    }
-
-    void calculate(Stage stage,const std::vector<Term>& batch,const Stores& fields,
-                   const std::map<Ref,Tile>& received,const Store<T>& result,int rank) {
-        std::map<Key,std::vector<const Term*>> groups;
-        std::size_t jobs=0;
-        for (const auto& t:batch) if (result.owner.at(t.out)==rank) {
-            groups[t.out].push_back(&t); ++jobs;
-        }
-        if (!jobs) return;
-        host_.clear();
-        std::map<Ref,std::size_t> remote_offsets;
-        for (const auto& [ref,t]:received)
-            remote_offsets.emplace(ref,append(host_,t,stage,ref.first));
-        upload(host_,remote_);
-        auto view=[&](Field f,const Key& k)->View {
-            Ref ref{f,k};
-            if (fields[f]->owner.at(k)==rank)
-                return {local_.data()+local_offsets_.at(ref),fields[f]->local.at(k).shape};
-            return {remote_.data()+remote_offsets.at(ref),received.at(ref).shape};
-        };
-
-        auto output=[&](const Key& k)->View {
-            return {target_.data()+output_offsets_.at(k),result.local.at(k).shape};
-        };
-        products(stage,groups,jobs,view,output);
-    }
+        : context_(std::move(context)),queue_(context_->queue()),
+          tmp_(queue_),partials_(queue_),ones_(queue_),first_(queue_),second_(queue_),reduce_(queue_) {}
 
     template<class Input,class Output>
     void products(Stage stage,const std::map<Key,std::vector<const Term*>>& groups,
-                  std::size_t jobs,Input view,Output output,bool resident=false) {
+                  std::size_t jobs,Input view,Output output) {
         if (!jobs) return;
         auto ops=operands(stage);
         const bool pair=stage==Stage::Pair11,reverse=stage==Stage::Close12;
         // For these two closures the W key also fixes X. Neighboring C images
         // read the same temporary in the second GEMM of a resident panel.
-        const bool share_wx=resident && (stage==Stage::Close21 || reverse);
+        const bool share_wx=stage==Stage::Close21 || reverse;
         std::map<Key,std::size_t> wx_offsets;
         std::size_t ntemp=0,npartial=0,longest=0;
         for (const auto& [k,terms]:groups) {
