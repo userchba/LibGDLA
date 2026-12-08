@@ -21,6 +21,7 @@ template<class T> class ChiProducts {
         detail::GPU_Backend::Queue queue;
         ddla::vector<T> left,right,result,intermediate;
         std::map<const T*,ddla::vector<T>> coefficients;
+        const T* half_coefficient=nullptr;
         explicit Device(detail::GPU_Backend::Queue handle)
             : queue(handle),left(handle),right(handle),result(handle),intermediate(handle) {}
     };
@@ -42,7 +43,10 @@ public:
     // C may be replaced or freed between time points.
     void invalidate_coefficients() {
 #if DDLA_HAS_GPU
-        if (device_) device_->coefficients.clear();
+        if (device_) {
+            device_->coefficients.clear();
+            device_->half_coefficient=nullptr;
+        }
 #endif
     }
     bool uses_gpu() const {
@@ -74,6 +78,7 @@ public:
             auto& d=*device_;
             auto q=d.queue;
             const auto nx=std::size_t(rows)*p,nf=std::size_t(rows)*s,no=std::size_t(u)*v;
+            d.half_coefficient=nullptr;
             d.left.resize(nx); d.right.resize(std::size_t(p)*s);
             d.intermediate.resize(nf); d.result.resize(no);
             auto coefficient=right_coefficient(c,std::size_t(v)*inner);
@@ -92,7 +97,15 @@ public:
         gemm(false,false,rows,s,p,x,g,f.data());
         gemm(false,true,u,v,inner,f.data(),c,out,add);
     }
+    void half(int m,int n,int k,const T* coefficient,const T* panel,T* out,bool cache_coefficient) {
+        multiply_impl(m,n,k,coefficient,panel,out,false,false,cache_coefficient);
+    }
     void multiply(int m,int n,int k,const T* a,const T* b,T* c,bool bt=false,bool add=false) {
+        multiply_impl(m,n,k,a,b,c,bt,add,false);
+    }
+private:
+    void multiply_impl(int m,int n,int k,const T* a,const T* b,T* c,bool bt,bool add,
+                       [[maybe_unused]] bool cache_left) {
 #if DDLA_HAS_GPU
         if (device_) {
             namespace g=detail::GPU_Backend;
@@ -100,7 +113,13 @@ public:
             auto q=d.queue;
             auto na=std::size_t(m)*k,nb=std::size_t(k)*n,nc=std::size_t(m)*n;
             d.left.resize(na); d.right.resize(nb); d.result.resize(nc);
-            g::upload(na,a,d.left.data(),q); g::upload(nb,b,d.right.data(),q);
+            // Consecutive image panels for one site use the same packed C.
+            if (!cache_left || d.half_coefficient!=a) {
+                d.half_coefficient=nullptr;
+                g::upload(na,a,d.left.data(),q);
+                if (cache_left) d.half_coefficient=a;
+            }
+            g::upload(nb,b,d.right.data(),q);
             if (add) g::upload(nc,c,d.result.data(),q);
             ddla::gemm(q,bt?'T':'N','N',n,m,k,T(1),d.right.data(),bt?k:n,
                        d.left.data(),k,add?T(1):T(0),d.result.data(),n);
@@ -280,7 +299,7 @@ ChiTiles<T> chi_half(ChiProducts<T>& blas,const std::map<int,ChiSite<T>>& sites,
                     else std::copy_n(src+i*col.width,col.width,dst);
                 }
             }
-            blas.multiply(rows,n,a.width,a.left.data(),panel.data(),x.data());
+            blas.half(rows,n,a.width,a.left.data(),panel.data(),x.data(),period!=Cell{1,1,1});
             for (const auto& col:cols) {
                 auto& tile=result.try_emplace(col.key,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:col.width),std::size_t(reverse?col.width:a.ao)}).first->second;
                 // Normal X is stored (u,j,p), reverse Y is stored (u,p,j).

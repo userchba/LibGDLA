@@ -86,17 +86,18 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
                 }
             }
 
-    // Exercise the device coefficient cache after replacing C with equal-shaped data.
+    // Scaling C and its threshold keeps the same tiles and changes both C factors.
+    // A sign-only change would miss a failure to invalidate both device caches.
     auto changed=field(0);
     for (auto& [a,row]:changed) for (auto& [br,t]:row)
-        for (std::size_t i=0;i<t.shape.get_shape_all();++i) t.ptr()[i]*=T(-1);
-    solver.set_Cs(changed,.15,"c");
+        for (std::size_t i=0;i<t.shape.get_shape_all();++i) t.ptr()[i]*=T(-2);
+    solver.set_Cs(changed,.30,"c");
     auto first=std::move(solver.chi0s);
     solver.cal_chi0s({"c","w","g"});
     for (const auto& [a,row]:first) for (const auto& [br,t]:row) {
         const auto& again=solver.chi0s.at(a).at(br);
         for (std::size_t i=0;i<t.shape.get_shape_all();++i)
-            if (std::abs(again.ptr()[i]-t.ptr()[i])>1e-10) bad=1;
+            if (std::abs(again.ptr()[i]-T(4)*t.ptr()[i])>1e-10) bad=1;
     }
     solver.set_Gs_neg({},0,"g");
     solver.cal_chi0s({"c","w","g"});
