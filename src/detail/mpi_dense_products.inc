@@ -18,17 +18,28 @@ __global__ void pack_mpi_closure_left(const double *strip, double *packed, int a
     pack_closure_tile<transposed_tile, true>(strip, packed, atoms, 0);
 }
 
+// Restrict Y in column bands and the H11 closure in row bands.
+constexpr int dense_product_band = 16;
+
+struct DenseProductBand {
+    int first_row, first_col, rows, columns;
+};
+
 __global__ void scatter_mpi_product(const double *matrix, double *tiles, int local_rows, int local_cols,
-                                    int rows, int cols, bool transpose_tile, bool add, int upper_offset = 0, bool upper = false) {
+                                    int rows, int cols, bool transpose_tile, bool add,
+                                    int row_rank = 0, int col_rank = 0, int row_stride = 0, int col_stride = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int words = rows * cols;
     if (i >= local_rows * local_cols * words) return;
     const int tile = i / words, entry = i % words;
-    if (upper && tile % local_cols < tile / local_cols + upper_offset) return;
+    const int a = tile / local_cols, b = tile % local_cols;
+    // A zero row stride selects the full product. When restricted, blocks
+    // outside the upper triangle need not have initialized GEMM results.
+    if (row_stride && row_rank + a*row_stride > col_rank + b*col_stride) return;
     const int row = transpose_tile ? entry % rows : entry / cols;
     const int col = transpose_tile ? entry / rows : entry % cols;
-    const size_t matrix_row = (tile / local_cols) * rows + row;
-    const int matrix_col = (tile % local_cols) * cols + col;
+    const size_t matrix_row = size_t(a) * rows + row;
+    const int matrix_col = b * cols + col;
     const double value = matrix[matrix_row * (local_cols * cols) + matrix_col];
     if (add) tiles[i] += value;
     else tiles[i] = value;
@@ -38,8 +49,9 @@ __global__ void scatter_mpi_product(const double *matrix, double *tiles, int loc
 // A process row shares left strips and a process column shares right
 // strips; every process accumulates its own output matrix across K panels.
 void mpi_dense_product(const Grid &grid, const double *first, const double *second, Product kind,
-                       double *output, int width, Engine &engine, bool upper = false) {
-    constexpr int ao = dense22::ao, fused = dense22::aux * ao;
+                       double *output, int width, Engine &engine,
+                       int ao = dense22::ao, int aux = dense22::aux, bool upper = false) {
+    const int fused = aux * ao;
     const bool x = kind == Product::X, y = kind == Product::Y;
     const int rows = x ? fused : ao, cols = y ? fused : ao;
     const int inner = (x || y) ? ao : fused;
@@ -55,6 +67,28 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
     MpiDenseStrip left(engine.mpi_dense_payload), right(engine.mpi_dense_payload);
     Buffer<double> a, b, result;
     result.reserve(size_t(m) * n);
+
+    std::vector<DenseProductBand> bands;
+    if (upper && y) {
+        const auto &row_ids = grid.row_atoms(), &col_ids = grid.col_atoms();
+        for (int first_col = 0; first_col < local_cols; first_col += dense_product_band) {
+            const int end = std::min(local_cols, first_col + dense_product_band);
+            const auto row_end = std::upper_bound(row_ids.begin(), row_ids.end(), col_ids[end - 1]);
+            if (row_end != row_ids.begin())
+                bands.push_back({0, first_col * cols, int(row_end - row_ids.begin()) * rows,
+                                 (end - first_col) * cols});
+        }
+    } else if (upper) {
+        for (int first = 0; first < local_rows; first += dense_product_band) {
+            const int col = first + upper_offset;
+            if (col < local_cols)
+                bands.push_back({first * rows, col * cols,
+                                 std::min(dense_product_band, local_rows - first) * rows,
+                                 (local_cols - col) * cols});
+        }
+    } else {
+        bands.push_back({0, 0, m, n});
+    }
 
     for (int begin = 0; begin < atoms; begin += width) {
         const int count = std::min(atoms - begin, width), k = count * inner;
@@ -80,29 +114,17 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
         // B^T A^T is column-major. The alternate pack stores A in column-major order.
         const auto op = transpose_left ? gpu::transpose : gpu::no_transpose;
         const auto *beta = begin == 0 ? &zero : &one;
-        if (upper) {
-            // Bands give the BLAS kernel rectangular blocks. Scatter still skips
-            // strictly lower pairs within the diagonal band.
-            constexpr int band = 16;
-            for (int first = 0; first < local_rows; first += band) {
-                const int col = first + upper_offset;
-                const int active_rows = std::min(band, local_rows - first) * rows;
-                if (col >= local_cols) continue;
-                const int active_cols = (local_cols - col) * cols;
-                const size_t row = size_t(first) * rows;
-                const size_t column = size_t(col) * cols;
-                const auto *left = a.ptr() + (transpose_left ? row : row * k);
-                blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, op,
-                    active_cols, active_rows, k, &one, b.ptr() + column, n,
-                    left, transpose_left ? m : k, beta, result.ptr() + row * n + column, n));
-            }
-        } else {
-            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, op, n, m, k,
-                 &one, b.ptr(), n, a.ptr(), transpose_left ? m : k, beta, result.ptr(), n));
+        for (const auto &band : bands) {
+            const auto *left = a.ptr() + (transpose_left ? size_t(band.first_row) : size_t(band.first_row) * k);
+            blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, op,
+                 band.columns, band.rows, k, &one, b.ptr() + band.first_col, n,
+                 left, transpose_left ? m : k, beta,
+                 result.ptr() + size_t(band.first_row) * n + band.first_col, n));
         }
     }
     scatter_mpi_product<<<(m*n+255)/256, 256>>>(result.ptr(), output, local_rows, local_cols,
-                                                rows, cols, y, !x && !y, upper_offset, upper);
+                                                rows, cols, y, !x && !y, grid.myrow(), grid.mycol(),
+                                                upper ? grid.nrows() : 0, grid.ncols());
     check(GPU_RUNTIME(GetLastError)());
 }
 

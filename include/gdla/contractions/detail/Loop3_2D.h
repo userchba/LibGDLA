@@ -166,7 +166,12 @@ public:
         products.set_layout(layout.get());
         if (gpu) products.enable_gpu();
     }
-    void release_gpu_workspace() { products.release_gpu_workspace(); }
+    void release_gpu_workspace() {
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!layout && products.gpu()) Pair2D::release_chi0_coefficients(grid);
+#endif
+        products.release_gpu_workspace();
+    }
 
     // Reuse C * G for the direct and crossed terms of each signed pass.
     Map chi0(const Map& c, const Map& positive, const Map& negative) {

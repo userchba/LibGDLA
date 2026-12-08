@@ -11,6 +11,8 @@
 #include <RI/global/Tensor.hpp>
 #include <algorithm>
 #include <array>
+#include <bitset>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -207,6 +209,14 @@ template <class Func> void cells(const Grid &grid, Func work) {
 }
 // Keep output accumulators on device over the entire MPI inner-atom sweep.
 // A missing atom-pair contribution is distinct from allocating a numerical zero.
+// Pack only initialized, uniform output tiles for a bounded device-to-host copy.
+__global__ void gather_output_tiles(const double *tiles, double *packed, const size_t *ids, size_t words) {
+    const size_t tile = blockIdx.y;
+    for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x; i < words;
+         i += size_t(gridDim.x)*blockDim.x)
+        packed[tile*words+i] = tiles[ids[tile]*words+i];
+}
+
 class Field {
     std::vector<Shape_Vector> shapes_;
     std::vector<size_t> offsets_{0};
@@ -227,6 +237,10 @@ class Field {
     double *output(size_t j) {
         live_[j] = 1;
         return data_.ptr() + offsets_[j];
+    }
+    double *data() { return data_.ptr(); }
+    void clear_live() {
+        std::fill(live_.begin(), live_.end(), 0);
     }
     const double *at(size_t id) const { return live_[id] ? data_.ptr() + offsets_[id] : nullptr; }
 
@@ -259,6 +273,42 @@ class Field {
                    panel.data.ptr(), panel.segments.ptr(), segments.size());
         check(GPU_RUNTIME(GetLastError)());
     }
+    std::vector<Tile> download_upper() {
+        std::vector<Tile> result(shapes_.size());
+        if (shapes_.empty()) return result;
+        const size_t words = offsets_[1];
+        if (!words || offsets_.back() != words*shapes_.size())
+            throw std::logic_error("packed chi0 download requires uniform tiles");
+        std::vector<size_t> ids;
+        ids.reserve(shapes_.size());
+        for (size_t tile = 0; tile < live_.size(); ++tile)
+            if (live_[tile]) ids.push_back(tile);
+        if (ids.empty()) return result;
+        if (ids.size() == shapes_.size()) return download();
+
+        const size_t bytes = words*sizeof(double);
+        const size_t capacity = std::min({ids.size(), size_t(4096), std::max<size_t>(1, (32u<<20)/bytes)});
+        Buffer<size_t> selected;
+        selected.upload(ids);
+        Buffer<double> packed;
+        packed.reserve(capacity*words);
+        std::unique_ptr<double[]> host(new double[capacity*words]);
+        const auto blocks = std::min<size_t>(65535, (words+255)/256);
+        for (size_t first = 0; first < ids.size(); first += capacity) {
+            const size_t count = std::min(capacity, ids.size()-first);
+            gather_output_tiles<<<dim3(blocks,count),256>>>(data_.ptr(), packed.ptr(), selected.ptr()+first, words);
+            check(GPU_RUNTIME(GetLastError)());
+            check(GPU_RUNTIME(Memcpy)(host.get(), packed.ptr(), count*bytes, gpu::device_to_host));
+#pragma omp parallel for schedule(static) if (count*words > 65536)
+            for (size_t i = 0; i < count; ++i) {
+                const size_t tile = ids[first+i];
+                result[tile] = Tile(shapes_[tile]);
+                std::copy_n(host.get()+i*words, words, result[tile].ptr());
+            }
+        }
+        return result;
+    }
+
     std::vector<Tile> download() {
         std::vector<Tile> result(shapes_.size());
         std::vector<double> host(offsets_.back());
@@ -574,7 +624,7 @@ bool pretranspose_ct_panel(Panel &left, const Panel &right, std::vector<Perm> &t
 }
 template <class Left, class Right>
 void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &first, const Right &second,
-              Product kind, Field &result, Engine &engine) {
+              Product kind, Field &result, Engine &engine, bool upper_only = false) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     Panel left, right;
     std::vector<Perm> transposes;
@@ -589,9 +639,9 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
         const bool pretransposed = can_pretranspose && k_ao == ct_orbitals && k_aux == ct_auxiliaries &&
             pretranspose_ct_panel(left, right, transposes, engine);
         Batch batch;
-        cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
+        cells(grid, [&](size_t id, size_t x, size_t y, int a, int b) {
             const auto *l = left.at(x), *r = right.at(y);
-            if (!l || !r)
+            if ((upper_only && a > b) || !l || !r)
                 return;
             int m = rows[x].orbitals, n = cols[y].orbitals, inner = k_ao;
             if (kind == Product::Y) {
@@ -608,7 +658,7 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
     }
 }
 
-enum class Weight { BothCenters, LeftPartner, RightPartner, Y };
+enum class Weight { BothCenters, GroupedCenters, LeftPartner, RightPartner, Y };
 struct WeightedCell {
     int u, v, p, s, q;
     const double *left, *right, *w;
@@ -643,10 +693,10 @@ class WeightedBatch {
         size_t offset = 0;
         for (const auto &e : cells_) {
             auto *tmp = engine_.tmp1.ptr() + offset;
-            if (kind_ == Weight::BothCenters) {
+            if (kind_ == Weight::BothCenters || kind_ == Weight::GroupedCenters) {
                 // X[u,p,q]^T W[u,v] gives tmp[p,q,v] directly. The C
                 // panel is packed once as C[s,q,v], shared by every row.
-                first.add(true, false, e.p * e.q, e.v, e.u, e.left, e.w, tmp);
+                first.add(kind_ == Weight::BothCenters, false, e.p * e.q, e.v, e.u, e.left, e.w, tmp);
                 second.add(false, true, e.p, e.s, e.q * e.v, tmp, e.right, e.out);
             } else if (kind_ == Weight::LeftPartner) {
                 // H_11 contribution: tmp[p,i,v] = C[u,p,i]^T W[u,v].
@@ -1665,7 +1715,7 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
                 width,c256_gfx906,engine);
         std::array<Map,2> completed;
         for (int z=0; z<2; ++z) {
-            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine,triangular_h11);
+            mpi_dense_product(grid,h[z].ptr(),coeff.ptr(),Product::HC,out[z].ptr(),width,engine,dense22::ao,dense22::aux,triangular_h11);
             if (!symmetric_crossed) {
                 // Each sign now needs one Y field. Its completed H field can hold T.
                 x[z].reserve(size_t(cells)*tile);
@@ -1844,7 +1894,7 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
 
 namespace {
 void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Field &y,
-                Field &sum, Engine &engine) {
+                Field &sum, Engine &engine, bool upper_only = false, bool reverse_y = false) {
     // Chunk the Y permutation; X and the output stay resident throughout.
     struct Cell {
         size_t id;
@@ -1873,10 +1923,10 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
         pending.clear();
         words = 0;
     };
-    cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
+    cells(grid, [&](size_t id, size_t row, size_t col, int a, int b) {
         const auto *xp = x.at(id);
-        const auto *yp = y.at(id);
-        if (!xp || !yp)
+        const auto *yp = y.at(reverse_y ? col*grid.col_atoms().size()+row : id);
+        if ((upper_only && a > b) || !xp || !yp)
             return;
         const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
         const size_t span = size_t(v) * p * s;
@@ -1888,8 +1938,15 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
     flush();
 }
 
+struct Chi0DirectPanel {
+    std::vector<unsigned long long> offsets;
+    Buffer<double> data;
+};
+using Chi0DirectPanels = std::map<int, Chi0DirectPanel>;
+
 void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &reversed_c,
-                 const Map &gp, Field &sum, Engine &engine) {
+                 const Map &gp, Field &sum, Engine &engine,
+                 bool upper_only = false, Chi0DirectPanels *panels = nullptr) {
     Panel weight;
     weight.set(local_weights(grid, gp));
     std::vector<double>().swap(weight.host);
@@ -1897,11 +1954,17 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
     Buffer<double> lp, rp;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row);
-        right.share(grid, reversed_c, j, Scope::Column);
+        auto *saved = panels ? &(*panels)[j] : nullptr;
+        const bool pack_right = !saved || saved->offsets.empty();
+        if (pack_right) {
+            right.share(grid, reversed_c, j, Scope::Column);
+            if (saved) saved->offsets = right.packed.offsets;
+        }
         const auto &lo = left.packed.offsets;
-        const auto &ro = right.packed.offsets;
+        const auto &ro = saved ? saved->offsets : right.packed.offsets;
+        auto &right_data = saved ? saved->data : rp;
         lp.reserve(lo.back());
-        rp.reserve(ro.back());
+        right_data.reserve(ro.back());
         std::vector<Perm> perms;
         const int q = ao.at(j);
         for (size_t ix = 0; ix < grid.row_atoms().size(); ++ix)
@@ -1910,28 +1973,46 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
                 perms.push_back({left.at(ix), lp.ptr() + lo[ix], int(aux.at(a)), int(ao.at(a)), q, false});
             }
         for (size_t iy = 0; iy < grid.col_atoms().size(); ++iy)
-            if (right.at(iy)) {
+            if (pack_right && ro[iy] != ro[iy + 1]) {
                 int b = grid.col_atoms()[iy];
-                perms.push_back({right.at(iy), rp.ptr() + ro[iy], int(aux.at(b)), int(ao.at(b)), q, true});
+                perms.push_back({right.at(iy), right_data.ptr() + ro[iy], int(aux.at(b)), int(ao.at(b)), q, true});
             }
         engine.swap(perms);
         WeightedBatch batch(engine, Weight::BothCenters);
         cells(grid, [&](size_t id, size_t ix, size_t iy, int a, int b) {
-            if (!left.at(ix) || !right.at(iy) || !weight.at(id))
+            if ((upper_only && a > b) || !left.at(ix) || ro[iy] == ro[iy + 1] || !weight.at(id))
                 return;
             int u = ao.at(a), p = aux.at(a), v = ao.at(b), s = aux.at(b);
-            batch.push({u, v, p, s, q, lp.ptr() + lo[ix], rp.ptr() + ro[iy], weight.at(id), sum.output(id),
+            batch.push({u, v, p, s, q, lp.ptr() + lo[ix], right_data.ptr() + ro[iy], weight.at(id), sum.output(id),
                         size_t(v) * p * q});
         });
         batch.flush();
     }
 }
+
+#include "detail/dense_chi0.inc"
 } // namespace
+
+void release_chi0_coefficients(const Grid &grid) {
+    int present = 0;
+    Chi0Coefficients *value = nullptr;
+    const int key = chi0_cache_key();
+    if (MPI_Comm_get_attr(grid.comm(), key, &value, &present) != MPI_SUCCESS ||
+        (present && MPI_Comm_delete_attr(grid.comm(), key) != MPI_SUCCESS))
+        throw std::runtime_error("Failed to release the chi0 coefficient cache");
+}
 
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
                      const Map &minus) {
     DevicePanelScope collectives(grid);
     return run_sweep(grid, "atom pair chi0", [&] {
+        bool triangle = false;
+        if (const auto plan = dense_chi0_plan(grid, ao, aux, triangle))
+            return chi0_dense(grid, ao, aux, *plan, c, plus, minus);
+        const bool upper_only = triangle &&
+            chi0_symmetric_g(grid, ao, plus, minus, chi0_coefficient_norm(grid, ao, aux, c));
+        if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT"))
+            std::fprintf(stderr, "GDLA_TILED_CHI0 atoms=%zu upper_only=%d\n", grid.atoms().size(), int(upper_only));
         Engine engine;
         Field sum(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), aux.at(b)}; });
         const auto reversed_c = reversed_coefficients(grid, c);
@@ -1940,15 +2021,19 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
             multiply(grid, ao, aux, c, gn, Product::X, x, engine);
             {
                 Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
-                multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine);
-                chi0_cross(grid, ao, aux, x, y, sum, engine);
+                // Y(A,B) only feeds the crossed closure at (A,B). Every X(A,J)
+                // can still contribute to an upper output through the direct sweep.
+                multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine, upper_only);
+                chi0_cross(grid, ao, aux, x, y, sum, engine, upper_only);
             }
-            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine);
+            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine, upper_only);
         };
         accumulate(plus, minus);
         accumulate(minus, plus);
         auto blocks = sum.download();
-        return detail::release(grid, blocks);
+        auto result = detail::release(grid, blocks);
+        if (upper_only) complete_chi0_triangle(grid, result);
+        return result;
     });
 }
 

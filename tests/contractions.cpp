@@ -3,8 +3,11 @@
 #include <RI/physics/RPA.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 using namespace gdla::contractions;
@@ -207,16 +210,184 @@ void run(bool gpu, int rank, int ranks) {
         if (!rank) std::cout << '\n';
     }
 }
+
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
+    namespace pair = gdla::contractions::detail::Pair2D;
+    namespace loop = gdla::contractions::detail::Loop3;
+    pair::Atoms ids{10, 11, 12, 13, tiled ? 27 : 14};
+    if (permuted) std::swap(ids.front(), ids[3]);
+    const pair::Grid grid(MPI_COMM_WORLD, ids, pair::Grid::AtomOrder::AsGiven);
+    pair::Sizes orbitals, auxiliaries;
+    pair::Map c, gp, gn;
+    for (int a : ids) {
+        orbitals[a] = tiled && (a == 11 || a == 13) ? 3 : 2;
+        auxiliaries[a] = tiled && (a == 11 || a == 12) ? 2 : 3;
+    }
+    for (int a : ids) {
+        for (int b : ids) {
+            if (grid.owner(a,b) != rank) continue;
+            const auto na = orbitals.at(a), nb = orbitals.at(b);
+            if (a != ids.back() && (a + b) % 4 != 1) {
+                pair::Tile tile({auxiliaries.at(a),na,nb});
+                for (size_t k = 0; k < tile.shape.get_shape_all(); ++k)
+                    tile.ptr()[k] = std::sin(3*a + b + k);
+                c.emplace(std::make_pair(a,b), std::move(tile));
+            }
+            if (std::min(a,b) == 12 && std::max(a,b) == 13) continue;
+            pair::Tile pos({na,nb}), neg({na,nb});
+            for (size_t i = 0; i < na; ++i) for (size_t j = 0; j < nb; ++j) {
+                const auto lo = std::min(3*a+i, 3*b+j), hi = std::max(3*a+i, 3*b+j);
+                pos.ptr()[nb*i+j] = std::sin(2*lo + hi);
+                neg.ptr()[nb*i+j] = std::cos(lo + 3*hi);
+            }
+            gp.emplace(std::make_pair(a,b), std::move(pos));
+            gn.emplace(std::make_pair(a,b), std::move(neg));
+        }
+    }
+    const loop::Dims dims{auxiliaries, orbitals, orbitals};
+    loop::Contractions reference(grid, dims, dims, 0, false), candidate(grid, dims, dims, 0, true);
+    setenv("GDLA_DENSE_CHI0", tiled ? "0" : "3", 1);
+    setenv("GDLA_CHI0_CACHE", tiled ? "0" : "1", 1);
+    setenv("GDLA_CHI0_TRIANGLE", "1", 1);
+    setenv("GDLA_CHI0_J_GROUP", tiled ? "1" : "4", 1);
+    auto compare_chi = [&] {
+        const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn);
+        int valid = ref.size() == got.size();
+        double error = 0;
+        for (const auto &[key, value] : ref) {
+            auto found = got.find(key);
+            if (found == got.end() || grid.owner(key.first,key.second) != rank ||
+                found->second.shape.size() != 2 || found->second.shape[0] != auxiliaries.at(key.first) ||
+                found->second.shape[1] != auxiliaries.at(key.second)) {
+                valid = 0;
+                continue;
+            }
+            for (size_t k = 0; k < value.shape.get_shape_all(); ++k) {
+                const auto delta = std::abs(value.ptr()[k] - found->second.ptr()[k]);
+                if (!std::isfinite(delta)) valid = 0;
+                error = std::max(error, delta);
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, grid.comm());
+        MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, grid.comm());
+        if (!valid || error > 1e-11) throw std::runtime_error("Gamma chi0 cache or triangle regression");
+    };
+    compare_chi(); // symmetric signed G, cold cache
+    compare_chi(); // same inputs, warm cache
+    if (!tiled) {
+        // A diagonal G makes X inherit the holes in C. Different output
+        // pairs then have different live J sets within the same group.
+        const auto original = gn;
+        for (auto it = gn.begin(); it != gn.end();) {
+            if (it->first.first != it->first.second) it = gn.erase(it);
+            else ++it;
+        }
+        for (const char *width : {"2", "1", "4"}) {
+            setenv("GDLA_CHI0_J_GROUP", width, 1);
+            compare_chi(); // five atoms also exercise a short final group
+        }
+        setenv("GDLA_CHI0_CACHE", "0", 1);
+        compare_chi();
+        setenv("GDLA_CHI0_CACHE", "1", 1);
+        gn = original;
+    }
+    if (grid.owner(10,10) == rank) c.at({10,10}).ptr()[0] += 2.0;
+    compare_chi(); // a mutable tile on one rank invalidates all C panels
+    if (grid.owner(10,10) == rank) c.erase({10,10});
+    compare_chi(); // changed coefficient sparsity
+    double original = 0;
+    if (grid.owner(10,11) == rank) {
+        auto &element = gp.at({10,11}).ptr()[0];
+        original = element;
+        element += 0.25;
+    }
+    compare_chi(); // nonsymmetric values with symmetric keys
+    if (grid.owner(10,11) == rank)
+        gp.at({10,11}).ptr()[0] = original;
+    auto removed = gn.extract({10,11});
+    compare_chi(); // only the lower G tile is present
+    candidate.release_gpu_workspace();
+    compare_chi(); // explicit release permits a fresh build on the same grid
+    if (tiled) {
+        gn.insert(std::move(removed));
+        gp.erase({11,10});
+        compare_chi(); // only the upper G tile is present
+    }
+    // Only AO 0 and auxiliary 0 participate. With C_AA=C_BB=1e8,
+    // chi_AB=4*C_AA*C_BB*Gplus_AB*Gminus_AB for both orientations.
+    c.clear(); gp.clear(); gn.clear();
+    for (int a : {10,11}) for (int b : {10,11}) {
+        if (grid.owner(a,b) != rank) continue;
+        if (a == b) {
+            pair::Tile coefficient({auxiliaries.at(a),orbitals.at(a),orbitals.at(b)});
+            coefficient.ptr()[0] = 1e8;
+            c.emplace(std::make_pair(a,b),std::move(coefficient));
+        }
+        pair::Tile pos({orbitals.at(a),orbitals.at(b)}), neg({orbitals.at(a),orbitals.at(b)});
+        pos.ptr()[0] = a == b ? 1.0 : (a < b ? 1e-16 : 2e-16);
+        neg.ptr()[0] = a == b ? 0.0 : 1.0;
+        gp.emplace(std::make_pair(a,b),std::move(pos));
+        gn.emplace(std::make_pair(a,b),std::move(neg));
+    }
+    for (bool unit_entry_in_weak_block : {false, true}) {
+        if (unit_entry_in_weak_block) {
+            // AO 1 does not enter C. Adding a symmetric O(1) entry to the
+            // very same block hides AO 0's asymmetry from block-relative tests.
+            for (auto &[key, tile] : gp)
+                if (key.first != key.second) tile.ptr()[orbitals.at(key.second)+1] = 1.;
+        }
+        const auto weak = candidate.chi0(c, gp, gn);
+        for (int a : {10,11}) {
+            const int b = 21-a;
+            if (grid.owner(a,b) != rank) continue;
+            const double expected = a == 10 ? 4.0 : 8.0;
+            if (!(std::abs(weak.at({a,b}).ptr()[0] - expected) < 1e-12))
+                throw std::runtime_error("Weak asymmetric Green component was mirrored");
+        }
+    }
+    if (tiled) {
+        // An admissible one-ULP asymmetry distinguishes actual mirroring from
+        // silently falling back to two independently computed orientations.
+        for (auto &[key, tile] : c) tile.ptr()[0] = 1.;
+        for (auto &[key, tile] : gp)
+            if (key.first != key.second)
+                tile.ptr()[0] = key.first < key.second ? 1. : std::nextafter(1., 2.);
+        const auto full = reference.chi0(c, gp, gn), upper = candidate.chi0(c, gp, gn);
+        if (grid.owner(11,10) == rank &&
+            (!(full.at({11,10}).ptr()[0] > 4.) || upper.at({11,10}).ptr()[0] != 4.))
+            throw std::runtime_error("Tiled chi0 did not mirror the accepted upper block");
+        c.erase({11,11});
+        compare_chi(); // a single output owner; other ranks still enter the collectives
+    }
+    if (!rank) std::cout << (tiled ? "Tiled Gamma chi0 triangle passed\n"
+                                  : "Gamma chi0 cache and triangle passed\n");
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool only_chi = argc == 2 && std::string_view(argv[1]) == "--gamma-chi0";
+    // The focused check uses LibGDLA's CPU reference. The general test also
+    // calls the LibRI reference, which needs MPI_THREAD_MULTIPLE.
+    const int thread_level = only_chi ? MPI_THREAD_FUNNELED : MPI_THREAD_MULTIPLE;
     int provided, rank, ranks;
-    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
+    MPI_Init_thread(&argc, &argv, thread_level, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
-        run(argc == 2 && std::string(argv[1]) == "--gpu", rank, ranks);
+        if (provided < thread_level) throw std::runtime_error("Insufficient MPI thread support for the contraction test");
+        const bool gpu = argc == 2 && std::string_view(argv[1]) == "--gpu";
+        if (!only_chi) run(gpu, rank, ranks);
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu || only_chi) {
+            check_gamma_chi0(rank, false);
+            check_gamma_chi0(rank, false, true);
+            check_gamma_chi0(rank, true);
+        }
+#else
+        if (only_chi) throw std::runtime_error("Gamma chi0 test requires GPU atom-pair kernels");
+#endif
     } catch (const std::exception& e) {
         std::cerr << "rank " << rank << ": " << e.what() << '\n';
         MPI_Abort(MPI_COMM_WORLD, 1);
