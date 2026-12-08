@@ -161,10 +161,23 @@ void upload_coefficients(const Grid &grid, const Map &c, Panel &panel) {
     panel.set(local_weights(grid, c));
     std::vector<double>().swap(panel.host);
 }
+
+class BlasContext {
+    gpu::BlasHandle handle_;
+
+public:
+    BlasContext() { blas(GPU_BLAS(Create)(&handle_)); }
+    BlasContext(const BlasContext &) = delete;
+    BlasContext &operator=(const BlasContext &) = delete;
+    ~BlasContext() { (void) GPU_BLAS(Destroy)(handle_); }
+    gpu::BlasHandle handle() const { return handle_; }
+};
 } // namespace
 
 struct DenseFixedCoefficients {
     Panel tiles;
+    std::optional<BlasContext> blas_context;
+    std::shared_ptr<gdla::Matrix<double>> dense_transpose;
     DenseFixedCoefficients(const Grid &grid, const Map &c) { upload_coefficients(grid, c, tiles); }
 };
 
@@ -464,6 +477,7 @@ class PointerTables {
     }
 };
 struct Engine {
+    std::optional<BlasContext> owned_blas;
     gpu::BlasHandle handle;
     PointerTables pointer_arrays;
     size_t scratch_words;
@@ -471,15 +485,15 @@ struct Engine {
     Buffer<double> tmp1;
     Buffer<VariableOp> device_ops;
     std::vector<VariableOp> descriptions;
-    Engine() {
+    explicit Engine(const BlasContext *context = nullptr) {
         size_t free_bytes = 0, total_bytes = 0;
         check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
         // The single shared scratch slab is reused across all center and partner
         // batches. Keep headroom for persistent fields and MPI panel buffers.
         scratch_words = std::max<size_t>(1, std::min<size_t>(256u << 20, free_bytes / 32) / sizeof(double));
-        blas(GPU_BLAS(Create)(&handle));
+        if (!context) context = &owned_blas.emplace();
+        handle = context->handle();
     }
-    ~Engine() { (void)GPU_BLAS(Destroy)(handle); }
     void variable(Batch &batch, double beta) {
         descriptions.clear();
         std::uint64_t end = 0;
@@ -909,12 +923,12 @@ class DenseProducts {
 
   public:
     DenseProducts(const Grid &grid, ddla::DdlaHandle_t queue, const Panel &c, const Map &g,
-                  const DenseProducts *same_c = nullptr)
+                  const std::shared_ptr<Matrix> &same_c = {})
         : grid_(grid), queue_(queue), stream_(static_cast<dense22::Stream>(ddla::ddlaGetStream(queue))),
           n_(static_cast<int>(grid.atoms().size())),
           orbital_axis_(gdla::Axis::fixed(n_ * ao, ao, grid.atoms())),
           fused_axis_(gdla::Axis::fixed(n_ * fused, fused, grid.atoms())),
-          ct_(same_c ? same_c->ct_ :
+          ct_(same_c ? same_c :
               std::make_shared<Matrix>(queue, Storage::Dense, Partition::Fixed, orbital_axis_, fused_axis_)),
           gt_(queue, Storage::Dense, Partition::Fixed, orbital_axis_, orbital_axis_),
           sigma_(queue, Storage::Dense, Partition::Fixed, orbital_axis_, orbital_axis_) {
@@ -928,6 +942,7 @@ class DenseProducts {
     }
 
     const Matrix &green_transpose() const { return gt_; }
+    const std::shared_ptr<Matrix> &coefficient_transpose() const { return ct_; }
 
     void green_product(Product kind, Field &field) const {
         const bool y = kind == Product::Y;
@@ -1300,7 +1315,7 @@ template <class Work> auto run_sweep(const Grid &grid, const char *stage, Work w
 
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                    const Map &g, Map &sigma, int width, bool use_dense_x, ddla::DdlaHandle_t queue,
-                   const DenseFixedCoefficients *resident = nullptr) {
+    DenseFixedCoefficients *resident = nullptr) {
 #ifdef GDLA_ENABLE_RCCL
     rccl_panels::Communicators collectives(grid);
 #endif
@@ -1329,7 +1344,9 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
                 if (use_dense_x) {
                     if (!resident) upload_coefficients(grid, c, local_c);
                     if (queue) {
-                        dense.emplace(grid, queue, c_tiles, g);
+                        auto previous = resident ? resident->dense_transpose : nullptr;
+                        if (previous && previous->grid().handle() != queue) previous.reset();
+                        dense.emplace(grid, queue, c_tiles, g, previous);
                         dense->green_product(Product::X, x);
                     } else dense_x(grid, g, c_tiles, x, engine);
                 } else multiply(grid, ao, aux, c, g, Product::X, x, engine);
@@ -1360,6 +1377,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
     }
     auto tiles = out.download();
     sigma = detail::release(grid, tiles);
+    if (resident && dense) resident->dense_transpose = dense->coefficient_transpose();
     if (audit)
         std::fprintf(stderr, "GDLA_DENSE_C_PANELS resident=%zu uploaded=%zu\n", counts.resident, counts.uploaded);
 }
@@ -1392,6 +1410,7 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 struct MpiDenseCoefficients {
     struct DeviceCopies {
         Buffer<double> forward, reversed;
+        std::optional<BlasContext> blas_context;
     };
     std::unique_ptr<DeviceCopies> device_copies;
     int device = -1;
@@ -1472,10 +1491,20 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         const bool triangular_h11 = symmetry_options[2];
         const int cells = static_cast<int>(grid.row_atoms().size()*grid.col_atoms().size());
         constexpr int p=dense22::ao, u=dense22::aux, tile=dense22::tile;
+        int runtime_options[2]{};
+        if (grid.rank() == 0) {
+            runtime_options[0] = !experiment_flag("GDLA_MPI_DENSE_REINIT");
+            runtime_options[1] = !experiment_flag("GDLA_MPI_DENSE_HOST_TRANSPOSE");
+        }
+        MPI_Bcast(runtime_options,2,MPI_INT,0,grid.comm());
+        const bool reuse_setup = runtime_options[0], device_transpose = runtime_options[1];
 #ifdef GDLA_ENABLE_RCCL
-        rccl_panels::Communicators transports(grid);
+        using TransportLifetime = rccl_panels::Communicators::Lifetime;
+        rccl_panels::Communicators transports(grid,true,reuse_setup ? TransportLifetime::Grid : TransportLifetime::Call);
+        const bool reused_transport = transports.reused();
+#else
+        const bool reused_transport = false;
 #endif
-        Engine engine;
         Buffer<double> local_coeff, local_reversed, weights, g[2], x[2], h[2], out[2];
         if (cache) {
             int device;
@@ -1496,6 +1525,17 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         }
         const auto &coeff = cache ? (*cache)->device_copies->forward : local_coeff;
         const auto &reversed = cache ? (*cache)->device_copies->reversed : local_reversed;
+        BlasContext *context = nullptr;
+        bool reused_blas = false;
+        if (cache && reuse_setup) {
+            auto &saved = (*cache)->device_copies->blas_context;
+            reused_blas = saved.has_value();
+            context = saved ? &*saved : &saved.emplace();
+        }
+        Engine engine(context);
+        if (experiment_flag("GDLA_DENSE22_AUDIT"))
+            std::fprintf(stderr,"GDLA_MPI_DENSE_SETUP rank=%d blas_reused=%d transport_reused=%d\n",
+                         grid.rank(),int(reused_blas),int(reused_transport));
         upload_fixed_owned(grid,w,u*u,weights);
         const Map *greens[2]={&g0,&g1};
         for (int z=0; z<2; ++z) {
@@ -1509,13 +1549,13 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         if (c256_gfx906) mpi_dense_x_pair(grid,coeff.ptr(),g,x,width,engine);
         mpi_term22(grid,reversed.ptr(),weights.ptr(),x[0].ptr(),x[1].ptr(),out[0].ptr(),out[1].ptr(),
                    width,triangular_term22,engine);
-        if (triangular_term22 && !triangular_h11) mirror_mpi_term22(grid,out);
+        if (triangular_term22 && !triangular_h11) mirror_mpi_term22(grid,out,device_transpose);
         for (int z=0; z<2; ++z) {
             h[z].reserve(size_t(cells)*tile);
             mpi_local_weighted(cells,weights.ptr(),x[z].ptr(),h[z].ptr(),true,engine);
             x[z].release();
         }
-        if (symmetric_crossed) add_mpi_symmetric_crossed(grid,coeff.ptr(),h,out,width,engine);
+        if (symmetric_crossed) add_mpi_symmetric_crossed(grid,coeff.ptr(),h,out,width,engine,device_transpose);
         mpi_h11(grid,reversed.ptr(),weights.ptr(),g[0].ptr(),g[1].ptr(),h[0].ptr(),h[1].ptr(),
                 width,c256_gfx906,engine);
         std::array<Map,2> completed;
@@ -1531,7 +1571,7 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
             }
             h[z].release();
         }
-        if (triangular_h11) mirror_mpi_term22(grid,out);
+        if (triangular_h11) mirror_mpi_term22(grid,out,device_transpose);
         for (int z=0; z<2; ++z) {
             std::vector<double> host(size_t(cells)*p*p);
             check(GPU_RUNTIME(Memcpy)(host.data(),out[z].ptr(),host.size()*sizeof(double),gpu::device_to_host));
@@ -1604,7 +1644,16 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
     const int width = std::min(16, static_cast<int>(grid.atoms().size()));
     CoefficientPanelCounts counts;
     const CoefficientPanels reversed{c, coefficients->tiles.base, true, audit ? &counts : nullptr};
-    Engine engine;
+    auto transposed_c = coefficients->dense_transpose;
+    if (transposed_c && transposed_c->grid().handle() != queue) transposed_c.reset();
+    BlasContext *context = nullptr;
+    if (cache) {
+        auto &saved = coefficients->blas_context;
+        if (audit) std::fprintf(stderr,"GDLA_DENSE_PAIR_SETUP blas_reused=%d c_layout_reused=%d\n",
+                               int(saved.has_value()),int(bool(transposed_c)));
+        context = saved ? &*saved : &saved.emplace();
+    }
+    Engine engine(context);
     Panel weight;
     weight.set(local_weights(grid, w));
     std::vector<double>().swap(weight.host);
@@ -1626,7 +1675,8 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
     for (size_t sign = 0; sign < 2; ++sign) {
         if (audit) std::fprintf(stderr, "GDLA_DENSE22_ROUTE panel=%d dense_x=1 dense_fixed=1\n", width);
         out[sign].emplace(grid, orbital_shape);
-        dense[sign].emplace(grid, queue, coefficients->tiles, *greens[sign], sign ? &*dense[0] : nullptr);
+        dense[sign].emplace(grid, queue, coefficients->tiles, *greens[sign], transposed_c);
+        transposed_c = dense[sign]->coefficient_transpose();
         x[sign].emplace(grid, x_shape);
         dense[sign]->green_product(Product::X, *x[sign]);
         if (!large_term22) {
@@ -1680,7 +1730,10 @@ bool try_contract_dense_fixed_pair_device(const Grid &grid, const Sizes &ao, con
         std::fprintf(stderr, "GDLA_DENSE_C_PANELS resident=0 uploaded=0\n");
     }
     sigma = std::move(result);
-    if (cache) *cache = std::move(coefficients);
+    if (cache) {
+        coefficients->dense_transpose = std::move(transposed_c);
+        *cache = std::move(coefficients);
+    }
     return true;
 }
 
