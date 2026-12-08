@@ -199,12 +199,25 @@ public:
                 const auto& cs=cached_sites_;
                 const auto& left=left_all[rank_];
                 const auto& right=right_all[rank_];
+#if DDLA_HAS_GPU
+                std::unique_ptr<ChiDeviceClosures<T>> device_closures;
+                if (blas_->uses_gpu() && period_!=Cell{1,1,1} && !local.empty()) {
+                    auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
+                    if (candidate->begin(local,cs)) device_closures=std::move(candidate);
+                }
+#endif
                 Tiles sums;
                 for (bool swapped:{false,true}) {
                     const auto& outer=swapped?neg:pos;
                     const auto& inner=swapped?pos:neg;
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
                     auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
+#if DDLA_HAS_GPU
+                    if (device_closures) {
+                        device_closures->add_sign(period_,x,y,outer);
+                        continue;
+                    }
+#endif
                     if (!blas_->uses_gpu() && local.size()>1) {
                         std::vector<Key> keys(local.begin(),local.end());
                         std::vector<RI::Tensor<T>*> outs(keys.size());
@@ -235,6 +248,9 @@ public:
                         }
                     }
                 }
+#if DDLA_HAS_GPU
+                if (device_closures) device_closures->finish(result);
+#endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
             });
             verdict.agree();
