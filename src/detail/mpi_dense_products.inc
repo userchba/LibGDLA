@@ -167,22 +167,38 @@ __global__ void fill_term22_lower(double *output, const double *peer, int local_
 // rank the caller can read the local upper tiles directly.
 class MpiSigmaTranspose {
     const Grid &grid_;
-    int peer_;
+    int peer_, words_;
+#ifdef GDLA_ENABLE_RCCL
+    const rccl_panels::Communicators *transport_;
+#endif
     std::vector<double> host_;
     Buffer<double> received_;
 
 public:
-    MpiSigmaTranspose(const Grid &grid, int words)
-        : grid_(grid), peer_(grid.mycol() * grid.ncols() + grid.myrow()) {
-        if (peer_ != grid_.rank()) host_.resize(words);
-    }
+    MpiSigmaTranspose(const Grid &grid, int words, [[maybe_unused]] bool device_transpose)
+        : grid_(grid), peer_(grid.mycol() * grid.ncols() + grid.myrow()), words_(words)
+#ifdef GDLA_ENABLE_RCCL
+        , transport_(device_transpose ? rccl_panels::Communicators::active() : nullptr)
+#endif
+    {}
 
     const double *exchange(const double *local, const char *stage, int sign, bool audit) {
-        if (host_.empty()) return local;
-        const size_t bytes = host_.size() * sizeof(double);
+        if (peer_ == grid_.rank() || words_ == 0) return local;
+        const size_t bytes = size_t(words_) * sizeof(double);
+#ifdef GDLA_ENABLE_RCCL
+        if (transport_) {
+            received_.reserve(words_);
+            transport_->exchange_transpose(peer_,local,received_.ptr(),words_);
+            if (audit)
+                std::fprintf(stderr,"GDLA_MPI_%s_EXCHANGE rank=%d sign=%d bytes=%zu transport=RCCL\n",
+                             stage,grid_.rank(),sign,bytes);
+            return received_.ptr();
+        }
+#endif
+        host_.resize(words_);
         check(GPU_RUNTIME(Memcpy)(host_.data(),local,bytes,gpu::device_to_host));
         const double started = audit ? MPI_Wtime() : 0.0;
-        if (MPI_Sendrecv_replace(host_.data(),static_cast<int>(host_.size()),MPI_DOUBLE,peer_,0,peer_,0,
+        if (MPI_Sendrecv_replace(host_.data(),words_,MPI_DOUBLE,peer_,0,peer_,0,
                                  grid_.comm(),MPI_STATUS_IGNORE) != MPI_SUCCESS)
             throw std::runtime_error("Symmetric CWCG output exchange failed");
         if (audit)
@@ -193,10 +209,10 @@ public:
     }
 };
 
-void mirror_mpi_term22(const Grid &grid, Buffer<double> (&out)[2]) {
+void mirror_mpi_term22(const Grid &grid, Buffer<double> (&out)[2], bool device_transpose) {
     constexpr int ao = dense22::ao;
     const int local_atoms = grid.row_atoms().size(), words = local_atoms * local_atoms * ao * ao;
-    MpiSigmaTranspose transpose(grid,words);
+    MpiSigmaTranspose transpose(grid,words,device_transpose);
     const bool audit = experiment_flag("GDLA_DENSE22_AUDIT");
     for (int sign = 0; sign < 2; ++sign) {
         auto *local = out[sign].ptr();
@@ -209,11 +225,11 @@ void mirror_mpi_term22(const Grid &grid, Buffer<double> (&out)[2]) {
 // Both signs have the same atom ownership. The two off-diagonal ranks
 // exchange complete AO tiles, while the diagonal ranks transpose locally.
 void add_mpi_symmetric_crossed(const Grid &grid, const double *coeff, Buffer<double> (&h)[2],
-                             Buffer<double> (&out)[2], int width, Engine &engine) {
+                             Buffer<double> (&out)[2], int width, Engine &engine, bool device_transpose) {
     constexpr int ao = dense22::ao, tile = dense22::tile;
     const int local_atoms = grid.row_atoms().size();
     const int cells = local_atoms * local_atoms, words = cells * ao * ao;
-    MpiSigmaTranspose transpose(grid,words);
+    MpiSigmaTranspose transpose(grid,words,device_transpose);
     Buffer<double> sigma21;
     sigma21.reserve(words);
     const bool audit = experiment_flag("GDLA_DENSE22_AUDIT");
