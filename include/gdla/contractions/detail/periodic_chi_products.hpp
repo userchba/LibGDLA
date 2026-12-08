@@ -204,17 +204,32 @@ template<class T> struct ChiHalfPanel {
 
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
-        const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse) {
+        const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse,
+        const std::set<Key>* required=nullptr) {
     std::map<int,std::vector<Key>> next;
-    for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
+    if (!required)
+        for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
     std::vector<ChiHalfPanel<T>> panels;
     for (int atom:active) {
         const auto& a=sites.at(atom);
         std::set<Key> keys;
-        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
-            const auto r=reverse?displacement(cell(e.key),{},cell(g),period):
-                                 displacement(cell(e.key),cell(g),{},period);
-            keys.insert(key(atom,g[reverse?0:1],r));
+        if (required) {
+            for (const auto& col:*required) {
+                if (col[0]!=atom) continue;
+                const auto found=std::any_of(a.neighbors.begin(),a.neighbors.end(),[&](const auto& e) {
+                    const auto delta=reverse?displacement(cell(e.key),{},cell(col),period):
+                                             displacement(cell(col),{},cell(e.key),period);
+                    const auto g=reverse?key(col[1],e.key[1],delta):key(e.key[1],col[1],delta);
+                    return gs.count(g)>0;
+                });
+                if (found) keys.insert(col);
+            }
+        } else {
+            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
+                const auto r=reverse?displacement(cell(e.key),{},cell(g),period):
+                                     displacement(cell(e.key),cell(g),{},period);
+                keys.insert(key(atom,g[reverse?0:1],r));
+            }
         }
         for (auto it=keys.begin();it!=keys.end();) {
             // Bound the translation expansion of G to a panel of AO columns.
@@ -566,7 +581,8 @@ public:
     }
 #if defined(GDLA_HAS_CHI0_KERNELS)
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
-                           const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer);
+                           const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
+                           bool stream_y);
 #endif
     void finish(Native<T>& result) {
         host_left_.resize(output_.size());

@@ -20,6 +20,11 @@ public:
         if (comm_) throw std::logic_error("Select the periodic chi0 backend before set_parallel");
         gpu_=enabled;
     }
+    // Spread translations of each atom pair across the communicator.
+    void use_translation_grid(bool enabled=true) {
+        if (comm_) throw std::logic_error("Select the periodic chi0 grid before set_parallel");
+        translation_grid_=enabled;
+    }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
         bool ok=!ao_.empty() && ao_.size()==aux_.size() && atoms.size()==ao_.size() && ao_.size()<=INT_MAX/3;
@@ -33,6 +38,7 @@ public:
                 ok=ok && atoms.count(a) && n && u && n<=INT_MAX && u<=INT_MAX;
                 spec.insert(spec.end(),{a,int(n),int(u)});
             }
+            spec.push_back(int(translation_grid_));
             ref=spec;
         });
         verdict.agree();
@@ -114,7 +120,12 @@ public:
                 int pr=1;
                 for (int d=1; d*d<=ranks_; ++d) if (ranks_%d==0) pr=d;
                 int pc=ranks_/pr;
-                if (int(all_a.size())>=pr && int(all_b.size())>=pc) {
+                if (translation_grid_) {
+                    // The key order keeps each atom pair together and rotates
+                    // the starting rank when a pair has a short final stripe.
+                    std::size_t index=0;
+                    for (const auto& k:outputs) owners[k]=int(index++%ranks_);
+                } else if (int(all_a.size())>=pr && int(all_b.size())>=pc) {
                     std::map<int,int> row_of,col_of;
                     std::size_t idx=0;
                     for (int a:all_a) row_of[a]=int((idx++)%pr);
@@ -211,7 +222,8 @@ public:
                     const auto& outer=swapped?neg:pos;
                     const auto& inner=swapped?pos:neg;
 #if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
-                    if (device_closures && device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer))
+                    if (device_closures && device_closures->add_resident_sign(
+                            cs,left,right,ao_,period_,inner,outer,translation_grid_))
                         continue;
 #endif
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
@@ -361,6 +373,7 @@ private:
     Basis ao_,aux_;
     Cell period_{};
     bool gpu_=false;
+    bool translation_grid_=false;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;

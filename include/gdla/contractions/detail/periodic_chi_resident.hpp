@@ -36,7 +36,9 @@ class ChiResidentField {
     std::size_t size_=0;
 public:
     explicit ChiResidentField(gpu::Queue queue) : data_(queue) {}
-    bool plan(const std::vector<ChiHalfPanel<T>>& panels,std::size_t& budget) {
+    bool plan(const std::vector<ChiHalfPanel<T>>& panels,std::size_t budget) {
+        offsets_.clear();
+        size_=0;
         for (const auto& panel:panels) {
             const auto rows=count({std::size_t(panel.site->aux),std::size_t(panel.site->ao)});
             for (const auto& col:panel.columns) {
@@ -49,7 +51,8 @@ public:
         }
         return true;
     }
-    void allocate() { data_.resize(size_); }
+    std::size_t size() const { return size_; }
+    void allocate(std::size_t words) { data_.resize(words); }
     T* find(const Key& key) {
         const auto it=offsets_.find(key);
         return it==offsets_.end() ? nullptr : data_.data()+it->second;
@@ -60,15 +63,43 @@ public:
 template<class T>
 bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
-        const ChiTiles<T>& outer) {
+        const ChiTiles<T>& outer,bool stream_y) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
-    // The two fields coexist only for this sign. Fall back before modifying any output.
-    std::size_t budget=std::size_t(2)*1024*1024*1024/sizeof(T);
+    constexpr std::size_t budget=std::size_t(2)*1024*1024*1024/sizeof(T);
     const auto x_panels=chi_half_panels(sites,inner,left,ao,period,false);
-    const auto y_panels=chi_half_panels(sites,outer,right,ao,period,true);
+    struct YGroup {
+        std::vector<ChiHalfPanel<T>> panels;
+        std::vector<Output*> outputs;
+    };
+    std::vector<YGroup> groups;
+    auto crossed_key=[&](const Key& k) {
+        return key(k[1],k[0],displacement({},{},cell(k),period));
+    };
+    if (stream_y) {
+        std::map<int,std::vector<Output*>> by_site;
+        for (auto& out:outputs_) by_site[(*out.key)[1]].push_back(&out);
+        for (auto& [atom,owned]:by_site) {
+            std::set<Key> required;
+            for (const auto* out:owned) required.insert(crossed_key(*out->key));
+            groups.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),std::move(owned)});
+        }
+    } else {
+        auto& group=groups.emplace_back();
+        group.panels=chi_half_panels(sites,outer,right,ao,period,true);
+        for (auto& out:outputs_) group.outputs.push_back(&out);
+    }
+
     ChiResidentField<T> x(queue_),y(queue_);
-    if (!x.plan(x_panels,budget) || !y.plan(y_panels,budget)) return false;
-    x.allocate(); y.allocate();
+    // Fit every group before updating output. All Y groups share one arena.
+    if (!x.plan(x_panels,budget)) return false;
+    const auto remaining=budget-x.size();
+    std::size_t y_peak=0;
+    for (const auto& group:groups) {
+        if (!y.plan(group.panels,remaining)) return false;
+        y_peak=std::max(y_peak,y.size());
+    }
+    x.allocate(x.size());
+    y.allocate(y_peak);
 
     ChiCopyBatch copies(queue_);
     ddla::vector<T> direct_g(queue_);
@@ -101,7 +132,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
 
     try {
         build_half(x,x_panels,inner,false);
-        build_half(y,y_panels,outer,true);
+        if (!stream_y) build_half(y,groups.front().panels,outer,true);
 
         // G for the direct closures is small and reused by every reduction slice.
         const auto missing=std::numeric_limits<std::size_t>::max();
@@ -194,26 +225,33 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             first=last;
         }
 
-        for (auto& out:outputs_) {
-            const auto& k=*out.key;
-            auto* l=x.find(k);
-            auto* r=y.find(key(k[1],k[0],displacement({},{},cell(k),period)));
-            if (l && r) crossed.push_back({&out,l,r});
-        }
-        for (std::size_t begin=0;begin<crossed.size();) {
-            const auto n=std::min(batch_limit,crossed.size()-begin);
-            first_.prepare(n,false,true);
-            for (std::size_t i=begin;i<begin+n;++i) {
-                const auto& c=crossed[i];
-                auto& out=*c.out;
-                const int k=count({std::size_t(out.a->ao),std::size_t(out.b->ao)});
-                first_.add(out.a->aux,out.b->aux,k,c.left,c.right,output_.data()+out.offset);
-                out.present=true;
+        for (const auto& group:groups) {
+            if (stream_y) {
+                if (!y.plan(group.panels,remaining))
+                    throw std::logic_error("Periodic chi0 crossed field grew after planning");
+                build_half(y,group.panels,outer,true);
             }
-            pending_=true;
-            first_.launch(T(1));
-            sync();
-            begin+=n;
+            crossed.clear();
+            for (auto* out:group.outputs) {
+                auto* l=x.find(*out->key);
+                auto* r=y.find(crossed_key(*out->key));
+                if (l && r) crossed.push_back({out,l,r});
+            }
+            for (std::size_t begin=0;begin<crossed.size();) {
+                const auto n=std::min(batch_limit,crossed.size()-begin);
+                first_.prepare(n,false,true);
+                for (std::size_t i=begin;i<begin+n;++i) {
+                    const auto& c=crossed[i];
+                    auto& out=*c.out;
+                    const int k=count({std::size_t(out.a->ao),std::size_t(out.b->ao)});
+                    first_.add(out.a->aux,out.b->aux,k,c.left,c.right,output_.data()+out.offset);
+                    out.present=true;
+                }
+                pending_=true;
+                first_.launch(T(1));
+                sync();
+                begin+=n;
+            }
         }
         if (pending_) sync();
     } catch (...) {
