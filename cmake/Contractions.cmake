@@ -1,18 +1,21 @@
-find_package(OpenMP QUIET COMPONENTS CXX)
-if(TARGET OpenMP::OpenMP_CXX)
-    target_link_libraries(gdla PUBLIC OpenMP::OpenMP_CXX)
-endif()
-
 if(BUILD_TESTING)
+    set(gdla_test_gamma_gpu FALSE)
+    set(gdla_test_gamma_multi_gpu FALSE)
+    if(GDLA_TEST_GPU AND gdla_device_language)
+        set(gdla_test_gamma_gpu TRUE)
+        if(GDLA_ENABLE_RCCL OR GDLA_ENABLE_NCCL OR GDLA_ENABLE_GPU_AWARE_MPI)
+            set(gdla_test_gamma_multi_gpu TRUE)
+        endif()
+    endif()
     add_executable(gdla_public_dense_fixed_test tests/public_dense_fixed.cpp)
     target_link_libraries(gdla_public_dense_fixed_test PRIVATE gdla)
     foreach(np IN ITEMS 1 2)
         gdla_add_la_test(public_dense_fixed cpu ${np})
-        if(GDLA_TEST_GPU)
+        if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
             gdla_add_la_test(public_dense_fixed gpu ${np})
         endif()
     endforeach()
-    if(GDLA_TEST_GPU)
+    if(gdla_test_gamma_gpu)
         # Three atoms with two J entries per panel exercises accumulation of the last panel.
         add_test(NAME dense_pair_gemm_gpu_1
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1
@@ -20,15 +23,24 @@ if(BUILD_TESTING)
                     ${MPIEXEC_POSTFLAGS} --gpu)
         set_tests_properties(dense_pair_gemm_gpu_1 PROPERTIES TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_H11_DENSE=1;GDLA_TERM22_DENSE=1;GDLA_TERM22_J_PANEL=2")
+    endif()
+    if(gdla_test_gamma_multi_gpu)
         add_test(NAME mpi_dense_pair_gpu_4
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
                     ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-pair)
         set_tests_properties(mpi_dense_pair_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+    elseif(gdla_test_gamma_gpu)
+        add_test(NAME gamma_device_transport_required_gpu_2
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} --gpu --expect-no-device-transport)
+        set_tests_properties(gamma_device_transport_required_gpu_2 PROPERTIES PROCESSORS 2 TIMEOUT 60
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endif()
     set(cache_test_backends cpu)
-    if(GDLA_TEST_GPU)
+    if(gdla_test_gamma_gpu)
         list(APPEND cache_test_backends gpu)
     endif()
     foreach(backend IN LISTS cache_test_backends)
@@ -113,11 +125,13 @@ if(BUILD_TESTING)
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --resident)
             set_tests_properties(periodic_gw_resident_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
-            add_test(NAME contractions_gpu_${np}
-                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
-                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_contractions_test> ${MPIEXEC_POSTFLAGS} --gpu)
-            set_tests_properties(contractions_gpu_${np} PROPERTIES
-                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
+                add_test(NAME contractions_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_contractions_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(contractions_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            endif()
         endforeach()
     endif()
 endif()

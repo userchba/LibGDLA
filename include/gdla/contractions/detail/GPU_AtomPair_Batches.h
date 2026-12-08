@@ -10,7 +10,6 @@
 #include <array>
 #include <map>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 #include <exception>
 
@@ -24,12 +23,6 @@ struct GemmJob {
 
 
 #if DDLA_HAS_GPU
-struct GemmChainJob {
-    const double *a, *b, *c;
-    double* out;
-    std::array<int, 3> first, second; // M, N, K for the two products
-};
-
 class GPUAtomPairBatches {
 public:
     explicit GPUAtomPairBatches(GPU_Backend::Queue queue) : queue(queue) {}
@@ -83,70 +76,6 @@ public:
                 for (std::size_t i = 0; i < count; ++i)
                     for (std::size_t j = 0; j < c; ++j)
                         items[first + i]->out[j] += host_values[i * c + j];
-                first += count;
-            }
-        }
-    }
-
-    void multiply_chain(const std::vector<GemmChainJob>& jobs, bool ta, bool tb,
-                        bool transpose_intermediate, bool tc) {
-        using Shape = std::array<int, 3>;
-        std::map<std::pair<Shape, Shape>, std::vector<const GemmChainJob*>> groups;
-        for (const auto& job : jobs) groups[{job.first, job.second}].push_back(&job);
-        constexpr std::size_t target_elements = 8u << 20;
-        for (const auto& group : groups) {
-            const auto [m, n, k] = group.first.first;
-            const auto [fm, fn, fk] = group.first.second;
-            const auto& items = group.second;
-            const std::array<std::size_t, 3> sizes{
-                std::size_t(m) * k, std::size_t(k) * n, std::size_t(fk) * fn};
-            const auto intermediate = std::size_t(m) * n, output = std::size_t(fm) * fn;
-            const auto limit = std::max<std::size_t>(1, target_elements /
-                (sizes[0] + sizes[1] + sizes[2] + intermediate + output));
-            for (std::size_t first = 0; first < items.size();) {
-                const auto count = std::min(limit, items.size() - first);
-                std::vector<std::array<std::size_t, 3>> offsets(count);
-                std::array<std::unordered_map<const double*, std::size_t>, 3> packed;
-                host_values.clear();
-                for (std::size_t i = 0; i < count; ++i) {
-                    const auto& job = *items[first + i];
-                    const std::array<const double*, 3> operands{job.a, job.b, job.c};
-                    for (std::size_t j = 0; j < operands.size(); ++j) {
-                        const auto found = packed[j].try_emplace(operands[j], host_values.size());
-                        if (found.second)
-                            host_values.insert(host_values.end(), operands[j], operands[j] + sizes[j]);
-                        offsets[i][j] = found.first->second;
-                    }
-                }
-                const auto input = host_values.size();
-                const auto output_offset = input + count * intermediate;
-                host_values.resize(std::max(input, count * output));
-                host_pointers.resize(5 * count);
-                reserve(device_values, value_capacity, output_offset + count * output);
-                reserve(device_pointers, pointer_capacity, host_pointers.size());
-                for (std::size_t i = 0; i < count; ++i) {
-                    for (std::size_t j = 0; j < sizes.size(); ++j)
-                        host_pointers[j * count + i] = device_values + offsets[i][j];
-                    host_pointers[3 * count + i] = device_values + input + i * intermediate;
-                    host_pointers[4 * count + i] = device_values + output_offset + i * output;
-                }
-                GPU_Backend::upload(input, host_values.data(), device_values, queue);
-                GPU_Backend::upload(host_pointers.size(), host_pointers.data(), device_pointers, queue);
-                ddla::gemmBatched(queue, tb ? 'T' : 'N', ta ? 'T' : 'N', n, m, k, 1.0,
-                                  device_pointers + count, tb ? k : n, device_pointers, ta ? m : k,
-                                  0.0, device_pointers + 3 * count, n, static_cast<int>(count));
-                // The next product reinterprets the contiguous intermediate
-                // with its own dimensions and consumes it on the same queue.
-                ddla::gemmBatched(queue, tc ? 'T' : 'N', transpose_intermediate ? 'T' : 'N',
-                                  fn, fm, fk, 1.0, device_pointers + 2 * count, tc ? fk : fn,
-                                  device_pointers + 3 * count, transpose_intermediate ? fm : fk,
-                                  0.0, device_pointers + 4 * count, fn, static_cast<int>(count));
-                GPU_Backend::download(count * output, device_values + output_offset,
-                                      host_values.data(), queue);
-                GPU_Backend::sync(queue);
-                for (std::size_t i = 0; i < count; ++i)
-                    for (std::size_t j = 0; j < output; ++j)
-                        items[first + i]->out[j] += host_values[i * output + j];
                 first += count;
             }
         }

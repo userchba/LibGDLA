@@ -20,9 +20,11 @@ __global__ void interleave_owned_k(const double *payload, double *strip, int str
 // k values of the same owner into one message; consumers see the natural k order.
 class MpiDenseStrip {
     Buffer<double> storage_, payload_;
-    std::vector<double> host_;
+    double *const shared_payload_;
 
 public:
+    explicit MpiDenseStrip(double *shared_payload) : shared_payload_(shared_payload) {}
+
     const double *get(const Grid &grid, const double *field, int words, bool row, int begin, int count) {
         const int owners = row ? grid.ncols() : grid.nrows();
         const int coord = row ? grid.mycol() : grid.myrow();
@@ -33,28 +35,21 @@ public:
             const int first = (root - begin % owners + owners) % owners;
             if (first >= count) continue;
             const int total = 1 + (count - 1 - first) / owners, n = total * stride;
-            payload_.reserve(n);
+            auto *payload = shared_payload_;
+            if (!payload) {
+                payload_.reserve(n);
+                payload = payload_.ptr();
+            }
+            // MPI finishes using the shared payload before returning. The
+            // interleave and the next GPU producer are on the same stream.
             if (root == coord) {
-                pack_owned_k<<<(n+255)/256,256>>>(field, payload_.ptr(), words, outer,
+                pack_owned_k<<<(n+255)/256,256>>>(field, payload, words, outer,
                     static_cast<int>(grid.col_atoms().size()), (begin + first) / owners, total, row);
                 check(GPU_RUNTIME(GetLastError)());
             }
-            if (owners > 1) {
-#ifdef GDLA_ENABLE_RCCL
-                if (const auto *transport = rccl_panels::Communicators::active()) {
-                    transport->broadcast(payload_.ptr(), n, root, row);
-                } else
-#endif
-                {
-                    host_.resize(n);
-                    if (root == coord)
-                        check(GPU_RUNTIME(Memcpy)(host_.data(), payload_.ptr(), size_t(n)*sizeof(double), gpu::device_to_host));
-                    if (MPI_Bcast(host_.data(), n, MPI_DOUBLE, root, grid.panel_group(row)) != MPI_SUCCESS)
-                        throw std::runtime_error("MPI dense panel broadcast failed");
-                    if (root != coord) payload_.upload(host_);
-                }
-            }
-            interleave_owned_k<<<(n+255)/256,256>>>(payload_.ptr(), storage_.ptr(), stride, total, first, owners);
+            if (owners > 1)
+                broadcast_panel(payload, n, root, row);
+            interleave_owned_k<<<(n+255)/256,256>>>(payload, storage_.ptr(), stride, total, first, owners);
             check(GPU_RUNTIME(GetLastError)());
         }
         return storage_.ptr();
@@ -105,7 +100,8 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size();
     const int rows=nr*ao, m=rows*aux;
     const double one=1.0, zero=0.0;
-    MpiDenseStrip cstrip, wstrip, gplus, gminus;
+    MpiDenseStrip cstrip(engine.mpi_dense_payload), wstrip(engine.mpi_dense_payload);
+    MpiDenseStrip gplus(engine.mpi_dense_payload), gminus(engine.mpi_dense_payload);
     Buffer<double> c, wg, greens, result;
     c.reserve(size_t(width)*nr*tile); wg.reserve(size_t(width)*nr*tile);
     greens.reserve(size_t(width)*nc*2*ao*ao); result.reserve(2*nr*tile);
@@ -170,7 +166,7 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size();
     const double one=1.0,zero=0.0;
-    MpiDenseStrip xs,cs;
+    MpiDenseStrip xs(engine.mpi_dense_payload), cs(engine.mpi_dense_payload);
     Buffer<double> c,x,wc,result,transposed_x;
     c.reserve(size_t(width)*nc*tile); wc.reserve(size_t(width)*nc*tile);
     x.reserve(size_t(2)*width*nr*tile);

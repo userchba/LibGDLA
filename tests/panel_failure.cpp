@@ -2,18 +2,19 @@
 // caller, preserve the previous C, including its absent tiles, and permit the
 // next collective multiplication. The GPU path allocates before C changes.
 #include <gdla/pgemm.hpp>
+#include "backend_args.hpp"
 #include "detail/panels.hpp"
 
 #include <atomic>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
-#include <string>
 
 namespace {
 std::atomic<bool> fail_packet{false};
 std::atomic<bool> packet_failed{false};
-// The host MPI packet (index and 4x4 tile) or the GPU host staging panel.
+// The CPU MPI packet (index and 4x4 tile) or the GPU panel's presence bitset.
 std::atomic<std::size_t> packet_bytes{sizeof(int) + 16 * sizeof(double)};
 
 void require_all(bool condition, MPI_Comm comm, const char* message) {
@@ -42,12 +43,11 @@ int main(int argc, char** argv) {
         int size;
         MPI_Comm_size(MPI_COMM_WORLD, &size);
         if (size < 2) throw std::runtime_error("This test requires at least two MPI ranks");
-        const bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
-        if (argc != 1 && !gpu) throw std::runtime_error("usage: panel_failure_test [--gpu]");
-        if (gpu) packet_bytes = 16 * sizeof(double);
-        ddla::DDLA_CHECK(ddla::ddlaInit(handle, gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU));
-        if (gpu)
-            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, ddla::DdlaCommunication::HostStagedMPI));
+        const auto config = gdla::test::backend_args(argc, argv);
+        if (config.on_device()) packet_bytes = sizeof(std::uint64_t);
+        ddla::DDLA_CHECK(ddla::ddlaInit(handle, config.backend));
+        if (config.communication)
+            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, *config.communication));
         ddla::DDLA_CHECK(ddla::ddlaSet(handle, MPI_COMM_WORLD, 1, size));
         {
             gdla::Grid grid(handle);
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
             require_all(!owner || fill.local_tile(0,0)(0,0) == 4., grid.comm(),
                         "Fill-in after failure returned an incorrect result");
             if (grid.rank() == 0)
-                std::printf("Distributed panel failure recovery passed (%s)\n", gpu ? "GPU" : "CPU");
+                std::printf("Distributed panel failure recovery passed (%s)\n", config.on_device() ? "GPU" : "CPU");
         }
         ddla::DDLA_CHECK(ddla::ddlaDestroy(handle));
         MPI_Finalize();

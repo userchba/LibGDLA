@@ -42,7 +42,11 @@ public:
             std::exception_ptr error;
             try {
                 ddla::DDLA_CHECK(ddla::ddlaInit(handle_, backend));
-                if (communication) ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle_, *communication));
+                if (communication) {
+                    if (backend == Backend::GPU)
+                        detail::require_device_transport(*communication);
+                    ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle_, *communication));
+                }
             } catch (...) { error = std::current_exception(); }
             int failed = error ? 1 : 0;
             MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);

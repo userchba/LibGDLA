@@ -27,8 +27,6 @@ public:
         BlockCyclic::detail::gemm_gpu(a, b, c, *summa_workspace, 0.0);
     }
 
-    void release_atom_pair_workspace() { atom_pair_batches.reset(); }
-
     void release_workspace() {
         atom_pair_batches.reset();
         summa_workspace.reset();
@@ -88,11 +86,6 @@ public:
         gpu_products = std::make_unique<GPUProducts>(grid.comm());
 #else
         throw std::invalid_argument("Loop3 GPU products require the LibDDLA GPU build");
-#endif
-    }
-    void release_atom_pair_workspace() {
-#if DDLA_HAS_GPU
-        if (gpu_products) gpu_products->release_atom_pair_workspace();
 #endif
     }
     void release_gpu_workspace() {

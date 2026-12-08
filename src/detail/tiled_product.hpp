@@ -348,8 +348,8 @@ private:
     ddla::vector<int> dims_;
 };
 
-// Every allocation of the product (panel arenas, staging, pointer arrays,
-// partial sums and C fill-in) happens and is agreed before C changes. An
+// LibGDLA allocates panel arenas, pointer arrays, partial sums and C fill-in
+// before C changes. All ranks agree on the allocation outcome. An
 // allocation failure therefore leaves C as it was. A device fault during the
 // panel loop leaves C unspecified.
 template <class T>
@@ -364,11 +364,6 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
         presence.emplace(a, oa, b, ob, panels, c.rows().blocks(), c.cols().blocks());
     });
     presence->reduce(g.comm());
-    // Only the host-staged broadcast uses the private row and column communicators.
-    std::optional<PanelGrid> routing;
-    if (ddla::ddlaGetCommunication(h) == ddla::DdlaCommunication::HostStagedMPI)
-        routing.emplace(g);
-    const PanelGrid *routes = routing ? &*routing : nullptr;
     std::optional<DeviceSide<T>> left, right;
     DeviceBatches<T> batches(h);
     ddla::vector<T> partial(h);
@@ -376,20 +371,18 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
     std::vector<Pending<T>> pending;
     std::vector<std::pair<int, int>> created, discard;
     auto prepare = [&] {
-        left.emplace(a, oa, true, c, routes, *presence);
-        right.emplace(b, ob, false, c, routes, *presence);
+        left.emplace(a, oa, true, c, *presence);
+        right.emplace(b, ob, false, c, *presence);
         // Local output blocks are (myrow + P_r i', mycol + P_c j').
         const int rows = std::max(0, (c.rows().blocks() - g.myrow() + g.nrows() - 1) / g.nrows());
         const int cols = std::max(0, (c.cols().blocks() - g.mycol() + g.ncols() - 1) / g.ncols());
         std::vector<char> needed(dense ? 0 : std::size_t(rows) * cols);
-        std::size_t left_size = 0, right_size = 0, left_requests = 0, right_requests = 0;
+        std::size_t left_size = 0, right_size = 0;
         std::size_t jobs = 0, partial_size = 0;
         for (int k = 0; k < panels; ++k) {
             const int width = panel_width(a, oa, b, ob, k);
             left_size = std::max(left_size, left->layout(k, width));
             right_size = std::max(right_size, right->layout(k, width));
-            left_requests = std::max(left_requests, left->requests());
-            right_requests = std::max(right_requests, right->requests());
             const auto &lhs = left->receivers();
             const auto &rhs = right->receivers();
             jobs = std::max(jobs, lhs.size() * rhs.size());
@@ -425,8 +418,8 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
                         created.emplace_back(i, j);
                     }
         }
-        left->allocate(left_size, left_requests);
-        right->allocate(right_size, right_requests);
+        left->allocate(left_size);
+        right->allocate(right_size);
         batches.reserve(jobs);
         tiles.reserve(jobs);
         blocks.reserve(jobs);
@@ -444,8 +437,6 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
     collective_try(g, [&] { scale_local(c, tri, beta); });
     int width = 0;
     auto finish = [&] {
-        left->upload();
-        right->upload();
         tiles.clear();
         blocks.clear();
         pending.clear();
@@ -465,10 +456,8 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
         add_partials(c, tri, pending);
     };
     // One agreement per panel: it covers the previous panel's products and
-    // this panel's packing, and precedes the panel's communication. Host
-    // staging needs the packed panel before MPI. Device copies are queued on
-    // the handle behind the previous GEMM, so that path synchronizes only at
-    // the end.
+    // this panel's packing, and precedes the panel's communication. LibDDLA
+    // orders the device transfers and products on the handle's queue.
     for (int k = 0; k <= panels; ++k) {
         collective_try(g, [&] {
             if (k)
@@ -480,7 +469,7 @@ void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<
                 left->pack();
                 right->pack();
             }
-            if (routing || k == panels)
+            if (k == panels)
                 ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
         });
         if (k < panels) {

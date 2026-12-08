@@ -2,7 +2,11 @@
 #pragma once
 #include <gdla/contractions/detail/AtomPair_Device.h>
 #include "atom_pair_gpu_api.hpp"
+#ifdef GDLA_ENABLE_NCCL
+#include <nccl.h>
+#else
 #include <rccl/rccl.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <exception>
@@ -14,6 +18,12 @@
 #include <vector>
 
 namespace gdla::contractions::detail::Pair2D::rccl_panels {
+#ifdef GDLA_ENABLE_NCCL
+inline constexpr const char *transport_name = "NCCL";
+#else
+inline constexpr const char *transport_name = "RCCL";
+#endif
+
 inline void check_rccl(ncclResult_t result) {
     if (result != ncclSuccess)
         throw std::runtime_error(std::string("device panel broadcast: ") + ncclGetErrorString(result));
@@ -24,8 +34,7 @@ inline void check_mpi(int result) {
         throw std::runtime_error("MPI failed while preparing device panels");
 }
 
-// RCCL disallows two ranks on the same device within a communicator. Keep
-// the MPI path if a caller maps multiple ranks onto one accelerator.
+// Device collectives require a distinct accelerator for each local rank.
 inline bool distinct_devices(const Grid &grid, int device) {
     int name_length;
     std::array<char, MPI_MAX_PROCESSOR_NAME + 32> id{};
@@ -108,8 +117,7 @@ class PanelGroups {
     }
 };
 
-// The private grid communicator owns the row and column handles. This also
-// retains the MPI fallback for grids that share a device between ranks.
+// The private grid communicator owns the row and column handles.
 inline int panel_groups_key() {
     static const int key = [] {
         int result = MPI_KEYVAL_INVALID;
@@ -200,51 +208,4 @@ class Communicators {
     }
 };
 
-struct Segment {
-    const double *src;
-    size_t offset, count;
-};
-
-__global__ void gather_field(double *out, const Segment *segments, size_t count) {
-    for (size_t j = blockIdx.y; j < count; j += gridDim.y) {
-        const auto seg = segments[j];
-        for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < seg.count;
-             i += size_t(gridDim.x) * blockDim.x)
-            out[seg.offset + i] = seg.src[i];
-    }
-}
-
-// Each strip has a unique root in its process row or column. Exchange the
-// exact sparse offsets for several upcoming strips in one collective.
-class OffsetWindow {
-    std::vector<unsigned long long> offsets_;
-    size_t next_ = 0, begin_ = 0, end_ = 0;
-
-  public:
-    template<class RootOffsets>
-    void receive(const Grid &grid, bool row, int atom, std::vector<unsigned long long> &offsets,
-                 RootOffsets root_offsets) {
-        const auto &atoms = grid.atoms();
-        const size_t width = offsets.size();
-        if (next_ >= atoms.size() || atoms[next_] != atom)
-            throw std::logic_error("nonsequential device panel sweep");
-        const int coord = row ? grid.mycol() : grid.myrow();
-        if (next_ == end_) {
-            const size_t capacity = std::max<size_t>(1, (512 * 1024) / width);
-            const size_t mpi_limit = static_cast<size_t>(std::numeric_limits<int>::max()) / width;
-            if (!mpi_limit) throw std::length_error("panel offset count exceeds MPI limit");
-            begin_ = next_;
-            end_ = begin_ + std::min({atoms.size() - begin_, size_t(64), capacity, mpi_limit});
-            offsets_.assign((end_ - begin_) * width, 0);
-            for (size_t k = begin_; k < end_; ++k)
-                if (grid.panel_root(atoms[k], row) == coord)
-                    root_offsets(k, offsets_.data() + (k - begin_) * width);
-            check_mpi(MPI_Allreduce(MPI_IN_PLACE, offsets_.data(), static_cast<int>(offsets_.size()),
-                                    MPI_UNSIGNED_LONG_LONG, MPI_MAX, grid.panel_group(row)));
-        }
-        if (grid.panel_root(atom, row) != coord)
-            std::copy_n(offsets_.begin() + (next_ - begin_) * width, width, offsets.begin());
-        ++next_;
-    }
-};
 } // namespace gdla::contractions::detail::Pair2D::rccl_panels

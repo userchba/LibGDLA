@@ -1,4 +1,5 @@
 #include <gdla/pgemm.hpp>
+#include "backend_args.hpp"
 
 #include <cmath>
 #include <complex>
@@ -115,13 +116,15 @@ int main(int argc,char** argv) {
     int provided;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
     try {
-        const bool gpu=argc==2 && std::string(argv[1])=="--gpu";
+        const auto config = gdla::test::backend_args(argc, argv);
         int size;
         MPI_Comm_size(MPI_COMM_WORLD,&size);
         int dims[2]={0,0};
         MPI_Dims_create(size,2,dims);
         ddla::DdlaHandle_t handle=nullptr;
-        ddla::DDLA_CHECK(ddla::ddlaInit(handle,gpu?ddla::DdlaBackend::GPU:ddla::DdlaBackend::CPU));
+        ddla::DDLA_CHECK(ddla::ddlaInit(handle, config.backend));
+        if (config.communication)
+            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, *config.communication));
         ddla::DDLA_CHECK(ddla::ddlaSet(handle,MPI_COMM_WORLD,dims[0],dims[1],'C'));
         {
             gdla::Grid g(handle);

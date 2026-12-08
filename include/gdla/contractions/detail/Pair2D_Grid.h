@@ -14,9 +14,12 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+namespace ddla { class DdlaStream; }
 
 namespace gdla::contractions::detail {
 
@@ -63,8 +66,10 @@ public:
     ~Pair2D_Grid() {
         int finalized;
         MPI_Finalized(&finalized);
+        device_mpi_.reset();
         if (!finalized) { MPI_Comm_free(&row_); MPI_Comm_free(&col_); MPI_Comm_free(&comm_); }
     }
+    std::shared_ptr<ddla::DdlaStream> &device_mpi() const { return device_mpi_; }
     MPI_Comm comm() const { return comm_; }
     int rank() const { return rank_; }
     int size() const { return size_; }
@@ -224,6 +229,7 @@ public:
     }
 
 private:
+    mutable std::shared_ptr<ddla::DdlaStream> device_mpi_;
     using Bytes = std::vector<unsigned char>;
     using Refs = std::vector<const Map::value_type*>;
     struct Header { std::int32_t i, j; std::uint64_t extent[4]; };

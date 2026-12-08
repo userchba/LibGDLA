@@ -4,10 +4,6 @@
 
 #include "BlockCyclic_Matrix.h"
 #include "Pair2D_Contraction.h"
-#include "Pair2D_Contraction_GPU.h"
-#if DDLA_HAS_GPU
-#include "AtomPair_Device.h"
-#endif
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -307,42 +303,7 @@ inline void drop_zero_sigma_blocks(Map& sigma) {
     }
 }
 
-inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
-                               const BasisAxes& axes, const Layout& layout,
-                               const Map& c, const Map& w, const Map& g, Map& sigma,
-                               BlockCyclic::detail::GPUSummaWorkspace& workspace,
-                               Pair2D::GPUAtomPairBatches& batches,
-                               [[maybe_unused]] Pair2D::DenseFixedCache* coefficients = nullptr) {
-#if GDLA_HAS_ATOM_PAIR_KERNELS
-    if (Pair2D::try_contract_dense_fixed_device(grid, ao, aux, c, w, g, sigma, workspace.queue(), coefficients)) {
-        drop_zero_sigma_blocks(sigma);
-        return;
-    }
-#endif
-    contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
-        [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
-            BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);
-        },
-        [&batches](const Grid& g, const Sizes& ao, const Sizes& aux,
-                   const Map& c, const Map& w, const Map& green,
-                   const std::vector<const Tile*>& weights, Map x, std::vector<Tile>& result) {
-            return Pair2D::weight_x_gpu(g, ao, aux, c, w, green, weights, std::move(x), result, batches);
-        },
-        [&batches](const Grid& g, const Sizes& ao, const Sizes& aux,
-                   const std::vector<const Tile*>& weights, Map& y) {
-            Pair2D::weight_local_gpu(g, ao, aux, weights, y, false, batches);
-        });
-}
 } // namespace detail
-
-inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
-                               const BasisAxes& axes, const Layout& layout,
-                               const Map& c, const Map& w, const Map& g, Map& sigma,
-                               GPU_Backend::Queue queue) {
-    BlockCyclic::detail::GPUSummaWorkspace workspace(queue);
-    Pair2D::GPUAtomPairBatches batches(queue);
-    detail::contract_owned_gpu(grid, ao, aux, axes, layout, c, w, g, sigma, workspace, batches);
-}
 #endif
 
 inline void contract(const Grid& grid, const Sizes& ao, const Sizes& aux,

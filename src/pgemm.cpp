@@ -21,6 +21,8 @@ void validate_product(const Matrix<T>& a, const Matrix<T>& b, const Matrix<T>& c
     const auto structure = c.structure();
     if (a.grid().handle() != b.grid().handle() || a.grid().handle() != c.grid().handle())
         throw std::invalid_argument("pgemm matrices must share a configured handle");
+    if (c.on_device())
+        require_device_transport(ddla::ddlaGetCommunication(c.grid().handle()));
     if (!left.aligned(right) || (fixed_a && fixed_b && left.fixed_size() != right.fixed_size()))
         throw std::invalid_argument("pgemm requires aligned logical inner dimensions and blocks");
     if (selection) {

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace gdla::contractions;
@@ -234,15 +235,28 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
-        bool gpu = false, lifecycle = false, mpi_pair = false;
+        bool gpu = false, lifecycle = false, mpi_pair = false, no_transport = false;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string flag = argv[arg];
             if (flag == "--gpu") gpu = true;
             else if (flag == "--cache-lifecycle") lifecycle = true;
             else if (flag == "--mpi-dense-pair") mpi_pair = true;
+            else if (flag == "--expect-no-device-transport") no_transport = true;
             else throw std::invalid_argument("Unknown test argument " + flag);
         }
-        if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
+        if (no_transport) {
+            int rejected = 0;
+            try {
+                check_case("full", gpu, rank, ranks);
+            } catch (const std::runtime_error& e) {
+                rejected = std::string_view(e.what()).find("require RCCL or NCCL") != std::string_view::npos;
+                if (!rejected) throw;
+            }
+            MPI_Allreduce(MPI_IN_PLACE,&rejected,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+            if (!rejected) throw std::runtime_error("Distributed GPU contraction did not reject missing device transport");
+            if (!rank) std::fprintf(stderr,"GAMMA_DEVICE_TRANSPORT_REQUIRED_OK\n");
+        }
+        else if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
         else for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks,mpi_pair);
     } catch (const std::exception& e) {
         std::fprintf(stderr,"rank %d: %s\n",rank,e.what());
