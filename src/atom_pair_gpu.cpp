@@ -2,6 +2,7 @@
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
 #include <gdla/pgemm.hpp>
+#include <gdla/gdla_config.h>
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/dense22_cuda.cuh"
 #ifdef GDLA_HAS_PANEL_CCL
@@ -1326,7 +1327,7 @@ class DevicePanelScope {
 #ifdef GDLA_HAS_PANEL_CCL
     std::optional<rccl_panels::Communicators> transport_;
 #endif
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     static inline thread_local ddla::DdlaHandle_t queue_ = nullptr;
     ddla::DdlaHandle_t previous_ = queue_;
     std::shared_ptr<ddla::DdlaStream> ddla_;
@@ -1391,7 +1392,7 @@ class DevicePanelScope {
 
 public:
     explicit DevicePanelScope(const Grid &grid)
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         : grid_(grid)
 #endif
     {
@@ -1410,7 +1411,7 @@ public:
 #endif
 #endif
 #ifdef GDLA_HAS_PANEL_CCL
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         if (connect_ddla(grid,ddla::DdlaCommunication::CCL)) return;
 #endif
         run_sweep(grid, "GPU panel transport setup", [&] {
@@ -1423,7 +1424,7 @@ public:
     }
 
     ~DevicePanelScope() {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         abort_if_unwinding();
         queue_ = previous_;
         active_ccl_ = previous_ccl_;
@@ -1431,14 +1432,14 @@ public:
     }
 
     static void abort_if_unwinding() noexcept {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         if (active_ccl_ && std::uncaught_exceptions() > active_ccl_->exceptions_)
             MPI_Abort(active_ccl_->grid_.comm(),74);
 #endif
     }
 
     bool reused() const {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         if (ddla_) return reused_;
 #endif
 #ifdef GDLA_HAS_PANEL_CCL
@@ -1449,14 +1450,14 @@ public:
     }
 
     bool uses_mpi() const {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         return ddla_ && ddla::ddlaGetCommunication(ddla_.get())==ddla::DdlaCommunication::MPI;
 #else
         return false;
 #endif
     }
 
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     static ddla::DdlaHandle_t queue() { return queue_; }
 #endif
 };
@@ -1470,7 +1471,7 @@ void abort_panel_unwind() noexcept {
 
 void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t words,
                      [[maybe_unused]] int root, [[maybe_unused]] bool row) {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     if (auto queue = DevicePanelScope::queue()) {
         const auto scope = row ? ddla::DdlaCommScope::Row : ddla::DdlaCommScope::Col;
         ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue, scope, data, words * sizeof(double), root));
@@ -1488,7 +1489,7 @@ void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t word
 
 void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *send,
                     [[maybe_unused]] double *recv, [[maybe_unused]] size_t words) {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     if (auto queue = DevicePanelScope::queue()) {
         ddla::DDLA_CHECK(ddla::ddlaExchange(queue, ddla::DdlaCommScope::Grid, send, recv,
                                             words * sizeof(double), peer));
@@ -1505,7 +1506,7 @@ void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *se
 }
 
 const char *panel_transport_name() {
-#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     if (auto queue = DevicePanelScope::queue()) {
         if (ddla::ddlaGetCommunication(queue)==ddla::DdlaCommunication::MPI) return "MPI";
     }

@@ -1,8 +1,9 @@
 #pragma once
 
 #include "periodic_chi_products.hpp"
+#include <gdla/gdla_config.h>
 
-#if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
 #include "periodic_chi_copy.hpp"
 #include <limits>
 
@@ -204,7 +205,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     };
 
     auto exchange_batch=[&](const XBatch& batch) {
-#if defined(GDLA_HAS_DDLA_BUFFER_COMMUNICATION)
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
         if (ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL) {
             // Each producer already owns a contiguous segment with agreed offsets.
             for (int producer=0; producer<ranks; ++producer) {

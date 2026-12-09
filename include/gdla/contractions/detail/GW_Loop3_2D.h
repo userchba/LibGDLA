@@ -6,6 +6,7 @@
 #include "../periodic_gw.hpp"
 #include "GW_Block2D.h"
 #include "Loop3_2D.h"
+#include <gdla/gdla_config.h>
 #include <array>
 #include <cstdlib>
 #include <memory>

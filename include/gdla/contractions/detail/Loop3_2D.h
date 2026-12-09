@@ -4,6 +4,7 @@
 #include "Loop3_Product2D.h"
 #include "AtomPair_Device.h"
 #include "Pair2D_Chi0.h"
+#include <gdla/gdla_config.h>
 #include <RI/ri/Label_Tools.h>
 #include <climits>
 #include <memory>
