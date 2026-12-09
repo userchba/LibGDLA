@@ -53,6 +53,11 @@ public:
         local_y_=enabled;
         layout_explicit_=true;
     }
+    // The mirror symmetries are off unless the caller enables one; the solver
+    // does not check the relation against the inputs.
+    // LIBGDLA_PERIODIC_CHI0_SYMMETRY=off, transpose or hermitian applies when
+    // the caller has not chosen.
+    //
     // Both Green functions must satisfy G_IJ(R) = G_JI(-R)^T, as real
     // time-reversal-symmetric inputs do. Then chi_AB(R) = chi_BA(-R)^T, so
     // one block of each mirror pair is contracted and the other transposed.
@@ -63,9 +68,6 @@ public:
     // Both Green functions must satisfy G_IJ(R) = G_JI(-R)^H, as Hermitian
     // G(k) does, and every C must be real. Then chi_AB(R) = chi_BA(-R)^H.
     // For real T this is the transpose symmetry.
-    // Without an explicit choice real T uses the transpose symmetry, and
-    // complex T the Hermitian one whenever the selected C is real.
-    // LIBGDLA_PERIODIC_CHI0_SYMMETRY=off, transpose or hermitian replaces that default.
     void use_hermitian_symmetry(bool enabled=true) {
         if (comm_) throw std::logic_error("Select periodic chi0 Hermitian symmetry before set_parallel");
         symmetry_=enabled ? Mirror::hermitian : Mirror::off;
@@ -90,7 +92,8 @@ public:
             local_y=value=="local-y";
         }
         Mirror mirror=symmetry_;
-        if (mirror==Mirror::automatic) {
+        if (mirror==Mirror::unset) {
+            mirror=Mirror::off;
             if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_SYMMETRY")) {
                 const std::string_view value(mode);
                 ok=ok && (value=="off" || value=="transpose" || value=="hermitian");
@@ -141,7 +144,7 @@ public:
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         mirror_=mirror; dispatch_={};
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
-        cs_.clear(); real_cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
         clear_site_cache();
     }
     void set_symmetry(bool active,const std::map<std::pair<int,int>,std::set<Cell>>&) {
@@ -157,9 +160,16 @@ public:
                                          [](const T& x){return x.imag()==0;});
             MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
         }
+        // Allocate the map node before any rank changes its inputs. Moving the
+        // agreed node into cs_ allocates nothing, so either every rank stores
+        // the new C or none does.
+        std::map<std::string,CInput> next;
+        periodic_detail::Verdict verdict(comm_->value);
+        verdict.run([&] { next.emplace(name,CInput{std::move(store),real!=0}); });
+        verdict.agree();
         invalidate_sites(name);
-        cs_.insert_or_assign(name,std::move(store));
-        real_cs_.insert_or_assign(name,real!=0);
+        cs_.erase(name);
+        cs_.insert(next.extract(next.begin()));
     }
     void set_Gs_pos(const Native& input,double threshold,const std::string& name="") {
         positive_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
@@ -167,7 +177,7 @@ public:
     void set_Gs_neg(const Native& input,double threshold,const std::string& name="") {
         negative_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
     }
-    void free_Cs(const std::string& name="") { invalidate_sites(name); cs_.erase(name); real_cs_.erase(name); }
+    void free_Cs(const std::string& name="") { invalidate_sites(name); cs_.erase(name); }
     void free_Gs_pos(const std::string& name="") { positive_.erase(name); }
     void free_Gs_neg(const std::string& name="") { negative_.erase(name); }
 
@@ -176,20 +186,18 @@ public:
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
-        const auto& cs_store=cs_.at(names[0]);
+        const auto& c_input=cs_.at(names[0]);
+        const auto& cs_store=c_input.store;
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);
         // Every rank holds the same reduced flag for C, so all ranks agree here.
-        const bool real_c=real_cs_.at(names[0]);
-        Mirror mirror=mirror_;
-        if (mirror==Mirror::automatic) mirror=real_c ? Mirror::hermitian : Mirror::off;
-        if (mirror==Mirror::hermitian && !real_c)
+        if (mirror_==Mirror::hermitian && !c_input.real)
             throw std::invalid_argument("Periodic chi0 Hermitian symmetry requires real C");
         Native result;
         Dispatch route;
         route.translation_grid=translation_grid_;
-        route.transpose_symmetry=mirror!=Mirror::off;
-        route.conjugate=mirror==Mirror::hermitian;
+        route.transpose_symmetry=mirror_!=Mirror::off;
+        route.conjugate=mirror_==Mirror::hermitian;
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             chi0s.swap(result);
             dispatch_=route;
@@ -478,7 +486,7 @@ private:
     }
     void invalidate_sites(const std::string& name) {
         auto it=cs_.find(name);
-        if (it!=cs_.end() && &it->second==cached_c_store_) clear_site_cache();
+        if (it!=cs_.end() && &it->second.store==cached_c_store_) clear_site_cache();
     }
     // Single-owner distributed storage; inputs are fetched on demand in cal_chi0s.
     Store inputs(periodic_detail::Field field,const Native& input,double threshold) const {
@@ -569,18 +577,22 @@ private:
     bool translation_grid_=false;
     bool shared_x_=false;
     bool local_y_=false;
-    // automatic resolves to transpose for real T and, per call, to hermitian
-    // for complex T when C is real.
-    enum class Mirror { off, transpose, hermitian, automatic };
-    Mirror symmetry_=Mirror::automatic;   // Requested before set_parallel.
+    // unset: the caller has not chosen, so the environment or off applies.
+    enum class Mirror { off, transpose, hermitian, unset };
+    Mirror symmetry_=Mirror::unset;       // Requested before set_parallel.
     Mirror mirror_=Mirror::off;           // Agreed in set_parallel.
     bool layout_explicit_=false;
     Dispatch dispatch_;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;
-    std::map<std::string,Store> cs_,positive_,negative_;
-    std::map<std::string,bool> real_cs_;
+    // C and its realness are stored together so that one map update covers both.
+    struct CInput {
+        Store store;
+        bool real=true;  // Every rank's C is real.
+    };
+    std::map<std::string,CInput> cs_;
+    std::map<std::string,Store> positive_,negative_;
     const Store* cached_c_store_=nullptr;
     std::set<int> cached_c_atoms_;
     Sites cached_sites_;

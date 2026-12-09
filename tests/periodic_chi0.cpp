@@ -21,10 +21,11 @@ constexpr bool default_shared_x=GDLA_HAS_SHARED_X;
 
 // automatic and the env_ layouts select no layout; the env_ layouts set the environment.
 enum class Layout { automatic, atom_pair, translation, shared_x, local_y, env_atom_pair, env_shared_x };
-// automatic and transpose use symmetric G. env_off keeps the plain fixture and
-// disables the default through the environment. The Hermitian cases use
-// Hermitian G and real C; auto_hermitian selects no symmetry and
-// env_hermitian selects it through the environment.
+// The mirror symmetries are opt-in. automatic and transpose use symmetric G,
+// and automatic selects nothing, so no mirror runs. env_off keeps the plain
+// fixture and selects off through the environment. The Hermitian cases use
+// Hermitian G and real C; auto_hermitian selects nothing and env_hermitian
+// selects the symmetry through the environment.
 enum class Symmetry { off, automatic, transpose, env_off, hermitian, auto_hermitian, env_hermitian };
 
 const char* name(Layout layout) {
@@ -130,9 +131,9 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     const bool hermitian=symmetry==Symmetry::hermitian || symmetry==Symmetry::auto_hermitian ||
                          symmetry==Symmetry::env_hermitian;
     const bool symmetric_input=hermitian || symmetry==Symmetry::automatic || symmetry==Symmetry::transpose;
-    const bool expect_mirror=hermitian || symmetry==Symmetry::transpose ||
-                             (symmetry==Symmetry::automatic && std::is_floating_point_v<T>);
-    const bool expect_conjugate=hermitian && !std::is_floating_point_v<T>;
+    const bool expect_mirror=symmetry==Symmetry::hermitian || symmetry==Symmetry::env_hermitian ||
+                             symmetry==Symmetry::transpose;
+    const bool expect_conjugate=expect_mirror && hermitian && !std::is_floating_point_v<T>;
     const bool env_shared=layout==Layout::env_shared_x;
     // The CPU default always shares X; the GPU default only with a device transport.
     const bool default_grid=layout==Layout::automatic && (!gpu || default_shared_x);
@@ -282,6 +283,9 @@ int main(int argc,char** argv) {
     // --shared-x is kept as an alias: the GPU default already exchanges X.
     const std::string mode=argc==2 ? argv[1] : "";
     const bool gpu=mode=="--gpu" || mode=="--shared-x";
+    // A GPU build shares X only with a device transport; without one an explicit
+    // shared-X request would hand device pointers to a host-only MPI.
+    const bool x_transport=!gpu || default_shared_x;
     for (Symmetry symmetry:{Symmetry::off,Symmetry::automatic,Symmetry::transpose}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
             verify<double>(rank,ranks,period,gpu,Layout::automatic,symmetry);
@@ -291,23 +295,25 @@ int main(int argc,char** argv) {
         if (ranks>1) {
             verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::translation,symmetry);
             verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,Layout::translation,symmetry);
-            verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::shared_x,symmetry);
-            verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,Layout::shared_x,symmetry);
+            if (x_transport) {
+                verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::shared_x,symmetry);
+                verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,Layout::shared_x,symmetry);
+            }
         }
     }
     // An even period has R = -R images on the zone boundary.
-    verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::automatic);
+    verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::transpose);
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::env_off);
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::env_atom_pair,Symmetry::automatic);
-    verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::env_shared_x,Symmetry::automatic);
-    // Hermitian G with real C: complex T mirrors conjugate transposes, real T
-    // falls back to the transpose.
+    if (x_transport) verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::env_shared_x,Symmetry::automatic);
+    // Hermitian G with real C: complex T mirrors conjugate transposes when
+    // asked, real T falls back to the transpose, and no choice runs no mirror.
     for (Symmetry symmetry:{Symmetry::hermitian,Symmetry::auto_hermitian}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}})
             verify<std::complex<double>>(rank,ranks,period,gpu,Layout::automatic,symmetry);
         if (ranks>1) verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,Layout::translation,symmetry);
     }
-    verify<std::complex<double>>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::auto_hermitian);
+    verify<std::complex<double>>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::hermitian);
     verify<std::complex<double>>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::env_hermitian);
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::hermitian);
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::env_hermitian);
@@ -319,9 +325,9 @@ int main(int argc,char** argv) {
     if (!gpu && ranks>1) {
         verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::automatic,1);
         verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::atom_pair,Symmetry::automatic,0);
-        verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::automatic,1);
+        verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
         verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
-        verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::auto_hermitian,1);
+        verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::local_y,Symmetry::transpose);
         verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::translation,Symmetry::automatic,0);
     }
@@ -332,14 +338,17 @@ int main(int argc,char** argv) {
         const int shares=ranks>1 && default_shared_x;
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::off);
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::transpose);
-        // The LibRPA route: real inputs with the default layout and symmetry.
+        // Real inputs with the default layout, with and without the transpose symmetry.
         verify<double>(rank,ranks,Cell{59,1,1},gpu,Layout::automatic,Symmetry::automatic,shares);
+        verify<double>(rank,ranks,Cell{59,1,1},gpu,Layout::automatic,Symmetry::transpose,shares);
         if (ranks>1) {
             verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::local_y,Symmetry::off);
-            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::off,1);
             verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::local_y,Symmetry::transpose);
-            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::transpose,1);
-            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::auto_hermitian,1);
+            if (x_transport) {
+                verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::off,1);
+                verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
+            }
         }
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);
     }

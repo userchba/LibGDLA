@@ -14,6 +14,11 @@ namespace {
 std::atomic<std::size_t> fail_bytes{0};
 std::atomic<bool> failed{false};
 std::atomic<bool> fail_worker{false};
+// Count this thread's allocations, or fail its fail_at-th allocation from
+// now. Runtime threads keep their own zero copies and are never counted.
+thread_local bool counting = false;
+thread_local std::size_t counted = 0;
+thread_local std::size_t fail_at = 0;
 
 using namespace gdla::contractions;
 using Point = std::array<double, 3>;
@@ -71,6 +76,11 @@ std::vector<double> flatten(const Input& sigma) {
 
 void* operator new(std::size_t count) {
     if (fail_worker.load() && omp_in_parallel() && fail_worker.exchange(false)) {
+        failed = true;
+        throw std::bad_alloc();
+    }
+    if (counting) ++counted;
+    if (fail_at && --fail_at == 0) {
         failed = true;
         throw std::bad_alloc();
     }
@@ -158,6 +168,35 @@ int main(int argc, char** argv) {
             chi.cal_chi0s();
             require_all(flatten(chi.chi0s) == expected, "Recomputed chi0 differs after a setup failure");
             if (!rank) std::printf("Periodic chi0 setup failure and retry passed\n");
+            {
+                // The last allocation of set_Cs stores a new C. A failure there on
+                // one rank must throw on every rank and store the C on none.
+                const auto c = fixture(0, rank, ranks);
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    chi.set_Cs(c, 0, "next");
+                    counting = false;
+                    const std::size_t last = counted;
+                    chi.free_Cs("next");
+                    failed = false;
+                    if (rank == victim) fail_at = last;
+                    bool caught = false;
+                    try { chi.set_Cs(c, 0, "next"); }
+                    catch (const std::exception&) { caught = true; }
+                    fail_at = 0;
+                    require_all(caught && failed == (rank == victim), "A set_Cs failure did not reach every rank");
+                    caught = false;
+                    try { chi.cal_chi0s({"next", "", ""}); }
+                    catch (const std::exception&) { caught = true; }
+                    require_all(caught, "chi0 used a C that failed to store");
+                    chi.set_Cs(c, 0, "next");
+                    chi.cal_chi0s({"next", "", ""});
+                    require_all(flatten(chi.chi0s) == expected, "chi0 differs after a set_Cs failure");
+                    chi.free_Cs("next");
+                }
+                if (!rank) std::printf("Periodic chi0 set_Cs failure and retry passed\n");
+            }
             if (mode.empty()) {
                 // The default test uses one thread; exercise an actual worker region.
                 const int threads = omp_get_max_threads();
