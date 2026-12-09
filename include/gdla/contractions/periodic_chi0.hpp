@@ -23,7 +23,7 @@ public:
         gpu_=enabled;
     }
     // Spread translations of each atom pair across the communicator.
-    // Sharing X also requires an MPI provider that can transport device pointers.
+    // GPU shared-X uses the LibDDLA communication handle created in set_parallel.
     void use_translation_grid(bool enabled=true,bool share_x_with_gpu_mpi=false) {
         if (comm_) throw std::logic_error("Select the periodic chi0 grid before set_parallel");
         translation_grid_=enabled;
@@ -42,7 +42,7 @@ public:
         bool shared_x=layout_explicit_ && shared_x_;
         bool local_y=layout_explicit_ && local_y_;
         if (gpu_ && !layout_explicit_) {
-            // The shared-x route requires MPI support for device buffers.
+            // The shared-x route exchanges device buffers through LibDDLA.
             if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_LAYOUT")) {
                 const std::string_view value(mode);
                 ok=ok && (value=="atom-pair" || value=="local-y" || value=="shared-x");
@@ -76,7 +76,12 @@ public:
         auto next=duplicate_comm(comm,verdict);
         std::unique_ptr<ChiProducts<T>> blas;
 #if DDLA_HAS_GPU
-        auto context=gpu_ ? make_gpu_context(next->value, true) : nullptr;
+        bool use_mpi=true;
+#if defined(GDLA_HAS_PERIODIC_CCL) && defined(GDLA_HAS_DDLA_BUFFER_COMMUNICATION) && !defined(GDLA_HAS_PERIODIC_MPI)
+        // Opt-in CCL-only builds can share X through their existing DDLA queue.
+        use_mpi=!shared_x;
+#endif
+        auto context=gpu_ ? make_gpu_context(next->value, use_mpi) : nullptr;
         verdict.run([&] { blas=std::make_unique<ChiProducts<T>>(context); });
 #else
         verdict.run([&] { blas=std::make_unique<ChiProducts<T>>(gpu_); });
@@ -141,25 +146,13 @@ public:
                             outputs.insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
                 }
                 std::map<Key,int> owners;
-                std::set<int> all_a,all_b;
-                for (const auto& k:outputs) { all_a.insert(k[0]); all_b.insert(k[1]); }
-                int pr=1;
-                for (int d=1; d*d<=ranks_; ++d) if (ranks_%d==0) pr=d;
-                int pc=ranks_/pr;
                 if (translation_grid_) {
                     // The key order keeps each atom pair together and rotates
                     // the starting rank when a pair has a short final stripe.
                     std::size_t index=0;
                     for (const auto& k:outputs) owners[k]=int(index++%ranks_);
-                } else if (int(all_a.size())>=pr && int(all_b.size())>=pc) {
-                    std::map<int,int> row_of,col_of;
-                    std::size_t idx=0;
-                    for (int a:all_a) row_of[a]=int((idx++)%pr);
-                    idx=0;
-                    for (int b:all_b) col_of[b]=int((idx++)%pc);
-                    for (const auto& k:outputs) owners[k]=row_of[k[0]]*pc+col_of[k[1]];
                 } else {
-                    owners=place(outputs,ranks_,[&](const Key& k){return aux_.at(k[0])*aux_.at(k[1]);});
+                    owners=place_3d(outputs,ranks_,[&](const Key& k){return sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);});
                 }
                 for (const auto& [k,owner]:owners) {
                     left_all[owner].insert(k[0]);

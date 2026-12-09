@@ -100,6 +100,106 @@ Directory place(const Range& keys, int ranks, Weight weight) {
     }
     return owners;
 }
+
+template<class Range, class Weight>
+Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbalance = 1.25) {
+    if (ranks <= 1 || keys.empty()) return place(keys, ranks, weight);
+    std::map<int, std::size_t> weight_a, weight_b;
+    std::set<Cell> all_r_set;
+    double total_bytes = 0.0;
+    for (const Key& k : keys) {
+        const std::size_t w = std::max<std::size_t>(1, weight(k));
+        weight_a[k[0]] += w;
+        weight_b[k[1]] += w;
+        all_r_set.insert(cell(k));
+        total_bytes += double(w);
+    }
+    const int na = int(weight_a.size());
+    const int nb = int(weight_b.size());
+    const int nr = int(all_r_set.size());
+    const double avg_bytes = total_bytes / double(ranks);
+
+    auto sort_atoms = [](const std::map<int, std::size_t>& wm) {
+        std::vector<std::pair<std::size_t, int>> vec;
+        vec.reserve(wm.size());
+        for (const auto& [atom, w] : wm) vec.emplace_back(w, atom);
+        std::sort(vec.begin(), vec.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
+        });
+        std::vector<int> out;
+        out.reserve(vec.size());
+        for (const auto& [w, atom] : vec) out.push_back(atom);
+        return out;
+    };
+    const std::vector<int> atoms_a = sort_atoms(weight_a);
+    const std::vector<int> atoms_b = sort_atoms(weight_b);
+
+    std::map<Cell, int> r_index;
+    int r_cnt = 0;
+    for (const Cell& c : all_r_set) r_index.emplace(c, r_cnt++);
+
+    struct Candidate {
+        bool valid = false;
+        int pr = 1, pc = 1, pR = 1;
+        double imbalance = 1e30;
+        Directory owners;
+    };
+    Candidate best_balanced, best_any;
+
+    for (int pr = 1; pr <= ranks; ++pr) {
+        if (ranks % pr != 0 || pr > na) continue;
+        const int rem = ranks / pr;
+        for (int pc = 1; pc <= rem; ++pc) {
+            if (rem % pc != 0 || pc > nb) continue;
+            const int pR = rem / pc;
+            if (pR > nr) continue;
+
+            std::map<int, int> row_of, col_of;
+            for (int i = 0; i < na; ++i) {
+                const int stripe = i / pr;
+                const int pos = i % pr;
+                row_of[atoms_a[i]] = (stripe % 2 == 0) ? pos : (pr - 1 - pos);
+            }
+            for (int j = 0; j < nb; ++j) {
+                const int stripe = j / pc;
+                const int pos = j % pc;
+                col_of[atoms_b[j]] = (stripe % 2 == 0) ? pos : (pc - 1 - pos);
+            }
+
+            Directory owners;
+            std::vector<double> rank_bytes(ranks, 0.0);
+            for (const Key& k : keys) {
+                const int rr = row_of[k[0]];
+                const int cc = col_of[k[1]];
+                const int kk = r_index[cell(k)] % pR;
+                const int owner = (rr * pc + cc) * pR + kk;
+                owners.emplace(k, owner);
+                rank_bytes[owner] += double(std::max<std::size_t>(1, weight(k)));
+            }
+            double max_b = 0.0;
+            for (double b : rank_bytes) max_b = std::max(max_b, b);
+            const double imb = (avg_bytes > 0.0) ? (max_b / avg_bytes) : 1.0;
+
+            auto better_balanced = [&](const Candidate& cur) {
+                if (!cur.valid) return true;
+                if (pr * pc != cur.pr * cur.pc) return pr * pc > cur.pr * cur.pc;
+                if (std::abs(pr - pc) != std::abs(cur.pr - cur.pc))
+                    return std::abs(pr - pc) < std::abs(cur.pr - cur.pc);
+                return imb < cur.imbalance;
+            };
+            if (imb <= max_imbalance && better_balanced(best_balanced)) {
+                best_balanced = {true, pr, pc, pR, imb, std::move(owners)};
+            } else if (!best_any.valid || imb < best_any.imbalance ||
+                       (imb == best_any.imbalance && pr * pc > best_any.pr * best_any.pc)) {
+                best_any = {true, pr, pc, pR, imb, std::move(owners)};
+            }
+        }
+    }
+
+    if (best_balanced.valid) return best_balanced.owners;
+    if (best_any.valid && best_any.imbalance <= 1.5) return best_any.owners;
+    return place(keys, ranks, weight);
+}
 // Exchange keys only. Chunk broadcasts to avoid a global MPI int displacement limit.
 template<class Visit>
 void visit_keys(MPI_Comm comm, int rank, int ranks, const std::vector<Key>& local, Visit visit) {
@@ -144,33 +244,80 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
     for (const auto& it : senders) keys.push_back(it.first);
     auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape(f,k,ao,aux)));};
     auto first = place(keys,ranks,weight);
-    std::map<Key,Tile> combined;
+    auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
+        std::vector<MPI_Request> reqs;
+        auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+        std::size_t total_reqs=0;
+        for (const auto& [peer,buf]:recvs) total_reqs+=chunks(buf.size());
+        for (const auto& [peer,buf]:sends) total_reqs+=chunks(buf.size());
+        reqs.reserve(total_reqs);
+        auto post=[&](T* ptr,std::size_t n,int peer,bool is_recv) {
+            while (n) {
+                const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
+                auto& req=reqs.emplace_back();
+                if (is_recv) MPI_Irecv(ptr,c,datatype<T>(),peer,tag,comm,&req);
+                else MPI_Isend(ptr,c,datatype<T>(),peer,tag,comm,&req);
+                ptr+=c; n-=static_cast<std::size_t>(c);
+            }
+        };
+        for (auto& [peer,buf]:recvs) post(buf.data(),buf.size(),peer,true);
+        for (auto& [peer,buf]:sends) post(buf.data(),buf.size(),peer,false);
+        for (std::size_t i=0; i<reqs.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(reqs.size()-i,INT_MAX));
+            MPI_Waitall(n,reqs.data()+i,MPI_STATUSES_IGNORE);
+            i+=static_cast<std::size_t>(n);
+        }
+    };
+    std::map<int,std::vector<T>> send_bufs,recv_bufs;
+    std::map<int,std::size_t> recv_sizes;
     for (const auto& [k,contributors] : senders) {
         int owner = first.at(k);
         if (rank!=owner && !aliases.count(k)) continue;
         auto dims = shape(f,k,ao,aux);
         int n = count(dims);
-        Tile sum;
-        if (rank==owner) sum = Tile(dims);
         for (int r : contributors) {
             if (rank==r) {
-                const auto& parts = aliases.at(k);
-                if (rank==owner) {
-                    for (auto part : parts) sum += *part;
-                } else if (parts.size()==1) {
-                    MPI_Send(parts.front()->ptr(),n,datatype<T>(),owner,0,comm);
-                } else {
-                    Tile partial(dims);
-                    for (auto part : parts) partial += *part;
-                    MPI_Send(partial.ptr(),n,datatype<T>(),owner,0,comm);
+                if (rank!=owner) {
+                    const auto& parts = aliases.at(k);
+                    auto& buf = send_bufs[owner];
+                    const auto off = buf.size();
+                    buf.resize(off+static_cast<std::size_t>(n));
+                    if (parts.size()==1) {
+                        std::copy_n(parts.front()->ptr(),n,buf.data()+off);
+                    } else {
+                        Tile partial(dims);
+                        for (auto part : parts) partial += *part;
+                        std::copy_n(partial.ptr(),n,buf.data()+off);
+                    }
                 }
             } else if (rank==owner) {
-                Tile partial(dims);
-                MPI_Recv(partial.ptr(),n,datatype<T>(),r,0,comm,MPI_STATUS_IGNORE);
-                sum += partial;
+                recv_sizes[r] += static_cast<std::size_t>(n);
             }
         }
-        if (rank==owner && sum.norm(std::numeric_limits<double>::max()) > threshold)
+    }
+    for (const auto& [peer,tot] : recv_sizes) recv_bufs[peer].resize(tot);
+    post_coalesced(send_bufs,recv_bufs,0);
+    std::map<int,std::size_t> recv_pos;
+    std::map<Key,Tile> combined;
+    for (const auto& [k,contributors] : senders) {
+        int owner = first.at(k);
+        if (rank!=owner) continue;
+        auto dims = shape(f,k,ao,aux);
+        int n = count(dims);
+        Tile sum(dims);
+        for (int r : contributors) {
+            if (r==rank) {
+                for (auto part : aliases.at(k)) sum += *part;
+            } else {
+                const auto& buf = recv_bufs.at(r);
+                auto& off = recv_pos[r];
+                T* dst = sum.ptr();
+                const T* src = buf.data()+off;
+                for (int i=0; i<n; ++i) dst[i] += src[i];
+                off += static_cast<std::size_t>(n);
+            }
+        }
+        if (sum.norm(std::numeric_limits<double>::max()) > threshold)
             combined.emplace(k,std::move(sum));
     }
     keys.clear();
@@ -179,6 +326,8 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
     visit_keys(comm,rank,ranks,keys,[&](auto k,int){retained.push_back(k);});
     Store<T> result;
     result.owner = place(retained,ranks,weight);
+    send_bufs.clear(); recv_bufs.clear();
+    std::map<int,std::vector<std::pair<Key,int>>> recv_items;
     for (const auto& [k,to] : result.owner) {
         int from = first.at(k);
         if (rank!=from && rank!=to) continue;
@@ -186,11 +335,29 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
             result.local.insert(combined.extract(k));
         } else if (rank==from) {
             auto node = combined.extract(k);
-            MPI_Send(node.mapped().ptr(),count(node.mapped().shape),datatype<T>(),to,0,comm);
+            const int n = count(node.mapped().shape);
+            auto& buf = send_bufs[to];
+            const auto off = buf.size();
+            buf.resize(off+static_cast<std::size_t>(n));
+            std::copy_n(node.mapped().ptr(),n,buf.data()+off);
         } else {
+            recv_items[from].emplace_back(k,count(shape(f,k,ao,aux)));
+        }
+    }
+    for (const auto& [peer,items] : recv_items) {
+        std::size_t tot=0;
+        for (const auto& [k,n] : items) tot+=static_cast<std::size_t>(n);
+        recv_bufs[peer].resize(tot);
+    }
+    post_coalesced(send_bufs,recv_bufs,1);
+    for (const auto& [peer,items] : recv_items) {
+        const auto& buf = recv_bufs.at(peer);
+        std::size_t off=0;
+        for (const auto& [k,n] : items) {
             Tile tile(shape(f,k,ao,aux));
-            MPI_Recv(tile.ptr(),count(tile.shape),datatype<T>(),from,0,comm,MPI_STATUS_IGNORE);
+            std::copy_n(buf.data()+off,n,tile.ptr());
             result.local.emplace(k,std::move(tile));
+            off += static_cast<std::size_t>(n);
         }
     }
     return result;

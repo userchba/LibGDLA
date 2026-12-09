@@ -66,10 +66,10 @@ public:
     ~Pair2D_Grid() {
         int finalized;
         MPI_Finalized(&finalized);
-        device_mpi_.reset();
+        device_transport_.reset();
         if (!finalized) { MPI_Comm_free(&row_); MPI_Comm_free(&col_); MPI_Comm_free(&comm_); }
     }
-    std::shared_ptr<ddla::DdlaStream> &device_mpi() const { return device_mpi_; }
+    std::shared_ptr<ddla::DdlaStream> &device_transport() const { return device_transport_; }
     MPI_Comm comm() const { return comm_; }
     int rank() const { return rank_; }
     int size() const { return size_; }
@@ -229,7 +229,7 @@ public:
     }
 
 private:
-    mutable std::shared_ptr<ddla::DdlaStream> device_mpi_;
+    mutable std::shared_ptr<ddla::DdlaStream> device_transport_;
     using Bytes = std::vector<unsigned char>;
     using Refs = std::vector<const Map::value_type*>;
     struct Header { std::int32_t i, j; std::uint64_t extent[4]; };

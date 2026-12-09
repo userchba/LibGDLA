@@ -204,6 +204,19 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     };
 
     auto exchange_batch=[&](const XBatch& batch) {
+#if defined(GDLA_HAS_DDLA_BUFFER_COMMUNICATION)
+        if (ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL) {
+            // Each producer already owns a contiguous segment with agreed offsets.
+            for (int producer=0; producer<ranks; ++producer) {
+                const int offset=batch.offsets[producer];
+                const int count=batch.offsets[producer+1]-offset;
+                if (count)
+                    ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue_,ddla::DdlaCommScope::Grid,
+                        x.data()+offset,gpu::bytes<T>(count),producer));
+            }
+            return;
+        }
+#endif
         const int next=(rank+1)%ranks,prev=(rank+ranks-1)%ranks;
         bool exchanged=true;
         for (int step=0;step<ranks-1;++step) {

@@ -178,9 +178,16 @@ std::map<int,ChiSite<T>> pack_chi_sites(const ChiTiles<T>& cs) {
         a.neighbors.push_back({k,a.width,width});
         a.width+=width;
     }
+    std::vector<ChiSite<T>*> site_ptrs;
+    site_ptrs.reserve(sites.size());
     for (auto& [atom,a]:sites) {
         auto size=count({std::size_t(a.aux),std::size_t(a.ao),std::size_t(a.width)});
         a.left.resize(size); a.right.resize(size);
+        site_ptrs.push_back(&a);
+    }
+    #pragma omp parallel for schedule(dynamic) if(site_ptrs.size()>1)
+    for (std::size_t si=0;si<site_ptrs.size();++si) {
+        auto& a=*site_ptrs[si];
         for (const auto& e:a.neighbors) {
             const T* src=cs.at(e.key).ptr();
             for (int u=0;u<a.aux;++u) for (int p=0;p<a.ao;++p) {
