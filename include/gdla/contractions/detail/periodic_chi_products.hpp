@@ -19,11 +19,11 @@ template<class T> class ChiProducts {
 #if DDLA_HAS_GPU
     struct Device {
         detail::GPU_Backend::Queue queue;
-        ddla::vector<T> left,right,result,intermediate;
+        ddla::vector<T> left,right,result;
         std::map<const T*,ddla::vector<T>> coefficients;
         const T* half_coefficient=nullptr;
         explicit Device(detail::GPU_Backend::Queue handle)
-            : queue(handle),left(handle),right(handle),result(handle),intermediate(handle) {}
+            : queue(handle),left(handle),right(handle),result(handle) {}
     };
     // Retire the device buffers before releasing the queue.
     std::shared_ptr<detail::GPU_Backend::Context> context_;
@@ -71,40 +71,15 @@ public:
         return it->second.data();
     }
 #endif
-    // Both direct GEMMs share the device scratch. Only the auxiliary output returns.
     void direct(int u,int p,int v,int s,int width,const T* x,const T* g,const T* c,T* out,bool add) {
         const int rows=count({std::size_t(u),std::size_t(width)});
         const int inner=count({std::size_t(s),std::size_t(width)});
-#if DDLA_HAS_GPU
-        if (device_) {
-            namespace gpu=detail::GPU_Backend;
-            auto& d=*device_;
-            auto q=d.queue;
-            const auto nx=std::size_t(rows)*p,nf=std::size_t(rows)*s,no=std::size_t(u)*v;
-            d.half_coefficient=nullptr;
-            d.left.resize(nx); d.right.resize(std::size_t(p)*s);
-            d.intermediate.resize(nf); d.result.resize(no);
-            auto coefficient=right_coefficient(c,std::size_t(v)*inner);
-            gpu::upload(nx,x,d.left.data(),q);
-            gpu::upload(std::size_t(p)*s,g,d.right.data(),q);
-            ddla::gemm(q,'N','N',s,rows,p,T(1),d.right.data(),s,d.left.data(),p,
-                       T(0),d.intermediate.data(),s);
-            if (add) gpu::upload(no,out,d.result.data(),q);
-            ddla::gemm(q,'T','N',v,u,inner,T(1),coefficient,inner,d.intermediate.data(),inner,
-                       add?T(1):T(0),d.result.data(),v);
-            gpu::download(no,d.result.data(),out,q); gpu::sync(q);
-            return;
-        }
-#endif
         std::vector<T> f(std::size_t(rows)*s);
         gemm(false,false,rows,s,p,x,g,f.data());
         gemm(false,true,u,v,inner,f.data(),c,out,add);
     }
-    void half(int m,int n,int k,const T* coefficient,const T* panel,T* out,bool cache_coefficient) {
-        multiply_impl(m,n,k,coefficient,panel,out,false,false,cache_coefficient);
-    }
     void multiply(int m,int n,int k,const T* a,const T* b,T* c,bool bt=false,bool add=false) {
-        multiply_impl(m,n,k,a,b,c,bt,add,false);
+        gemm(false,bt,m,n,k,a,b,c,add);
     }
 private:
 #if DDLA_HAS_GPU
@@ -126,18 +101,6 @@ private:
         return d.result.data();
     }
 #endif
-    void multiply_impl(int m,int n,int k,const T* a,const T* b,T* c,bool bt,bool add,
-                       [[maybe_unused]] bool cache_left) {
-#if DDLA_HAS_GPU
-        if (device_) {
-            auto* result=multiply_device(m,n,k,a,b,add?c:nullptr,bt,cache_left);
-            gpu::download(std::size_t(m)*n,result,c,queue());
-            gpu::sync(queue());
-            return;
-        }
-#endif
-        gemm(false,bt,m,n,k,a,b,c,add);
-    }
 };
 
 // OpenMP workers cannot propagate exceptions across the parallel region.
@@ -268,106 +231,82 @@ void pack_chi_half(const ChiHalfPanel<T>& task,const ChiTiles<T>& gs,Cell period
 }
 
 template<class T>
-ChiTiles<T> chi_half(ChiProducts<T>& blas,const std::map<int,ChiSite<T>>& sites,
+ChiTiles<T> chi_half(ChiProducts<T>&,const std::map<int,ChiSite<T>>& sites,
                      const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse) {
     ChiTiles<T> result;
-    if (!blas.uses_gpu()) {
-        std::map<int,std::vector<Key>> next;
-        for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
-        struct PanelTask {
-            const ChiSite<T>* site;
-            int n;
-            std::vector<ChiNeighbor> cols;
-            std::vector<T*> dsts;
-        };
-        std::vector<PanelTask> tasks;
-        for (int atom:active) {
-            const auto& a=sites.at(atom);
-            std::set<Key> keys;
-            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
-                auto r=reverse?displacement(cell(e.key),{},cell(g),period):
-                               displacement(cell(e.key),cell(g),{},period);
-                keys.insert(key(atom,g[reverse?0:1],r));
-            }
-            for (auto it=keys.begin();it!=keys.end();) {
-                PanelTask task{&a,0,{},{}};
-                do {
-                    int width=int(ao.at((*it)[1]));
-                    if (task.n && width>256-task.n) break;
-                    Key ck=*it++;
-                    auto& tile=result.try_emplace(ck,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:width),std::size_t(reverse?width:a.ao)}).first->second;
-                    task.cols.push_back({ck,task.n,width});
-                    task.dsts.push_back(tile.ptr());
-                    task.n+=width;
-                } while (it!=keys.end() && task.n<256);
-                tasks.push_back(std::move(task));
-            }
+    std::map<int,std::vector<Key>> next;
+    for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
+    struct PanelTask {
+        const ChiSite<T>* site;
+        int n;
+        std::vector<ChiNeighbor> cols;
+        std::vector<T*> dsts;
+    };
+    std::vector<PanelTask> tasks;
+    for (int atom:active) {
+        const auto& a=sites.at(atom);
+        std::set<Key> keys;
+        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
+            auto r=reverse?displacement(cell(e.key),{},cell(g),period):
+                           displacement(cell(e.key),cell(g),{},period);
+            keys.insert(key(atom,g[reverse?0:1],r));
         }
-        ChiWorkerErrors errors;
-        #pragma omp parallel if(tasks.size()>1)
-        {
-            std::vector<T> panel,x;
-            #pragma omp for schedule(dynamic)
-            for (std::size_t ti=0;ti<tasks.size();++ti) {
-                errors.run([&] {
-                    const auto& task=tasks[ti];
-                    const auto& a=*task.site;
-                    const int n=task.n;
-                    const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
-                    panel.assign(std::size_t(a.width)*n,T(0));
-                    x.resize(std::size_t(rows)*n);
-                    for (const auto& e:a.neighbors) for (const auto& col:task.cols) {
-                        auto delta=reverse?displacement(cell(e.key),{},cell(col.key),period):
-                                           displacement(cell(col.key),{},cell(e.key),period);
-                        auto k=reverse?key(col.key[1],e.key[1],delta):key(e.key[1],col.key[1],delta);
-                        auto g=gs.find(k);
-                        if (g==gs.end()) continue;
-                        auto src=g->second.ptr();
-                        for (int i=0;i<e.width;++i) {
-                            T* dst=panel.data()+std::size_t(e.offset+i)*n+col.offset;
-                            if (reverse) for (int j=0;j<col.width;++j) dst[j]=src[j*e.width+i];
-                            else std::copy_n(src+i*col.width,col.width,dst);
-                        }
-                    }
-                    gemm(false,false,rows,n,a.width,a.left.data(),panel.data(),x.data());
-                    for (std::size_t ci=0;ci<task.cols.size();++ci) {
-                        const auto& col=task.cols[ci];
-                        T* dst=task.dsts[ci];
-                        if (reverse) {
-                            for (int r=0;r<rows;++r)
-                                std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,dst+r*col.width);
-                        } else {
-                            for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
-                                dst[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
-                        }
-                    }
-                });
-            }
-        }
-        errors.rethrow();
-        return result;
-    }
-    std::vector<T> panel,x;
-    for (const auto& task:chi_half_panels(sites,gs,active,ao,period,reverse)) {
-        const auto& a=*task.site;
-        const int n=task.width;
-        const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
-        pack_chi_half(task,gs,period,reverse,panel);
-        x.resize(std::size_t(rows)*n);
-        blas.half(rows,n,a.width,a.left.data(),panel.data(),x.data(),period!=Cell{1,1,1});
-        for (const auto& col:task.columns) {
-            auto& tile=result.try_emplace(col.key,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:col.width),std::size_t(reverse?col.width:a.ao)}).first->second;
-            // Normal X is stored (u,j,p), reverse Y is stored (u,p,j).
-            // Both closures then consume contiguous AO pairs.
-            if (reverse) {
-                for (int r=0;r<rows;++r)
-                    std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,tile.ptr()+r*col.width);
-            } else {
-                for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
-                    tile.ptr()[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
-            }
+        for (auto it=keys.begin();it!=keys.end();) {
+            PanelTask task{&a,0,{},{}};
+            do {
+                int width=int(ao.at((*it)[1]));
+                if (task.n && width>256-task.n) break;
+                Key ck=*it++;
+                auto& tile=result.try_emplace(ck,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:width),std::size_t(reverse?width:a.ao)}).first->second;
+                task.cols.push_back({ck,task.n,width});
+                task.dsts.push_back(tile.ptr());
+                task.n+=width;
+            } while (it!=keys.end() && task.n<256);
+            tasks.push_back(std::move(task));
         }
     }
+    ChiWorkerErrors errors;
+    #pragma omp parallel if(tasks.size()>1)
+    {
+        std::vector<T> panel,x;
+        #pragma omp for schedule(dynamic)
+        for (std::size_t ti=0;ti<tasks.size();++ti) {
+            errors.run([&] {
+                const auto& task=tasks[ti];
+                const auto& a=*task.site;
+                const int n=task.n;
+                const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
+                panel.assign(std::size_t(a.width)*n,T(0));
+                x.resize(std::size_t(rows)*n);
+                for (const auto& e:a.neighbors) for (const auto& col:task.cols) {
+                    auto delta=reverse?displacement(cell(e.key),{},cell(col.key),period):
+                                       displacement(cell(col.key),{},cell(e.key),period);
+                    auto k=reverse?key(col.key[1],e.key[1],delta):key(e.key[1],col.key[1],delta);
+                    auto g=gs.find(k);
+                    if (g==gs.end()) continue;
+                    auto src=g->second.ptr();
+                    for (int i=0;i<e.width;++i) {
+                        T* dst=panel.data()+std::size_t(e.offset+i)*n+col.offset;
+                        if (reverse) for (int j=0;j<col.width;++j) dst[j]=src[j*e.width+i];
+                        else std::copy_n(src+i*col.width,col.width,dst);
+                    }
+                }
+                gemm(false,false,rows,n,a.width,a.left.data(),panel.data(),x.data());
+                for (std::size_t ci=0;ci<task.cols.size();++ci) {
+                    const auto& col=task.cols[ci];
+                    T* dst=task.dsts[ci];
+                    if (reverse) {
+                        for (int r=0;r<rows;++r)
+                            std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,dst+r*col.width);
+                    } else {
+                        for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
+                            dst[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
+                    }
+                }
+            });
+        }
+    }
+    errors.rethrow();
     return result;
 }
 
@@ -422,8 +361,7 @@ bool chi_close(ChiProducts<T>& blas,const Key& k,const ChiSite<T>& a,const ChiSi
 }
 
 #if DDLA_HAS_GPU
-// The half products are still produced one sign at a time. Keep the output
-// on device between signs, and bound the scratch used to batch closures.
+// Device-resident periodic chi0 closures.
 template<class T>
 class ChiDeviceClosures {
     struct Output {
@@ -434,14 +372,6 @@ class ChiDeviceClosures {
         bool present=false;
         std::size_t size() const { return std::size_t(a->aux)*b->aux; }
     };
-    struct Product {
-        Output* out;
-        const T* a;
-        const T* b;
-        int m,n,k;
-        std::size_t left,right,tmp;
-        bool present=true;
-    };
     using Sites=std::map<int,ChiSite<T>>;
     static constexpr std::size_t output_limit=256*1024*1024/sizeof(T);
     static constexpr std::size_t scratch_limit=128*1024*1024/sizeof(T);
@@ -449,93 +379,19 @@ class ChiDeviceClosures {
 
     ChiProducts<T>& blas_;
     gpu::Queue queue_;
-    ddla::vector<T> output_,left_,right_,tmp_;
+    ddla::vector<T> output_,left_,tmp_;
     BatchGemm<T> first_,second_;
-    std::vector<T> host_left_,host_right_;
+    std::vector<T> host_left_;
     std::vector<Output> outputs_;
-    std::vector<Product> jobs_;
-    std::size_t left_size_=0,right_size_=0,tmp_size_=0;
     bool pending_=false;
 
     void sync() {
         gpu::sync(queue_);
         pending_=false;
     }
-    void upload_operands() {
-        left_.resize(left_size_); right_.resize(right_size_);
-        pending_=true;
-        gpu::upload(left_size_,host_left_.data(),left_.data(),queue_);
-        gpu::upload(right_size_,host_right_.data(),right_.data(),queue_);
-    }
-    void clear_batch() {
-        jobs_.clear();
-        left_size_=right_size_=tmp_size_=0;
-    }
-    bool batch_full(std::size_t extra) const {
-        return !jobs_.empty() && (jobs_.size()==batch_limit ||
-               left_size_+right_size_+tmp_size_>scratch_limit-std::min(extra,scratch_limit));
-    }
-    void enqueue(Output& out,const T* a,const T* b,int m,int n,int k,bool direct) {
-        jobs_.push_back({&out,a,b,m,n,k,left_size_,right_size_,tmp_size_});
-        left_size_+=std::size_t(m)*k;
-        right_size_+=std::size_t(k)*n;
-        if (direct) tmp_size_+=std::size_t(m)*n;
-    }
-    void direct_batch(Cell period,const ChiTiles<T>& x) {
-        if (jobs_.empty()) return;
-        host_left_.resize(left_size_); host_right_.resize(right_size_);
-        ChiWorkerErrors errors;
-        #pragma omp parallel for schedule(static) if(jobs_.size()>1 && left_size_>65536)
-        for (std::size_t i=0;i<jobs_.size();++i) {
-            errors.run([&] {
-                auto& j=jobs_[i];
-                const auto& out=*j.out;
-                j.present=pack_chi_direct(*out.key,*out.a,*out.b,period,x,
-                                          host_left_.data()+j.left,true);
-                std::copy_n(j.b,std::size_t(j.k)*j.n,host_right_.data()+j.right);
-            });
-        }
-        errors.rethrow();
-        const auto live=std::count_if(jobs_.begin(),jobs_.end(),[](const auto& j){return j.present;});
-        if (live) {
-            tmp_.resize(tmp_size_);
-            upload_operands();
-            first_.prepare(live); second_.prepare(live,false,true);
-            for (const auto& j:jobs_) {
-                if (!j.present) continue;
-                auto& out=*j.out;
-                first_.add(j.m,j.n,j.k,left_.data()+j.left,right_.data()+j.right,tmp_.data()+j.tmp);
-                const auto inner=count({std::size_t(out.b->width),std::size_t(out.b->ao)});
-                auto* coefficient=blas_.right_coefficient(out.b->right.data(),std::size_t(out.b->aux)*inner);
-                second_.add(out.a->aux,out.b->aux,inner,tmp_.data()+j.tmp,coefficient,output_.data()+out.offset);
-                out.present=true;
-            }
-            first_.launch(); second_.launch(T(1));
-            sync();
-        }
-        clear_batch();
-    }
-    void crossed_batch() {
-        if (jobs_.empty()) return;
-        host_left_.resize(left_size_); host_right_.resize(right_size_);
-        for (const auto& j:jobs_) {
-            std::copy_n(j.a,std::size_t(j.m)*j.k,host_left_.data()+j.left);
-            std::copy_n(j.b,std::size_t(j.n)*j.k,host_right_.data()+j.right);
-        }
-        upload_operands();
-        first_.prepare(jobs_.size(),false,true);
-        for (const auto& j:jobs_) {
-            auto& out=*j.out;
-            first_.add(j.m,j.n,j.k,left_.data()+j.left,right_.data()+j.right,output_.data()+out.offset);
-            out.present=true;
-        }
-        first_.launch(T(1));
-        sync();
-        clear_batch();
-    }
 public:
     explicit ChiDeviceClosures(ChiProducts<T>& blas)
-        : blas_(blas),queue_(blas.queue()),output_(queue_),left_(queue_),right_(queue_),tmp_(queue_),
+        : blas_(blas),queue_(blas.queue()),output_(queue_),left_(queue_),tmp_(queue_),
           first_(queue_),second_(queue_) {}
     ~ChiDeviceClosures() {
         // Host operands and metadata must outlive pending copies on error.
@@ -555,29 +411,6 @@ public:
             ddla::DDLA_CHECK(ddla::ddlaMemset(queue_,output_.data(),0,gpu::bytes<T>(size)));
         }
         return true;
-    }
-    void add_sign(Cell period,const ChiTiles<T>& x,const ChiTiles<T>& y,const ChiTiles<T>& g) {
-        for (auto& out:outputs_) {
-            const auto direct=g.find(*out.key);
-            if (direct==g.end()) continue;
-            const int m=count({std::size_t(out.a->aux),std::size_t(out.b->width)});
-            const int n=out.b->ao,k=out.a->ao;
-            const auto words=std::size_t(m)*k+std::size_t(k)*n+std::size_t(m)*n;
-            if (batch_full(words)) direct_batch(period,x);
-            enqueue(out,nullptr,direct->second.ptr(),m,n,k,true);
-        }
-        direct_batch(period,x);
-        for (auto& out:outputs_) {
-            const auto& k=*out.key;
-            const auto a=x.find(k);
-            const auto b=y.find(key(k[1],k[0],displacement({},{},cell(k),period)));
-            if (a==x.end() || b==y.end()) continue;
-            const int m=out.a->aux,n=out.b->aux;
-            const int width=count({std::size_t(out.a->ao),std::size_t(out.b->ao)});
-            if (batch_full((std::size_t(m)+n)*width)) crossed_batch();
-            enqueue(out,a->second.ptr(),b->second.ptr(),m,n,width,false);
-        }
-        crossed_batch();
     }
 #if defined(GDLA_HAS_CHI0_KERNELS)
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,

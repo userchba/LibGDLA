@@ -239,9 +239,11 @@ public:
 #if DDLA_HAS_GPU
             std::unique_ptr<ChiDeviceClosures<T>> device_closures;
             verdict.run([&] {
-                if (blas_->uses_gpu() && period_!=Cell{1,1,1} && !local.empty()) {
+                if (blas_->uses_gpu() && !local.empty()) {
                     auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
-                    if (candidate->begin(local,cs)) device_closures=std::move(candidate);
+                    if (!candidate->begin(local,cs))
+                        throw std::runtime_error("Periodic chi0 GPU output exceeds device budget");
+                    device_closures=std::move(candidate);
                 }
             });
 #if defined(GDLA_HAS_CHI0_KERNELS)
@@ -260,20 +262,20 @@ public:
                 verdict.run([&] {
                     const auto& outer=swapped?neg:pos;
                     const auto& inner=swapped?pos:neg;
+                    if (blas_->uses_gpu()) {
 #if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
-                    if (device_closures && device_closures->add_resident_sign(
-                            cs,left,right,ao_,period_,inner,outer,translation_grid_ || local_y_,x_comm))
+                        if (!device_closures) return;
+                        if (!device_closures->add_resident_sign(
+                                cs,left,right,ao_,period_,inner,outer,translation_grid_ || local_y_,x_comm))
+                            throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
                         return;
+#else
+                        throw std::runtime_error("Periodic chi0 GPU requires device-resident kernels");
 #endif
+                    }
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
                     auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
-#if DDLA_HAS_GPU
-                    if (device_closures) {
-                        device_closures->add_sign(period_,x,y,outer);
-                        return;
-                    }
-#endif
-                    if (!blas_->uses_gpu() && local.size()>1) {
+                    if (local.size()>1) {
                         std::vector<Key> keys(local.begin(),local.end());
                         std::vector<RI::Tensor<T>*> outs(keys.size());
                         std::vector<char> was_fresh(keys.size(),0);
