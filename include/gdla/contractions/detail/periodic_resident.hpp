@@ -1,6 +1,7 @@
 // Persistent numerical inputs and owner-local outputs for periodic GPU CWCG.
 #pragma once
 #include "periodic_gpu.hpp"
+#include "periodic_ccl.hpp"
 #include <memory>
 
 namespace gdla::contractions::periodic_detail {
@@ -67,6 +68,7 @@ public:
     using Inputs=std::array<Arena*,3>;
 private:
     std::unique_ptr<Engine> engine_;
+    std::unique_ptr<PeriodicCCL,decltype(&destroy_periodic_ccl)> ccl_{nullptr,&destroy_periodic_ccl};
     MPI_Comm comm_;
     int rank_,ranks_;
     Cell period_;
@@ -157,15 +159,18 @@ private:
         auto queue=engine_->queue();
         ddla::vector<T> outgoing(queue);
         std::vector<unsigned long long> sizes,all_sizes;
-        std::vector<std::size_t> send_offsets,recv_offsets;
+        std::vector<std::size_t> send_offsets,recv_offsets,recv_sizes;
         verdict.run([&] {
             halo=arena();
             if (ranks_==1) return;
-            sizes.resize(ranks_); all_sizes.resize(std::size_t(ranks_)*ranks_);
+            sizes.resize(ranks_);
+            if (ccl_) recv_sizes.resize(ranks_);
+            else all_sizes.resize(std::size_t(ranks_)*ranks_);
             send_offsets.resize(ranks_); recv_offsets.resize(ranks_);
             for (const auto& [peer,keys]:route.recv) {
                 recv_offsets[peer]=halo->length;
                 for (const auto& k:keys) halo->add(k,shape(field(s),k,ao_,aux_),layouts);
+                if (ccl_) recv_sizes[peer]=halo->length-recv_offsets[peer];
             }
             halo->values.resize(halo->length);
             std::size_t total=0;
@@ -193,6 +198,27 @@ private:
         });
         verdict.agree();
         if (ranks_==1) return halo;
+        if (ccl_) {
+            std::vector<PeriodicCCLTransfer> sends,recvs;
+            verdict.run([&] {
+                sends.reserve(route.send.size());
+                for (const auto& [peer,keys]:route.send)
+                    if (sizes[peer]) sends.push_back({peer,outgoing.data()+send_offsets[peer],
+                                                     gpu::bytes<T>(sizes[peer])});
+                recvs.reserve(route.recv.size());
+                for (const auto& [peer,keys]:route.recv)
+                    if (recv_sizes[peer]) recvs.push_back({peer,halo->values.data()+recv_offsets[peer],
+                                                          gpu::bytes<T>(recv_sizes[peer])});
+            });
+            verdict.agree();
+            verdict.run([&] {
+                exchange_periodic_ccl(ccl_.get(),ddla::ddlaGetStream(queue),
+                                      sends.data(),sends.size(),recvs.data(),recvs.size());
+                gpu::sync(queue);
+            });
+            verdict.agree();
+            return halo;
+        }
         MPI_Allgather(sizes.data(),ranks_,MPI_UNSIGNED_LONG_LONG,
                       all_sizes.data(),ranks_,MPI_UNSIGNED_LONG_LONG,comm_);
         exchange_packets(all_sizes,send_offsets,recv_offsets,outgoing,*halo,verdict);
@@ -217,6 +243,11 @@ public:
     ResidentGW(std::unique_ptr<Engine> engine,MPI_Comm comm,int rank,int ranks,Cell period,
                const Basis& ao,const Basis& aux,std::size_t limit)
         :engine_(std::move(engine)),comm_(comm),rank_(rank),ranks_(ranks),period_(period),ao_(ao),aux_(aux),limit_(limit) {}
+
+    void initialize_transport() {
+        if (ddla::ddlaGetCommunication(engine_->queue())==ddla::DdlaCommunication::CCL)
+            ccl_.reset(create_periodic_ccl(comm_));
+    }
 
     std::unique_ptr<Arena> upload_input(Field f,const Store<T>& store) {
         auto input=arena();

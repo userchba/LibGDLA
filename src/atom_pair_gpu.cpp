@@ -30,6 +30,7 @@ namespace {
 void broadcast_panel(double *data, size_t words, int root, bool row);
 void exchange_panel(int peer, const double *send, double *recv, size_t words);
 const char *panel_transport_name();
+void abort_panel_unwind() noexcept;
 
 void check(gpu::Status status) {
     if (status != gpu::success)
@@ -48,9 +49,7 @@ template <class T> class Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
     ~Buffer() {
-#ifdef GDLA_HAS_PANEL_CCL
-        rccl_panels::Communicators::abort_if_unwinding();
-#endif
+        abort_panel_unwind();
         if (p_)
             (void)GPU_RUNTIME(Free)(p_);
     }
@@ -1327,40 +1326,75 @@ class DevicePanelScope {
 #ifdef GDLA_HAS_PANEL_CCL
     std::optional<rccl_panels::Communicators> transport_;
 #endif
-#ifdef GDLA_HAS_PANEL_MPI
-    static inline thread_local ddla::DdlaHandle_t mpi_queue_ = nullptr;
-    ddla::DdlaHandle_t previous_ = mpi_queue_;
-    std::shared_ptr<ddla::DdlaStream> mpi_;
-    bool mpi_reused_ = false;
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    static inline thread_local ddla::DdlaHandle_t queue_ = nullptr;
+    ddla::DdlaHandle_t previous_ = queue_;
+    std::shared_ptr<ddla::DdlaStream> ddla_;
+    bool reused_ = false;
+    static inline thread_local const DevicePanelScope *active_ccl_ = nullptr;
+    const DevicePanelScope *previous_ccl_ = active_ccl_;
+    const Grid &grid_;
+    int exceptions_ = std::uncaught_exceptions();
 
-    void connect_mpi(const Grid &grid, bool reuse) {
-        if (reuse) {
-            int hit = grid.device_mpi() != nullptr;
-            MPI_Allreduce(MPI_IN_PLACE, &hit, 1, MPI_INT, MPI_MIN, grid.comm());
-            if (hit) {
-                mpi_ = grid.device_mpi();
-                mpi_reused_ = true;
-                mpi_queue_ = mpi_.get();
-                return;
-            }
+    void activate_ddla() {
+        queue_ = ddla_.get();
+        if (ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL) active_ccl_ = this;
+    }
+
+    bool connect_ddla(const Grid &grid, ddla::DdlaCommunication mode) {
+        int hit = grid.device_transport() != nullptr;
+        MPI_Allreduce(MPI_IN_PLACE, &hit, 1, MPI_INT, MPI_MIN, grid.comm());
+        if (hit) {
+            ddla_ = grid.device_transport();
+            reused_ = true;
+            ddla::DDLA_CHECK(ddla::ddlaSetDevice(ddla_.get()));
+            activate_ddla();
+            return true;
         }
 
-        run_sweep(grid, "LibDDLA MPI panel setup", [&] {
+        run_sweep(grid, "LibDDLA panel setup", [&] {
             auto handle = ddla::DdlaHandle_t{};
             ddla::DDLA_CHECK(ddla::ddlaInit(handle, ddla::DdlaBackend::GPU));
-            mpi_.reset(handle, [](ddla::DdlaHandle_t queue) { ddla::ddlaDestroy(queue); });
+            ddla_.reset(handle, [mode](ddla::DdlaHandle_t queue) {
+                int finalized = 0;
+                if (mode==ddla::DdlaCommunication::CCL) MPI_Finalized(&finalized);
+                if (!finalized) ddla::ddlaDestroy(queue);
+            });
+            int available = ddla::ddlaCommunicationAvailable(handle,mode);
+            MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid.comm());
+            if (!available) {
+                ddla_.reset();
+                return;
+            }
+            // Bind the same device as the native Gamma kernels before CCL initialization.
             ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle, ddla::DdlaCommunication::MPI));
             ddla::DDLA_CHECK(ddla::ddlaSet(handle, grid.comm(), grid.nrows(), grid.ncols(), 'R'));
-            // Panel kernels and the native BLAS calls use the native default stream.
+#ifdef GDLA_HAS_PANEL_CCL
+            if (mode==ddla::DdlaCommunication::CCL) {
+                int device=-1;
+                check(GPU_RUNTIME(GetDevice)(&device));
+                if (!rccl_panels::distinct_devices(grid,device)) {
+                    ddla_.reset();
+                    return;
+                }
+                ddla::DDLA_CHECK(ddla::ddlaSetCommunication(handle,mode));
+            }
+#endif
             ddla::DDLA_CHECK(ddla::ddlaSetStream(handle, nullptr));
         });
-        if (reuse) grid.device_mpi() = mpi_;
-        mpi_queue_ = mpi_.get();
+        if (!ddla_) return false;
+        grid.device_transport() = ddla_;
+        activate_ddla();
+        return true;
     }
 #endif
 
 public:
-    explicit DevicePanelScope(const Grid &grid, [[maybe_unused]] bool reuse = true) {
+    explicit DevicePanelScope(const Grid &grid)
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        : grid_(grid)
+#endif
+    {
         if (grid.size() == 1) return;
 #ifdef GDLA_HAS_PANEL_MPI
 #ifdef GDLA_HAS_PANEL_CCL
@@ -1370,19 +1404,17 @@ public:
             use_mpi = !transport || std::string_view(transport) != "ccl";
         }
         MPI_Bcast(&use_mpi, 1, MPI_INT, 0, grid.comm());
-        if (use_mpi) {
-            connect_mpi(grid, reuse);
-            return;
-        }
+        if (use_mpi && connect_ddla(grid,ddla::DdlaCommunication::MPI)) return;
 #else
-        connect_mpi(grid, reuse);
-        return;
+        if (connect_ddla(grid,ddla::DdlaCommunication::MPI)) return;
 #endif
 #endif
 #ifdef GDLA_HAS_PANEL_CCL
-        using Lifetime = rccl_panels::Communicators::Lifetime;
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        if (connect_ddla(grid,ddla::DdlaCommunication::CCL)) return;
+#endif
         run_sweep(grid, "GPU panel transport setup", [&] {
-            transport_.emplace(grid, true, reuse ? Lifetime::Grid : Lifetime::Call);
+            transport_.emplace(grid, true, rccl_panels::Communicators::Lifetime::Grid);
         });
         if (rccl_panels::Communicators::active()) return;
 #endif
@@ -1391,14 +1423,23 @@ public:
     }
 
     ~DevicePanelScope() {
-#ifdef GDLA_HAS_PANEL_MPI
-        mpi_queue_ = previous_;
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        abort_if_unwinding();
+        queue_ = previous_;
+        active_ccl_ = previous_ccl_;
+#endif
+    }
+
+    static void abort_if_unwinding() noexcept {
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        if (active_ccl_ && std::uncaught_exceptions() > active_ccl_->exceptions_)
+            MPI_Abort(active_ccl_->grid_.comm(),74);
 #endif
     }
 
     bool reused() const {
-#ifdef GDLA_HAS_PANEL_MPI
-        if (mpi_) return mpi_reused_;
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        if (ddla_) return reused_;
 #endif
 #ifdef GDLA_HAS_PANEL_CCL
         return transport_ && transport_->reused();
@@ -1408,22 +1449,29 @@ public:
     }
 
     bool uses_mpi() const {
-#ifdef GDLA_HAS_PANEL_MPI
-        return mpi_ != nullptr;
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+        return ddla_ && ddla::ddlaGetCommunication(ddla_.get())==ddla::DdlaCommunication::MPI;
 #else
         return false;
 #endif
     }
 
-#ifdef GDLA_HAS_PANEL_MPI
-    static ddla::DdlaHandle_t mpi_queue() { return mpi_queue_; }
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    static ddla::DdlaHandle_t queue() { return queue_; }
 #endif
 };
 
+void abort_panel_unwind() noexcept {
+    DevicePanelScope::abort_if_unwinding();
+#ifdef GDLA_HAS_PANEL_CCL
+    rccl_panels::Communicators::abort_if_unwinding();
+#endif
+}
+
 void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t words,
                      [[maybe_unused]] int root, [[maybe_unused]] bool row) {
-#ifdef GDLA_HAS_PANEL_MPI
-    if (auto queue = DevicePanelScope::mpi_queue()) {
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
         const auto scope = row ? ddla::DdlaCommScope::Row : ddla::DdlaCommScope::Col;
         ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue, scope, data, words * sizeof(double), root));
         return;
@@ -1440,8 +1488,8 @@ void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t word
 
 void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *send,
                     [[maybe_unused]] double *recv, [[maybe_unused]] size_t words) {
-#ifdef GDLA_HAS_PANEL_MPI
-    if (auto queue = DevicePanelScope::mpi_queue()) {
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
         ddla::DDLA_CHECK(ddla::ddlaExchange(queue, ddla::DdlaCommScope::Grid, send, recv,
                                             words * sizeof(double), peer));
         return;
@@ -1457,8 +1505,10 @@ void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *se
 }
 
 const char *panel_transport_name() {
-#ifdef GDLA_HAS_PANEL_MPI
-    if (DevicePanelScope::mpi_queue()) return "MPI";
+#ifdef GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
+        if (ddla::ddlaGetCommunication(queue)==ddla::DdlaCommunication::MPI) return "MPI";
+    }
 #endif
 #ifdef GDLA_HAS_PANEL_CCL
     return rccl_panels::transport_name;
@@ -1545,6 +1595,12 @@ DenseFixedCache dense_coefficients(const Grid &grid, const Map &c, const DenseFi
 }
 } // namespace
 
+void initialize_device_panels([[maybe_unused]] const Grid &grid) {
+#if defined(GDLA_HAS_PANEL_MPI) || defined(GDLA_HAS_PANEL_CCL)
+    DevicePanelScope panels(grid);
+#endif
+}
+
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma) {
     detail::check_basis(grid, ao, aux);
@@ -1629,7 +1685,7 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
     int reuse_setup = 0;
     if (grid.rank() == 0) reuse_setup = !experiment_flag("GDLA_MPI_DENSE_REINIT");
     MPI_Bcast(&reuse_setup,1,MPI_INT,0,grid.comm());
-    DevicePanelScope transports(grid, reuse_setup != 0);
+    DevicePanelScope transports(grid);
     run_sweep(grid,"distributed dense signed pair",[&] {
         const int width = mpi_dense_width(grid);
         // The C256, 2x2, J=32 geometry was benchmarked on gfx906.

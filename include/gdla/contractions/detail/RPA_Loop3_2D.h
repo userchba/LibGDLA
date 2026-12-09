@@ -53,6 +53,9 @@ public:
         if (gpu_requested_) {
             const Loop3::Dims dims{aux_, ao_, ao_};
             gpu_solver_ = std::make_shared<GPUSolver>(grid_, dims, edge_);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            Pair2D::initialize_device_panels(*grid_);
+#endif
         }
     }
     void free_Cs(const std::string& suffix = "") {

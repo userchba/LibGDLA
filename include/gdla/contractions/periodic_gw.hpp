@@ -129,6 +129,7 @@ public:
                 std::make_unique<PeriodicDevice<T>>(context),next->value,rank,ranks,period,ao_,aux_,panel_terms);
         });
         verdict.agree();
+        if (next_resident) next_resident->initialize_transport();
 #else
         if (gpu_requested_) throw std::invalid_argument("Periodic GPU contractions require a GPU-enabled LibDDLA");
 #endif
@@ -244,17 +245,20 @@ private:
             close_plan(Stage::Close22,left); close_plan(Stage::Close21,left);
             close_plan(Stage::Close12,right); close_plan(Stage::Close11,h);
             if (outputs.empty()) return;
+            auto place_stage=[&](const auto& keys,Field kind) {
+                return place_3d(keys,ranks_,[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));});
+            };
             auto assign_needed=[&](Directory& tmp,Field kind) {
                 std::vector<Key> needed;
                 for (const auto& [k,used] : tmp) if (used==0) needed.push_back(k);
-                tmp=place(needed,ranks_,[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));});
+                tmp=place_stage(needed,kind);
             };
             assign_needed(left,X); assign_needed(right,X); assign_needed(h,H);
             // Pair11 reorders (p,i,v), whose size can exceed either input tile.
             walk(Stage::Pair11,empty,[&](const Term& t){
                 if (h.count(t.out)) count({ao_.at(t.input[0][0]),ao_.at(t.input[0][1]),aux_.at(t.input[1][1])});
             });
-            sigma.owner=place(outputs,ranks_,[&](const Key& k){return sizeof(T)*count(shape(G,k,ao_,aux_));});
+            sigma.owner=place_stage(outputs,G);
         });
         verdict.agree();
         // The directories are replicated, so every rank takes the same branch.
@@ -357,10 +361,11 @@ private:
         using Ref=std::pair<Field,Key>;
         std::map<Ref,std::set<int>> targets;
         std::map<Ref,Tile> received;
+        std::map<int,std::vector<T>> send_bufs,recv_bufs;
+        std::map<int,std::vector<std::pair<Ref,int>>> recv_items;
         std::vector<MPI_Request> requests;
         const auto ops=operands(stage);
-        // Every rank traverses identical refs and destinations. Receive
-        // buffers exist on every rank before any message is posted.
+        // Coalesce point-to-point tiles per peer in deterministic Ref order.
         verdict.run([&] {
             for (const Term& t : batch) {
                 int target=result.owner.at(t.out);
@@ -369,41 +374,94 @@ private:
                     if (data[ref.first]->owner.at(ref.second)!=target) targets[ref].insert(target);
                 }
             }
-            std::size_t messages=0;
             for (const auto& [ref,destinations] : targets) {
-                if (rank_==data[ref.first]->owner.at(ref.second)) messages+=destinations.size();
-                else if (destinations.count(rank_)) {
-                    received.try_emplace(ref,shape(ref.first,ref.second,ao_,aux_));
-                    ++messages;
+                auto [f,k]=ref;
+                const int from=data[f]->owner.at(k);
+                if (rank_==from) {
+                    const Tile& tile=data[f]->local.at(k);
+                    const int n=count(tile.shape);
+                    for (int to : destinations) {
+                        auto& buf=send_bufs[to];
+                        const auto off=buf.size();
+                        buf.resize(off+static_cast<std::size_t>(n));
+                        std::copy_n(tile.ptr(),n,buf.data()+off);
+                    }
+                } else if (destinations.count(rank_)) {
+                    recv_items[from].emplace_back(ref,count(shape(f,k,ao_,aux_)));
                 }
             }
+            std::size_t messages=0;
+            auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+            for (const auto& [peer,items] : recv_items) {
+                std::size_t tot=0;
+                for (const auto& [ref,n] : items) tot+=static_cast<std::size_t>(n);
+                recv_bufs[peer].resize(tot);
+                messages+=chunks(tot);
+            }
+            for (const auto& [peer,buf] : send_bufs) messages+=chunks(buf.size());
             requests.reserve(messages);
         });
         verdict.agree();
-        // MPI preserves message order for each peer pair on this solver's private communicator.
-        for (const auto& [ref,destinations] : targets) {
-            auto [f,k]=ref;
-            const int from=data[f]->owner.at(k);
-            if (rank_==from) {
-                const Tile& tile=data[f]->local.at(k);
-                for (int to : destinations)
-                    MPI_Isend(tile.ptr(),count(tile.shape),datatype<T>(),to,1,comm_->value,&requests.emplace_back());
-            } else if (destinations.count(rank_)) {
-                Tile& tile=received.at(ref);
-                MPI_Irecv(tile.ptr(),count(tile.shape),datatype<T>(),from,1,comm_->value,&requests.emplace_back());
+        auto post=[&](T* ptr,std::size_t n,int peer,bool recv) {
+            while (n) {
+                const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
+                auto& req=requests.emplace_back();
+                if (recv) MPI_Irecv(ptr,c,datatype<T>(),peer,1,comm_->value,&req);
+                else MPI_Isend(ptr,c,datatype<T>(),peer,1,comm_->value,&req);
+                ptr+=c; n-=static_cast<std::size_t>(c);
             }
+        };
+        for (auto& [peer,buf] : recv_bufs) post(buf.data(),buf.size(),peer,true);
+        for (auto& [peer,buf] : send_bufs) post(buf.data(),buf.size(),peer,false);
+        for (std::size_t i=0; i<requests.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(requests.size()-i,INT_MAX));
+            MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
+            i+=static_cast<std::size_t>(n);
         }
-        if (!requests.empty()) MPI_Waitall(int(requests.size()),requests.data(),MPI_STATUSES_IGNORE);
         verdict.run([&] {
+            for (const auto& [peer,items] : recv_items) {
+                const auto& buf=recv_bufs.at(peer);
+                std::size_t off=0;
+                for (const auto& [ref,n] : items) {
+                    Tile tile(shape(ref.first,ref.second,ao_,aux_));
+                    std::copy_n(buf.data()+off,n,tile.ptr());
+                    received.emplace(ref,std::move(tile));
+                    off+=static_cast<std::size_t>(n);
+                }
+            }
             auto get=[&](Field f,const Key& k)->const Tile& {
                 return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});
             };
-            ProductScratch<T> scratch;
-            for (const Term& t : batch) if (result.owner.at(t.out)==rank_) {
-                auto& target=result.local.try_emplace(t.out,shape(kind,t.out,ao_,aux_)).first->second;
-                const Tile* third=ops.count==3 ? &get(ops.field[2],t.input[2]) : nullptr;
-                product(scratch,stage,t.input[1],get(ops.field[0],t.input[0]),get(ops.field[1],t.input[1]),third,target);
+            std::map<Key,std::vector<const Term*>> groups;
+            for (const Term& t : batch) if (result.owner.at(t.out)==rank_) groups[t.out].push_back(&t);
+            std::vector<std::pair<Tile*,std::vector<const Term*>>> tasks;
+            tasks.reserve(groups.size());
+            for (auto& [k,terms] : groups) {
+                auto& target=result.local.try_emplace(k,shape(kind,k,ao_,aux_)).first->second;
+                tasks.emplace_back(&target,std::move(terms));
             }
+            std::exception_ptr worker_error;
+            #pragma omp parallel if(tasks.size()>1)
+            {
+                ProductScratch<T> scratch;
+                #pragma omp for schedule(dynamic)
+                for (std::size_t ti=0; ti<tasks.size(); ++ti) {
+                    try {
+                        auto& [target,terms]=tasks[ti];
+                        for (const Term* t : terms) {
+                            const Tile* third=ops.count==3 ? &get(ops.field[2],t->input[2]) : nullptr;
+                            product(scratch,stage,t->input[1],get(ops.field[0],t->input[0]),
+                                    get(ops.field[1],t->input[1]),third,*target);
+                        }
+                    } catch (...) {
+                        #pragma omp critical(gdla_periodic_gw_cpu_failure)
+                        {
+                            if (!worker_error) worker_error=std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (worker_error) std::rethrow_exception(worker_error);
         });
     }
 };

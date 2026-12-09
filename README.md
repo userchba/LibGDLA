@@ -116,7 +116,10 @@ MPI runtime, enable `-DGDLA_ENABLE_GPU_AWARE_MPI=ON` and link a LibDDLA build
 that provides `ddlaBroadcast` and `ddlaExchange`. When both transports are
 built, LibDDLA MPI is the default. Set `GDLA_GAMMA_GPU_TRANSPORT=ccl` to select
 the collective library. MPI panel offsets are host metadata. Numerical
-buffers are device-resident with either transport.
+buffers are device-resident with either transport. Each GPU grid retains
+its panel transport across contractions. With the public buffer APIs and a
+CCL-enabled LibDDLA build, RCCL/NCCL uses the same LibDDLA interface as MPI.
+Release distributed GPU solvers before `MPI_Finalize`.
 Single-rank calls gather their panels locally on the device.
 
 ### Paired real Γ CWCG on multiple GPUs
@@ -181,7 +184,11 @@ On GPU, the output owner batches equal shapes with `gemmBatched` and mixed shape
 
 #### Periodic GPU device residency
 
-Call `gw.use_gpu()` on every rank before `set_parallel`. Both CUDA and HIP use device-resident contraction storage. Multi-rank GPU execution requires a LibDDLA build using CCL (NCCL or RCCL). MPI carries routing metadata, while LibDDLA transfers numerical packets between devices. The former staging opt-out is rejected.
+Call `gw.use_gpu()` on every rank before `set_parallel`. Both CUDA and HIP use device-resident contraction storage. Multi-rank GPU execution requires a LibDDLA build using CCL (NCCL or RCCL).
+MPI carries routing metadata. When the LibGDLA RCCL/NCCL option is enabled,
+the solver initializes a sparse halo communicator once and exchanges only
+the packed blocks each peer needs. Otherwise it uses LibDDLA's device
+packet exchange. The former staging opt-out is rejected.
 
 The host setters fold and screen the input, then upload each owned field once. C is packed in three layouts for the four GW attachments. The solver releases the host numerical copy after upload and keeps the owned inputs, requested remote blocks, pair intermediates and accumulating Sigma on the device. Replacing or freeing a field invalidates its cached remote blocks. A change in the screened key directories rebuilds the routing plan. Each output block still has one owner. `local_input_bytes()` counts logical owned input payload and excludes the extra layouts, remote blocks and scratch.
 

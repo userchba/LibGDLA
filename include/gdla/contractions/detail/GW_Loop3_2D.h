@@ -99,6 +99,7 @@ public:
         if (gpu_requested_) {
             if (!selected_) Pair2D::detail::check_basis(*grid_, ao_, aux_);
             block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
+            Pair2D::initialize_device_panels(*grid_);
             if (!selected_ && grid_->size() > 1) {
                 int enabled = 0;
                 if (grid_->rank() == 0) {
