@@ -182,6 +182,12 @@ void run(bool gpu, int rank, int ranks) {
         compare(raw_exchange(gw, exx_names), legacy_gw.Sigmas, rank, ranks);
         chi.cal_chi0s(chi_names);
         compare(chi.chi0s, legacy_chi.chi0s, rank, ranks);
+        if (!gpu) {
+            const auto dispatch = chi.chi0_dispatch();
+            if (std::string_view(dispatch.layout) != (edge ? "block-cyclic" : "atom-pair") ||
+                std::string_view(dispatch.transport) != (ranks > 1 ? "host-mpi" : "none"))
+                throw std::runtime_error("Incorrect CPU Gamma chi0 dispatch");
+        }
         if (!rank) std::cout << '\n';
     }
     if (!gpu) {
@@ -252,8 +258,13 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
     setenv("GDLA_CHI0_TRIANGLE", "1", 1);
     setenv("GDLA_CHI0_J_GROUP", tiled ? "1" : "4", 1);
     auto compare_chi = [&] {
-        const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn);
-        int valid = ref.size() == got.size();
+        Chi0Dispatch dispatch;
+        const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn, &dispatch);
+        const std::string_view transport(dispatch.transport);
+        const bool valid_transport = grid.size() == 1 ? transport == "none" :
+            transport == "gpu-aware-mpi" || transport == "RCCL" || transport == "NCCL";
+        int valid = ref.size() == got.size() && valid_transport &&
+            std::string_view(dispatch.layout) == (tiled ? "atom-pair-tiled" : "dense-half-products");
         double error = 0;
         for (const auto &[key, value] : ref) {
             auto found = got.find(key);
@@ -274,6 +285,11 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
         if (!valid || error > 1e-11) throw std::runtime_error("Gamma chi0 cache or triangle regression");
     };
     compare_chi(); // symmetric signed G, cold cache
+    if (tiled) {
+        setenv("GDLA_DENSE_CHI0", "3", 1);
+        compare_chi(); // unequal bases reject dense half products
+        setenv("GDLA_DENSE_CHI0", "0", 1);
+    }
     compare_chi(); // same inputs, warm cache
     if (!tiled) {
         // A diagonal G makes X inherit the holes in C. Different output

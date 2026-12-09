@@ -174,7 +174,7 @@ public:
     }
 
     // Reuse C * G for the direct and crossed terms of each signed pass.
-    Map chi0(const Map& c, const Map& positive, const Map& negative) {
+    Map chi0(const Map& c, const Map& positive, const Map& negative, Chi0Dispatch* dispatch = nullptr) {
         if (left != right || left[1] != left[2])
             throw std::invalid_argument("chi0 requires a common orbital basis");
         const auto& ao = left[1];
@@ -186,6 +186,7 @@ public:
 #if DDLA_HAS_GPU
         if (products.gpu()) {
 #if GDLA_HAS_ATOM_PAIR_KERNELS
+            if (dispatch) return Pair2D::chi0_atom_device(grid, ao, aux, c, positive, negative, *dispatch);
             return Pair2D::chi0_atom_device(grid, ao, aux, c, positive, negative);
 #else
             throw std::invalid_argument("Gamma GPU chi0 requires LibGDLA native atom-pair kernels");
@@ -204,6 +205,8 @@ public:
         };
         accumulate(positive, negative);
         accumulate(negative, positive);
+        if (dispatch)
+            *dispatch = {layout ? "block-cyclic" : "atom-pair", grid.size() > 1 ? "host-mpi" : "none"};
         return Pair2D::detail::release(grid, sums);
     }
 

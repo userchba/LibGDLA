@@ -46,7 +46,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false,
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
     PeriodicPolarizability<T> solver(ao,aux);
     solver.use_gpu(gpu);
-    if (translation_grid) solver.use_translation_grid(true,share_x);
+    solver.use_translation_grid(translation_grid,share_x);
     if (local_y) solver.use_local_crossed_half();
     solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     solver.set_Cs(field(0),.15,"c"); solver.set_Gs_pos(field(1),.15,"w"); solver.set_Gs_neg(field(2),.15,"g");
@@ -64,6 +64,16 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false,
     }
     double error=0;
     int bad=0;
+    const auto dispatch=solver.chi0_dispatch();
+    if (share_x && ranks>1) {
+        const std::string_view transport(dispatch.transport);
+        if (std::string_view(dispatch.layout)!="shared-x" ||
+            (transport!="ccl" && transport!="gpu-aware-mpi")) bad=1;
+    } else {
+        const char* layout=translation_grid ? "translation-grid" : gpu && local_y ? "local-y" : "atom-pair";
+        if (std::string_view(dispatch.layout)!=layout ||
+            std::string_view(dispatch.transport)!=(ranks>1 ? "host-mpi" : "none")) bad=1;
+    }
     for (auto [a,p] : aux) for (auto [b,q] : aux)
         for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
             for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
@@ -104,11 +114,12 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool translation_grid=false,
     }
     solver.set_Gs_neg({},0,"g");
     solver.cal_chi0s({"c","w","g"});
-    if (!solver.chi0s.empty()) bad=1;
+    if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none") bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"LibRI chi0 reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]
                         <<" scalar_bytes="<<sizeof(T)<<" translation_grid="<<translation_grid
                         <<" local_y="<<local_y<<" shared_x="<<share_x
+                        <<" layout="<<dispatch.layout<<" transport="<<dispatch.transport
                         <<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }

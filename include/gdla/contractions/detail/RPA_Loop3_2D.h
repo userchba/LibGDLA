@@ -12,6 +12,7 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     using Base=Pair2D::AtomPairInputs;
     int edge_=0;
     bool gpu_requested_ = false;
+    Chi0Dispatch chi0_dispatch_;
 
     struct GPUSolver {
         GPUSolver(std::shared_ptr<const Pair2D_Grid> owner_grid,
@@ -25,6 +26,7 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
 
 public:
     Native chi0s;
+    Chi0Dispatch chi0_dispatch() const noexcept { return chi0_dispatch_; }
     void set_Gs_pos(const Native& input, double threshold, const std::string& suffix = "") {
         store("Gs_pos_", suffix, input, threshold, 2);
     }
@@ -48,6 +50,7 @@ public:
         const int mode = gpu_requested_ && !gamma ? -1 : edge_;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
         gpu_solver_.reset();
+        chi0_dispatch_ = {};
         Base::set_parallel(comm, positions, lattice, period);
         Pair2D::detail::check_basis(*grid_,ao_,aux_);
         if (gpu_requested_) {
@@ -72,12 +75,13 @@ public:
         if (!present)
             throw std::invalid_argument("Missing C or signed G for Loop3 chi0");
         if (gpu_solver_ && gpu_solver_->grid == grid_) {
-            chi0s = native_output(gpu_solver_->contractions.chi0(c->second, positive->second, negative->second));
+            chi0s = native_output(gpu_solver_->contractions.chi0(
+                c->second, positive->second, negative->second, &chi0_dispatch_));
             return;
         }
         const Loop3::Dims dims{aux_, ao_, ao_};
         Loop3::Contractions solver(*grid_, dims, dims, edge_, gpu_requested_);
-        chi0s = native_output(solver.chi0(c->second, positive->second, negative->second));
+        chi0s = native_output(solver.chi0(c->second, positive->second, negative->second, &chi0_dispatch_));
     }
 };
 }

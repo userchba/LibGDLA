@@ -2060,11 +2060,22 @@ void release_chi0_coefficients(const Grid &grid) {
 
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
                      const Map &minus) {
+    Chi0Dispatch dispatch;
+    return chi0_atom_device(grid, ao, aux, c, plus, minus, dispatch);
+}
+
+Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &plus,
+                     const Map &minus, Chi0Dispatch &dispatch) {
     DevicePanelScope collectives(grid);
+    const char *transport = grid.size() == 1 ? "none" :
+                            collectives.uses_mpi() ? "gpu-aware-mpi" : panel_transport_name();
     return run_sweep(grid, "atom pair chi0", [&] {
         bool triangle = false;
-        if (const auto plan = dense_chi0_plan(grid, ao, aux, triangle))
-            return chi0_dense(grid, ao, aux, *plan, c, plus, minus);
+        if (const auto plan = dense_chi0_plan(grid, ao, aux, triangle)) {
+            auto result = chi0_dense(grid, ao, aux, *plan, c, plus, minus);
+            dispatch = {"dense-half-products", transport};
+            return result;
+        }
         const bool upper_only = triangle &&
             chi0_symmetric_g(grid, ao, plus, minus, chi0_coefficient_norm(grid, ao, aux, c));
         if (grid.rank() == 0 && experiment_flag("GDLA_DENSE_CHI0_AUDIT"))
@@ -2089,6 +2100,7 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
         auto blocks = sum.download();
         auto result = detail::release(grid, blocks);
         if (upper_only) complete_chi0_triangle(grid, result);
+        dispatch = {"atom-pair-tiled", transport};
         return result;
     });
 }

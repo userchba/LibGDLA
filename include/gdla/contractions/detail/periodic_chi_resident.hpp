@@ -214,6 +214,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue_,ddla::DdlaCommScope::Grid,
                         x.data()+offset,gpu::bytes<T>(count),producer));
             }
+            shared_x_transport_="ccl";
             return;
         }
 #endif
@@ -231,6 +232,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             exchanged=exchanged && status==MPI_SUCCESS;
         }
         require(shared_x,exchanged,"Periodic chi0 X exchange failed");
+        shared_x_transport_="gpu-aware-mpi";
     };
     const auto missing=std::numeric_limits<std::size_t>::max();
     auto upload_direct=[&] {

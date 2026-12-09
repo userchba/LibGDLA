@@ -1,6 +1,7 @@
 // Adapted from LibRI. See licenses/LibRI-NOTICE.md.
 #pragma once
 #include "Pair2D_Contraction.h"
+#include "chi0_dispatch.hpp"
 #include <ddla/ddla.h>
 #include <array>
 #include <memory>
@@ -9,6 +10,8 @@ namespace gdla::contractions::detail::Pair2D {
 void initialize_device_panels(const Grid &grid);
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &positive,
                      const Map &negative);
+Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &positive,
+                     const Map &negative, Chi0Dispatch &dispatch);
 void release_chi0_coefficients(const Grid &grid);
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma);

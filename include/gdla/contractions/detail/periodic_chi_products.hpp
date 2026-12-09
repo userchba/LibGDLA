@@ -390,6 +390,7 @@ class ChiDeviceClosures {
     BatchGemm<T> first_,second_;
     std::vector<T> host_left_;
     std::vector<Output> outputs_;
+    const char* shared_x_transport_=nullptr;
     bool pending_=false;
 
     void sync() {
@@ -400,6 +401,7 @@ public:
     explicit ChiDeviceClosures(ChiProducts<T>& blas)
         : blas_(blas),queue_(blas.queue()),output_(queue_),left_(queue_),tmp_(queue_),
           first_(queue_),second_(queue_) {}
+    const char* shared_x_transport() const noexcept { return shared_x_transport_; }
     ~ChiDeviceClosures() {
         // Host operands and metadata must outlive pending copies on error.
         if (pending_) (void)ddla::ddlaSynchronize(queue_);

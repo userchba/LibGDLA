@@ -2,6 +2,7 @@
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/periodic_chi_resident.hpp"
+#include "detail/chi0_dispatch.hpp"
 #include <cstdlib>
 #include <string_view>
 
@@ -17,6 +18,7 @@ public:
     using Native=periodic_detail::Native<T>;
     using Position=std::array<double,3>;
     Native chi0s;
+    Chi0Dispatch chi0_dispatch() const noexcept { return chi0_dispatch_; }
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
     void use_gpu(bool enabled=true) {
         if (comm_) throw std::logic_error("Select the periodic chi0 backend before set_parallel");
@@ -91,6 +93,7 @@ public:
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        chi0_dispatch_={};
         clear_site_cache();
     }
     void set_symmetry(bool active,const std::map<std::pair<int,int>,std::set<Cell>>&) {
@@ -120,6 +123,7 @@ public:
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);
         Native result;
+        chi0_dispatch_={};
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             chi0s.swap(result);
             return;
@@ -228,6 +232,8 @@ public:
             const auto& cs=cached_sites_;
             const auto& left=left_all[rank_];
             const auto& right=right_all[rank_];
+            const bool has_outputs=std::any_of(left_all.begin(),left_all.end(),
+                                              [](const auto& atoms){return !atoms.empty();});
             MPI_Comm x_comm=MPI_COMM_NULL;
 #if DDLA_HAS_GPU
             std::unique_ptr<ChiDeviceClosures<T>> device_closures;
@@ -307,6 +313,14 @@ public:
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
             });
             verdict.agree();
+            if (has_outputs)
+                chi0_dispatch_={translation_grid_ ? "translation-grid" : gpu_ && local_y_ ? "local-y" : "atom-pair",
+                                ranks_>1 ? "host-mpi" : "none"};
+#if DDLA_HAS_GPU
+            if (device_closures)
+                if (const char* transport=device_closures->shared_x_transport())
+                    chi0_dispatch_={"shared-x",transport};
+#endif
         } catch (...) {
             clear_site_cache();
             throw;
@@ -314,6 +328,7 @@ public:
         chi0s.swap(result);
     }
 private:
+    Chi0Dispatch chi0_dispatch_;
     void clear_site_cache() {
         cached_sites_.clear();
         cached_c_atoms_.clear();
