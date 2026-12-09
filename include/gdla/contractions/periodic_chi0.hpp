@@ -2,8 +2,11 @@
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/periodic_chi_resident.hpp"
+#include <gdla/gdla_config.h>
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
+#include <type_traits>
 
 namespace gdla::contractions {
 template<class T=double> class PeriodicPolarizability {
@@ -16,18 +19,33 @@ public:
     using Cell=periodic_detail::Cell;
     using Native=periodic_detail::Native<T>;
     using Position=std::array<double,3>;
+    // The route the last cal_chi0s took on this rank.
+    struct Dispatch {
+        bool translation_grid=false;
+        bool shared_x=false;            // X exchanged between ranks.
+        bool transpose_symmetry=false;  // Mirror pairs share one contraction.
+        bool conjugate=false;           // Mirrors are conjugate transposes.
+        std::size_t mirrored=0;         // Local blocks returned as a mirror.
+    };
     Native chi0s;
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
     void use_gpu(bool enabled=true) {
         if (comm_) throw std::logic_error("Select the periodic chi0 backend before set_parallel");
         gpu_=enabled;
     }
-    // Spread translations of each atom pair across the communicator.
-    // GPU shared-X uses the LibDDLA communication handle created in set_parallel.
-    void use_translation_grid(bool enabled=true,bool share_x_with_gpu_mpi=false) {
+    // Spread translations of each atom pair across the communicator. With
+    // share_x every rank computes part of the half product X and the ranks
+    // exchange it: through host MPI on the CPU, and on the GPU through the
+    // LibDDLA communication handle created in set_parallel.
+    // Without an explicit layout, CPU runs use the translation grid with X
+    // shared through host MPI. GPU runs do the same when the build has a device
+    // transport for X (GDLA_HAS_SHARED_X) and otherwise use the atom-pair layout.
+    // LIBGDLA_PERIODIC_CHI0_LAYOUT=atom-pair, local-y or shared-x replaces that
+    // default on either backend.
+    void use_translation_grid(bool enabled=true,bool share_x=false) {
         if (comm_) throw std::logic_error("Select the periodic chi0 grid before set_parallel");
         translation_grid_=enabled;
-        shared_x_=enabled && share_x_with_gpu_mpi;
+        shared_x_=enabled && share_x;
         layout_explicit_=true;
     }
     void use_local_crossed_half(bool enabled=true) {
@@ -35,22 +53,56 @@ public:
         local_y_=enabled;
         layout_explicit_=true;
     }
+    // The mirror symmetries are off unless the caller enables one; the solver
+    // does not check the relation against the inputs.
+    // LIBGDLA_PERIODIC_CHI0_SYMMETRY=off, transpose or hermitian applies when
+    // the caller has not chosen.
+    //
+    // Both Green functions must satisfy G_IJ(R) = G_JI(-R)^T, as real
+    // time-reversal-symmetric inputs do. Then chi_AB(R) = chi_BA(-R)^T, so
+    // one block of each mirror pair is contracted and the other transposed.
+    void use_transpose_symmetry(bool enabled=true) {
+        if (comm_) throw std::logic_error("Select periodic chi0 transpose symmetry before set_parallel");
+        symmetry_=enabled ? Mirror::transpose : Mirror::off;
+    }
+    // Both Green functions must satisfy G_IJ(R) = G_JI(-R)^H, as Hermitian
+    // G(k) does, and every C must be real. Then chi_AB(R) = chi_BA(-R)^H.
+    // For real T this is the transpose symmetry.
+    void use_hermitian_symmetry(bool enabled=true) {
+        if (comm_) throw std::logic_error("Select periodic chi0 Hermitian symmetry before set_parallel");
+        symmetry_=enabled ? Mirror::hermitian : Mirror::off;
+    }
+    const Dispatch& last_dispatch() const { return dispatch_; }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
         bool ok=!ao_.empty() && ao_.size()==aux_.size() && atoms.size()==ao_.size() && ao_.size()<=INT_MAX/3;
         bool translation_grid=layout_explicit_ && translation_grid_;
         bool shared_x=layout_explicit_ && shared_x_;
         bool local_y=layout_explicit_ && local_y_;
-        if (gpu_ && !layout_explicit_) {
-            // The shared-x route exchanges device buffers through LibDDLA.
-            if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_LAYOUT")) {
+        if (!layout_explicit_) {
+            // The CPU exchanges X through host MPI. The GPU exchanges device
+            // buffers, so shared X is its default only when the build has a
+            // device transport for X.
+            const char* fallback=!gpu_ || GDLA_HAS_SHARED_X ? "shared-x" : "atom-pair";
+            const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_LAYOUT");
+            const std::string_view value(mode ? mode : fallback);
+            ok=ok && (value=="atom-pair" || value=="local-y" || value=="shared-x");
+            shared_x=value=="shared-x";
+            translation_grid=shared_x;
+            local_y=value=="local-y";
+        }
+        Mirror mirror=symmetry_;
+        if (mirror==Mirror::unset) {
+            mirror=Mirror::off;
+            if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_SYMMETRY")) {
                 const std::string_view value(mode);
-                ok=ok && (value=="atom-pair" || value=="local-y" || value=="shared-x");
-                shared_x=value=="shared-x";
-                translation_grid=shared_x;
-                local_y=value=="local-y";
+                ok=ok && (value=="off" || value=="transpose" || value=="hermitian");
+                mirror=value=="transpose" ? Mirror::transpose :
+                       value=="hermitian" ? Mirror::hermitian : Mirror::off;
             }
         }
+        // A real Hermitian matrix is symmetric, so real T has one mirror relation.
+        if (std::is_floating_point_v<T> && mirror!=Mirror::off) mirror=Mirror::transpose;
         Verdict verdict(comm);
         std::vector<int> spec,ref;
         verdict.run([&] {
@@ -64,6 +116,7 @@ public:
             spec.push_back(int(translation_grid));
             spec.push_back(int(shared_x));
             spec.push_back(int(local_y));
+            spec.push_back(int(mirror));
             ref=spec;
         });
         verdict.agree();
@@ -77,7 +130,7 @@ public:
         std::unique_ptr<ChiProducts<T>> blas;
 #if DDLA_HAS_GPU
         bool use_mpi=true;
-#if defined(GDLA_HAS_PERIODIC_CCL) && defined(GDLA_HAS_DDLA_BUFFER_COMMUNICATION) && !defined(GDLA_HAS_PERIODIC_MPI)
+#if GDLA_HAS_PERIODIC_CCL && GDLA_HAS_DDLA_BUFFER_COMMUNICATION && !GDLA_HAS_PERIODIC_MPI
         // Opt-in CCL-only builds can share X through their existing DDLA queue.
         use_mpi=!shared_x;
 #endif
@@ -89,6 +142,7 @@ public:
         verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
+        mirror_=mirror; dispatch_={};
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
         clear_site_cache();
@@ -98,8 +152,24 @@ public:
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
         auto store=inputs(periodic_detail::C,input,threshold);
+        // The Hermitian mirror needs C to be real on every rank.
+        int real=1;
+        if constexpr (!std::is_floating_point_v<T>) {
+            for (const auto& [k,t]:store.local)
+                real=real && std::all_of(t.ptr(),t.ptr()+periodic_detail::count(t.shape),
+                                         [](const T& x){return x.imag()==0;});
+            MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
+        }
+        // Allocate the map node before any rank changes its inputs. Moving the
+        // agreed node into cs_ allocates nothing, so either every rank stores
+        // the new C or none does.
+        std::map<std::string,CInput> next;
+        periodic_detail::Verdict verdict(comm_->value);
+        verdict.run([&] { next.emplace(name,CInput{std::move(store),real!=0}); });
+        verdict.agree();
         invalidate_sites(name);
-        cs_.insert_or_assign(name,std::move(store));
+        cs_.erase(name);
+        cs_.insert(next.extract(next.begin()));
     }
     void set_Gs_pos(const Native& input,double threshold,const std::string& name="") {
         positive_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
@@ -116,22 +186,34 @@ public:
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
-        const auto& cs_store=cs_.at(names[0]);
+        const auto& c_input=cs_.at(names[0]);
+        const auto& cs_store=c_input.store;
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);
+        // Every rank holds the same reduced flag for C, so all ranks agree here.
+        if (mirror_==Mirror::hermitian && !c_input.real)
+            throw std::invalid_argument("Periodic chi0 Hermitian symmetry requires real C");
         Native result;
+        Dispatch route;
+        route.translation_grid=translation_grid_;
+        route.transpose_symmetry=mirror_!=Mirror::off;
+        route.conjugate=mirror_==Mirror::hermitian;
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             chi0s.swap(result);
+            dispatch_=route;
             return;
         }
         Verdict verdict(comm_->value);
         try {
             std::map<int,std::vector<Key>> c_by_atom;
             std::vector<Key> local;
-            std::vector<std::set<int>> left_all(ranks_),right_all(ranks_),needed_c_all(ranks_);
-            std::vector<std::set<int>> left_nbrs(ranks_),right_nbrs(ranks_);
-            std::vector<std::set<Key>> local_all(ranks_);
+            std::map<Key,Key> mirrors;
+            std::vector<std::set<int>> left_all,right_all,needed_c_all,left_nbrs,right_nbrs;
+            std::vector<std::set<Key>> local_all;
             verdict.run([&] {
+                // Allocate inside run() so that a local failure reaches every rank.
+                for (auto* sets:{&left_all,&right_all,&needed_c_all,&left_nbrs,&right_nbrs}) sets->resize(ranks_);
+                local_all.resize(ranks_);
                 for (const auto& [k,owner]:cs_store.owner) c_by_atom[k[0]].push_back(k);
                 // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
                 std::set<Key> outputs;
@@ -146,6 +228,8 @@ public:
                             outputs.insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
                 }
                 std::map<Key,int> owners;
+                // Only the contracted block of each mirror pair gets an owner.
+                if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
                 if (translation_grid_) {
                     // The key order keeps each atom pair together and rotates
                     // the starting rank when a pair has a short final stripe.
@@ -182,8 +266,9 @@ public:
             if (!all_cached) {
                 if (cached_c_store_!=&cs_store) clear_site_cache();
                 // Fetch only the C keys needed by each rank's active atoms.
-                std::vector<std::set<Key>> want_c(ranks_);
+                std::vector<std::set<Key>> want_c;
                 verdict.run([&] {
+                    want_c.resize(ranks_);
                     for (int r=0; r<ranks_; ++r)
                         for (int a:needed_c_all[r])
                             for (const auto& ck:c_by_atom.at(a)) want_c[r].insert(ck);
@@ -239,35 +324,62 @@ public:
                     device_closures=std::move(candidate);
                 }
             });
-#if defined(GDLA_HAS_CHI0_KERNELS)
+#endif
             // Equal left atom sets give all ranks the same X panels and offsets.
             if (shared_x_ && ranks_>1 &&
                 std::all_of(left_all.begin(),left_all.end(),[&](const auto& atoms){return atoms==left;})) {
                 verdict.agree();
-                int ready=device_closures!=nullptr;
+                int ready=!blas_->uses_gpu();
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+                if (blas_->uses_gpu()) ready=device_closures!=nullptr;
+#endif
                 MPI_Allreduce(MPI_IN_PLACE,&ready,1,MPI_INT,MPI_MIN,comm_->value);
                 if (ready) x_comm=comm_->value;
             }
-#endif
-#endif
+            route.shared_x=x_comm!=MPI_COMM_NULL;
+            const bool share=x_comm!=MPI_COMM_NULL;
+            // The translation grid and local-y layouts build only the crossed
+            // half Y of the outputs they own.
+            const bool stream_y=translation_grid_ || local_y_;
+            std::set<Key> crossed;
+            verdict.run([&] {
+                if (stream_y)
+                    for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
+            });
             Tiles sums;
             for (bool swapped:{false,true}) {
-                verdict.run([&] {
-                    const auto& outer=swapped?neg:pos;
-                    const auto& inner=swapped?pos:neg;
-                    if (blas_->uses_gpu()) {
-#if DDLA_HAS_GPU && defined(GDLA_HAS_CHI0_KERNELS)
+                const auto& outer=swapped?neg:pos;
+                const auto& inner=swapped?pos:neg;
+                if (blas_->uses_gpu()) {
+                    verdict.run([&] {
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
                         if (!device_closures) return;
-                        if (!device_closures->add_resident_sign(
-                                cs,left,right,ao_,period_,inner,outer,translation_grid_ || local_y_,x_comm))
+                        if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
-                        return;
 #else
                         throw std::runtime_error("Periodic chi0 GPU requires device-resident kernels");
 #endif
-                    }
-                    auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
-                    auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
+                    });
+                    if (share) verdict.agree();
+                    continue;
+                }
+                // With shared X each rank computes every ranks-th X panel, then
+                // each producer broadcasts its panels.
+                std::vector<ChiHalfPanel<T>> x_panels;
+                ChiHalfExchange<T> exchange;
+                Tiles x;
+                verdict.run([&] {
+                    x_panels=chi_half_panels(cs,inner,left,ao_,period_,false);
+                    if (share) exchange.plan(x_panels,ranks_);
+                    x=chi_half(*blas_,x_panels,inner,period_,false,share?rank_:0,share?ranks_:1);
+                });
+                if (share) {
+                    verdict.agree();
+                    require(x_comm,exchange.run(x_panels,x,x_comm,rank_,ranks_),"Periodic chi0 X exchange failed");
+                }
+                verdict.run([&] {
+                    auto y=chi_half(*blas_,chi_half_panels(cs,outer,right,ao_,period_,true,stream_y?&crossed:nullptr),
+                                    outer,period_,true);
                     if (local.size()>1) {
                         std::vector<Key> keys(local.begin(),local.end());
                         std::vector<RI::Tensor<T>*> outs(keys.size());
@@ -298,13 +410,13 @@ public:
                         }
                     }
                 });
-                if (x_comm!=MPI_COMM_NULL) verdict.agree();
             }
             verdict.run([&] {
 #if DDLA_HAS_GPU
                 if (device_closures) device_closures->finish(result);
 #endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
+                route.mirrored=add_mirrors(local,mirrors,route.conjugate,result);
             });
             verdict.agree();
         } catch (...) {
@@ -312,8 +424,60 @@ public:
             throw;
         }
         chi0s.swap(result);
+        dispatch_=route;
     }
 private:
+    // Keep one block of each (A,B,R), (B,A,-R) pair and map it to the block
+    // returned as its transpose or conjugate transpose. Within each atom pair
+    // the kept block alternates, so the atom grid owners of both blocks share
+    // the closures. Every rank derives the same choice from the replicated
+    // directories.
+    std::set<Key> mirror_pairs(const std::set<Key>& outputs,std::map<Key,Key>& mirrors) const {
+        using namespace periodic_detail;
+        std::set<Key> kept;
+        std::map<std::pair<int,int>,std::size_t> pairs;
+        for (const auto& k:outputs) {
+            const auto m=key(k[1],k[0],displacement({},{},cell(k),period_));
+            // A missing mirror, for example after screening, is contracted directly.
+            if (m==k || !outputs.count(m)) {
+                kept.insert(k);
+                continue;
+            }
+            if (m<k) continue;
+            const bool first=pairs[{k[0],k[1]}]++%2==0;
+            kept.insert(first?k:m);
+            mirrors.emplace(first?k:m,first?m:k);
+        }
+        return kept;
+    }
+    static std::size_t add_mirrors(const std::vector<Key>& local,const std::map<Key,Key>& mirrors,
+                                   bool conjugate,Native& result) {
+        using namespace periodic_detail;
+        std::size_t added=0;
+        for (const auto& k:local) {
+            const auto m=mirrors.find(k);
+            if (m==mirrors.end()) continue;
+            const auto row=result.find(k[0]);
+            if (row==result.end()) continue;
+            const auto tile=row->second.find(std::make_pair(k[1],cell(k)));
+            if (tile==row->second.end()) continue;
+            const auto& source=tile->second;
+            const std::size_t rows=source.shape[0],cols=source.shape[1];
+            RI::Tensor<T> target({cols,rows});
+            constexpr std::size_t edge=32;
+            for (std::size_t i0=0;i0<rows;i0+=edge) for (std::size_t j0=0;j0<cols;j0+=edge)
+                for (std::size_t i=i0;i<std::min(rows,i0+edge);++i)
+                    for (std::size_t j=j0;j<std::min(cols,j0+edge);++j)
+                        target.ptr()[j*rows+i]=source.ptr()[i*cols+j];
+            if constexpr (!std::is_floating_point_v<T>)
+                if (conjugate)
+                    for (std::size_t i=0;i<rows*cols;++i) target.ptr()[i]=std::conj(target.ptr()[i]);
+            const auto& mirror=m->second;
+            result[mirror[0]].emplace(std::make_pair(mirror[1],cell(mirror)),std::move(target));
+            ++added;
+        }
+        return added;
+    }
     void clear_site_cache() {
         cached_sites_.clear();
         cached_c_atoms_.clear();
@@ -322,7 +486,7 @@ private:
     }
     void invalidate_sites(const std::string& name) {
         auto it=cs_.find(name);
-        if (it!=cs_.end() && &it->second==cached_c_store_) clear_site_cache();
+        if (it!=cs_.end() && &it->second.store==cached_c_store_) clear_site_cache();
     }
     // Single-owner distributed storage; inputs are fetched on demand in cal_chi0s.
     Store inputs(periodic_detail::Field field,const Native& input,double threshold) const {
@@ -413,11 +577,22 @@ private:
     bool translation_grid_=false;
     bool shared_x_=false;
     bool local_y_=false;
+    // unset: the caller has not chosen, so the environment or off applies.
+    enum class Mirror { off, transpose, hermitian, unset };
+    Mirror symmetry_=Mirror::unset;       // Requested before set_parallel.
+    Mirror mirror_=Mirror::off;           // Agreed in set_parallel.
     bool layout_explicit_=false;
+    Dispatch dispatch_;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;
-    std::map<std::string,Store> cs_,positive_,negative_;
+    // C and its realness are stored together so that one map update covers both.
+    struct CInput {
+        Store store;
+        bool real=true;  // Every rank's C is real.
+    };
+    std::map<std::string,CInput> cs_;
+    std::map<std::string,Store> positive_,negative_;
     const Store* cached_c_store_=nullptr;
     std::set<int> cached_c_atoms_;
     Sites cached_sites_;

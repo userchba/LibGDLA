@@ -1,4 +1,5 @@
 #include <gdla/contractions.hpp>
+#include <gdla/gdla_config.h>
 #include <RI/physics/GW.h>
 #include <RI/physics/RPA.h>
 

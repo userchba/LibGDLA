@@ -14,6 +14,11 @@ namespace {
 std::atomic<std::size_t> fail_bytes{0};
 std::atomic<bool> failed{false};
 std::atomic<bool> fail_worker{false};
+// Count this thread's allocations, or fail its fail_at-th allocation from
+// now. Runtime threads keep their own zero copies and are never counted.
+thread_local bool counting = false;
+thread_local std::size_t counted = 0;
+thread_local std::size_t fail_at = 0;
 
 using namespace gdla::contractions;
 using Point = std::array<double, 3>;
@@ -25,12 +30,12 @@ const std::map<int, Point> positions{{3, {0, 0, 0}}, {8, {.5, .5, .5}}};
 const std::array<Point, 3> lattice{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
 const Cell period{2, 1, 1};
 
-Input fixture(int field, int rank, int ranks) {
+Input fixture(int field, int rank, int ranks, Cell cells = period) {
     Input result;
     int id = 0;
     for (auto [a, p] : ao)
         for (auto [b, q] : ao)
-            for (int x = 0; x < period[0]; ++x, ++id) {
+            for (int x = 0; x < cells[0]; ++x, ++id) {
                 if (id % ranks != rank) continue;
                 RI::Shape_Vector shape{p, q};
                 if (field == 0) shape = {aux.at(a), p, q};
@@ -71,6 +76,11 @@ std::vector<double> flatten(const Input& sigma) {
 
 void* operator new(std::size_t count) {
     if (fail_worker.load() && omp_in_parallel() && fail_worker.exchange(false)) {
+        failed = true;
+        throw std::bad_alloc();
+    }
+    if (counting) ++counted;
+    if (fail_at && --fail_at == 0) {
         failed = true;
         throw std::bad_alloc();
     }
@@ -158,6 +168,35 @@ int main(int argc, char** argv) {
             chi.cal_chi0s();
             require_all(flatten(chi.chi0s) == expected, "Recomputed chi0 differs after a setup failure");
             if (!rank) std::printf("Periodic chi0 setup failure and retry passed\n");
+            {
+                // The last allocation of set_Cs stores a new C. A failure there on
+                // one rank must throw on every rank and store the C on none.
+                const auto c = fixture(0, rank, ranks);
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    chi.set_Cs(c, 0, "next");
+                    counting = false;
+                    const std::size_t last = counted;
+                    chi.free_Cs("next");
+                    failed = false;
+                    if (rank == victim) fail_at = last;
+                    bool caught = false;
+                    try { chi.set_Cs(c, 0, "next"); }
+                    catch (const std::exception&) { caught = true; }
+                    fail_at = 0;
+                    require_all(caught && failed == (rank == victim), "A set_Cs failure did not reach every rank");
+                    caught = false;
+                    try { chi.cal_chi0s({"next", "", ""}); }
+                    catch (const std::exception&) { caught = true; }
+                    require_all(caught, "chi0 used a C that failed to store");
+                    chi.set_Cs(c, 0, "next");
+                    chi.cal_chi0s({"next", "", ""});
+                    require_all(flatten(chi.chi0s) == expected, "chi0 differs after a set_Cs failure");
+                    chi.free_Cs("next");
+                }
+                if (!rank) std::printf("Periodic chi0 set_Cs failure and retry passed\n");
+            }
             if (mode.empty()) {
                 // The default test uses one thread; exercise an actual worker region.
                 const int threads = omp_get_max_threads();
@@ -175,6 +214,58 @@ int main(int argc, char** argv) {
                 omp_set_num_threads(threads);
                 if (!rank) std::printf("Periodic chi0 worker failure and retry passed\n");
             }
+        }
+        if (mode.empty() && ranks > 1) {
+            // CPU shared X. Each atom's X spans two panels here, so every rank
+            // produces panels. A failure before or after the X broadcasts must
+            // throw on every rank, keep the previous output and allow a retry.
+            const Cell cells{24, 1, 1};
+            PeriodicPolarizability<double> chi(ao, aux);
+            chi.use_translation_grid(true, true);
+            chi.set_parallel(MPI_COMM_WORLD, positions, lattice, cells);
+            chi.set_Cs(fixture(0, rank, ranks, cells), 0);
+            chi.set_Gs_pos(fixture(2, rank, ranks, cells), 0);
+            chi.set_Gs_neg(fixture(2, rank, ranks, cells), 0);
+            chi.cal_chi0s();
+            require_all(chi.last_dispatch().shared_x, "CPU chi0 did not share X");
+            const auto expected = flatten(chi.chi0s);
+            // Payload sizes of C, X, Y and chi0 tiles.
+            std::set<std::size_t> sizes;
+            for (auto [a, p] : ao)
+                for (auto [b, q] : ao)
+                    for (auto n : {aux.at(a) * p * q, aux.at(a) * aux.at(b)})
+                        sizes.insert(n * sizeof(double));
+            int fired = 0;
+            for (auto bytes : sizes)
+                for (int victim = 0; victim < ranks; ++victim) {
+                    failed = false;
+                    if (rank == victim) fail_bytes = bytes;
+                    bool caught = false;
+                    try { chi.cal_chi0s(); }
+                    catch (const std::exception&) { caught = true; }
+                    fail_bytes = 0;
+                    int any = failed;
+                    MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                    require_all(caught == bool(any), "A shared-X chi0 failure did not reach every rank");
+                    require_all(flatten(chi.chi0s) == expected, "A shared-X chi0 failure changed the output");
+                    fired += any;
+                }
+            require_all(fired > 0, "No injected shared-X chi0 failure was reached");
+            const int threads = omp_get_max_threads();
+            omp_set_num_threads(2);
+            failed = false;
+            fail_worker = rank == 0;
+            bool caught = false;
+            try { chi.cal_chi0s(); }
+            catch (const std::exception&) { caught = true; }
+            fail_worker = false;
+            omp_set_num_threads(threads);
+            require_all(caught && failed == (rank == 0) && flatten(chi.chi0s) == expected,
+                        "A shared-X chi0 worker failure did not reach every rank or changed the output");
+            chi.cal_chi0s();
+            require_all(chi.last_dispatch().shared_x && flatten(chi.chi0s) == expected,
+                        "Recomputed shared-X chi0 differs after failures");
+            if (!rank) std::printf("Periodic chi0 shared-X failure agreement passed (CPU, %d failures)\n", fired + 1);
         }
         MPI_Finalize();
         return 0;

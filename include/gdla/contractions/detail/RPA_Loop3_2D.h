@@ -3,6 +3,7 @@
 #pragma once
 #include "AtomPair_Inputs.h"
 #include "Loop3_2D.h"
+#include <gdla/gdla_config.h>
 #include <memory>
 
 namespace gdla::contractions::detail {

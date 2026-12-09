@@ -1,5 +1,6 @@
 // Public Gamma dense/fixed dispatch, including missing pairs and zero-output delivery.
 #include <gdla/contractions.hpp>
+#include <gdla/gdla_config.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

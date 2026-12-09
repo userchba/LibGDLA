@@ -16,6 +16,7 @@ add_library(gdla::gdla ALIAS gdla)
 target_compile_features(gdla PUBLIC cxx_std_17)
 target_include_directories(gdla PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"
     "$<BUILD_INTERFACE:${LIBRI_INCLUDE_DIR}>"
     "$<BUILD_INTERFACE:${CEREAL_INCLUDE_DIR}>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
@@ -69,11 +70,16 @@ if(TARGET OpenMP::OpenMP_CXX)
     target_link_libraries(gdla PUBLIC OpenMP::OpenMP_CXX)
 endif()
 include(cmake/AtomPairGPU.cmake)
+# Generated capability header; AtomPairGPU.cmake decides the values.
+configure_file(include/gdla/gdla_config.h.in
+    "${CMAKE_CURRENT_BINARY_DIR}/include/gdla/gdla_config.h" @ONLY)
 include(cmake/Contractions.cmake)
 set(GDLA_WITH_OPENMP "${OpenMP_CXX_FOUND}")
 
 install(TARGETS gdla EXPORT LibGDLATargets)
-install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" PATTERN "*.in" EXCLUDE)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/gdla/gdla_config.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gdla")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/LibGDLA/licenses")
 install(DIRECTORY licenses/ DESTINATION "${CMAKE_INSTALL_DATADIR}/LibGDLA/licenses")
 set(gdla_cmake_dir "${CMAKE_INSTALL_LIBDIR}/cmake/LibGDLA")
