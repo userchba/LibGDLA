@@ -51,6 +51,17 @@ if(gdla_device_language)
             ddlaBroadcast(nullptr, DdlaCommScope::Row, nullptr, 0, 0);
             ddlaExchange(nullptr, DdlaCommScope::Grid, nullptr, nullptr, 0, 0);
         }" GDLA_DDLA_HAS_BUFFER_COMMUNICATION)
+    # GPU handles of a LibDDLA built with NCCL/RCCL default to CCL; otherwise
+    # they pass device buffers to MPI. A LibDDLA older than DDLA_HAS_CCL counts
+    # as one without CCL. Probe again on every configure, since LibDDLA_DIR may
+    # change in an existing build directory.
+    unset(GDLA_DDLA_HAS_CCL CACHE)
+    check_cxx_source_compiles("
+        #include <ddla/ddla_config.h>
+        #if !DDLA_HAS_CCL
+        #error LibDDLA GPU handles do not default to NCCL/RCCL
+        #endif
+        int main() { return 0; }" GDLA_DDLA_HAS_CCL)
     unset(CMAKE_REQUIRED_LIBRARIES)
     if(GDLA_DDLA_HAS_BUFFER_COMMUNICATION)
         set(GDLA_HAS_DDLA_BUFFER_COMMUNICATION 1)
@@ -123,8 +134,11 @@ if(gdla_device_language)
     endif()
 endif()
 
-# Periodic chi0 can share X between devices through GPU-aware MPI or
-# through CCL with LibDDLA device buffers.
-if(GDLA_HAS_PERIODIC_MPI OR (GDLA_HAS_PERIODIC_CCL AND GDLA_HAS_DDLA_BUFFER_COMMUNICATION))
+# Periodic chi0 can share X between devices through GPU-aware MPI, or through
+# CCL with LibDDLA device buffers when LibDDLA itself uses NCCL/RCCL.
+if(GDLA_HAS_PERIODIC_MPI OR (GDLA_HAS_PERIODIC_CCL AND GDLA_HAS_DDLA_BUFFER_COMMUNICATION AND GDLA_DDLA_HAS_CCL))
     set(GDLA_HAS_SHARED_X 1)
+elseif(GDLA_HAS_PERIODIC_CCL AND GDLA_HAS_DDLA_BUFFER_COMMUNICATION)
+    message(STATUS "LibDDLA does not set DDLA_HAS_CCL: "
+                   "periodic chi0 GPU runs default to the atom-pair layout")
 endif()
