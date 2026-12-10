@@ -17,8 +17,11 @@
 #define GDLA_HAS_PERIODIC_MPI @GDLA_HAS_PERIODIC_MPI@
 
 /* Periodic chi0 can exchange X between devices, through GPU-aware MPI or
-   through CCL with LibDDLA device buffers. GPU runs then default to the
-   shared-x layout; otherwise they default to atom-pair. */
+   through CCL with LibDDLA device buffers. The CCL route also needs a LibDDLA
+   built with NCCL/RCCL (DDLA_HAS_CCL), whose GPU handles default to CCL;
+   without it LibDDLA would pass the device buffers to MPI. GPU runs then
+   default to the shared-x layout; otherwise they default to atom-pair and
+   reject an explicit shared-x request. */
 #define GDLA_HAS_SHARED_X @GDLA_HAS_SHARED_X@
 
 #endif /* GDLA_CONFIG_H */

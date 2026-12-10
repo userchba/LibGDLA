@@ -248,6 +248,26 @@ void rejects(int rank,bool gpu,const char* variable) {
     if (!caught) MPI_Abort(MPI_COMM_WORLD,3);
 }
 
+// Without a device transport for X, set_parallel rejects GPU shared X on every
+// rank, whether the caller or the environment asks for it.
+void rejects_gpu_shared_x(int rank) {
+    for (bool env:{false,true}) {
+        PeriodicPolarizability<double> solver(ao,aux);
+        solver.use_gpu();
+        if (env) setenv(layout_env,"shared-x",1);
+        else solver.use_translation_grid(true,true);
+        int caught=0;
+        std::string message;
+        try { solver.set_parallel(MPI_COMM_WORLD,positions,lattice,Cell{3,2,1}); }
+        catch (const std::invalid_argument& e) { caught=1; message=e.what(); }
+        unsetenv(layout_env);
+        MPI_Allreduce(MPI_IN_PLACE,&caught,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Rejected GPU shared X from the "<<(env ? "environment" : "caller")
+                            <<" caught="<<caught<<" ("<<message<<")"<<std::endl;
+        if (!caught) MPI_Abort(MPI_COMM_WORLD,3);
+    }
+}
+
 // An explicit Hermitian symmetry rejects complex C on every rank. The same
 // solver then accepts real C.
 void rejects_complex_c(int rank,int ranks,bool gpu) {
@@ -283,8 +303,8 @@ int main(int argc,char** argv) {
     // --shared-x is kept as an alias: the GPU default already exchanges X.
     const std::string mode=argc==2 ? argv[1] : "";
     const bool gpu=mode=="--gpu" || mode=="--shared-x";
-    // A GPU build shares X only with a device transport; without one an explicit
-    // shared-X request would hand device pointers to a host-only MPI.
+    // A GPU build shares X only with a device transport; without one
+    // set_parallel rejects an explicit shared-X request.
     const bool x_transport=!gpu || default_shared_x;
     for (Symmetry symmetry:{Symmetry::off,Symmetry::automatic,Symmetry::transpose}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
@@ -320,6 +340,7 @@ int main(int argc,char** argv) {
     rejects_complex_c(rank,ranks,gpu);
     rejects(rank,gpu,symmetry_env);
     rejects(rank,gpu,layout_env);
+    if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.
     if (!gpu && ranks>1) {

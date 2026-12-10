@@ -41,7 +41,8 @@ public:
     // shared through host MPI. GPU runs do the same when the build has a device
     // transport for X (GDLA_HAS_SHARED_X) and otherwise use the atom-pair layout.
     // LIBGDLA_PERIODIC_CHI0_LAYOUT=atom-pair, local-y or shared-x replaces that
-    // default on either backend.
+    // default on either backend. Without that transport, set_parallel rejects
+    // shared X on the GPU.
     void use_translation_grid(bool enabled=true,bool share_x=false) {
         if (comm_) throw std::logic_error("Select the periodic chi0 grid before set_parallel");
         translation_grid_=enabled;
@@ -126,6 +127,12 @@ public:
         require(comm,len==int(spec.size()),"Inconsistent periodic chi0 atom count");
         MPI_Bcast(ref.data(),len,MPI_INT,0,comm);
         require(comm,spec==ref,"Inconsistent periodic chi0 configuration");
+#if DDLA_HAS_GPU && !GDLA_HAS_SHARED_X
+        // Without a device transport for X, the exchange would hand device
+        // buffers to a host-only MPI.
+        require(comm,!(gpu_ && shared_x),
+                "This build has no device transport for periodic chi0 shared X on the GPU");
+#endif
         auto next=duplicate_comm(comm,verdict);
         std::unique_ptr<ChiProducts<T>> blas;
 #if DDLA_HAS_GPU
