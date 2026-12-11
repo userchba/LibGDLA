@@ -180,7 +180,7 @@ For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive t
 
 A persistent numerical block has one owner for its oriented atom pair and centered relative translation. Setters sum additive rank contributions and periodic aliases before strict max-norm screening, then balance surviving blocks by bytes. Each output owner computes and keeps its entire block. The calculation forms one distributed pair intermediate at a time and transfers requested operand blocks directly from their owners for each batch. Sparse key directories are replicated.
 
-On GPU, the output owner batches equal shapes with `gemmBatched` and mixed shapes with `gemmVbatched`. A device reduction accumulates the partial products. A local preparation failure is agreed before the next exchange and reported on every rank.
+On GPU, the output owner batches equal shapes with `gemmBatched` and mixed shapes with `gemmVbatched`. A device reduction accumulates the partial products. A local preparation failure is agreed before the next exchange and reported on every rank. A failed `cal_Sigmas` throws on every rank. On the CPU every rank then keeps its previous Σ; the GPU route clears Σ before it runs, so every rank is left without one.
 
 #### Periodic GPU device residency
 

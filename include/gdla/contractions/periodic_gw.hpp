@@ -203,10 +203,13 @@ private:
         // Local failures are agreed before every exchange and before return.
         Verdict verdict(comm_->value);
 #if DDLA_HAS_GPU
+        // Sigma is cleared below and replaced only after every rank has its result.
         auto run_resident=[&] {
             resident_->run(device_inputs,verdict);
-            verdict.run([&]{ if (download) Sigmas=resident_->download_result(); });
+            Native result;
+            verdict.run([&]{ if (download) result=resident_->download_result(); });
             verdict.agree();
+            Sigmas.swap(result);
         };
         if (resident_) {
             resident_->clear_result();
@@ -337,12 +340,14 @@ private:
             evaluate(Stage::Pair11,empty,pairs,H); data[H]=&pairs;
             evaluate(Stage::Close11,pairs.owner,sigma,G);
         }
+        // A failed call keeps the previous Sigma on every rank: each rank swaps
+        // in its new Sigma only after all ranks have assembled theirs.
+        Native result;
         verdict.run([&] {
-            Native result;
             for (auto& [k,tile] : sigma.local) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(tile));
-            Sigmas.swap(result);
         });
         verdict.agree();
+        Sigmas.swap(result);
     }
 private:
     Basis ao_,aux_;
