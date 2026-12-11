@@ -81,6 +81,24 @@ inline int count(const RI::Shape_Vector& s) {
     }
     return n;
 }
+// Cuts n items into `parts` consecutive ranges. Range b ends at
+// floor(n*(b+1)/parts); the carry keeps (n%parts)*b mod parts, so the product
+// n*b is never formed and cannot overflow.
+class EvenSplit {
+public:
+    EvenSplit(std::size_t n, std::size_t parts) : base_(n/parts), extra_(n%parts), parts_(parts) {}
+    std::size_t end() const { return end_; }
+    // Moves to the next range and returns its end.
+    std::size_t advance() {
+        end_ += base_;
+        carry_ += extra_;
+        if (carry_ >= parts_) { carry_ -= parts_; ++end_; }
+        return end_;
+    }
+private:
+    std::size_t base_, extra_, parts_, carry_ = 0, end_ = 0;
+};
+
 template<class Range, class Weight>
 Directory place(const Range& keys, int ranks, Weight weight) {
     using Load = std::pair<std::uint64_t,int>;

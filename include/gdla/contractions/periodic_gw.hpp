@@ -301,11 +301,19 @@ private:
                 batch.reserve(widest);
             });
             verdict.agree();
-            auto slice=[&](const std::vector<Term>& s,std::size_t b) {
-                return s.begin()+static_cast<std::ptrdiff_t>(s.size()*b/batches);
-            };
+            if (!batches) return;
+            // Batch b takes terms [floor(n*b/batches), floor(n*(b+1)/batches)) of
+            // each owner's n terms.
+            std::vector<EvenSplit> splits;
+            splits.reserve(streams.size());
+            for (const auto& s : streams) splits.emplace_back(s.size(),batches);
             for (std::size_t b=0;b<batches;++b) {
-                for (const auto& s : streams) batch.insert(batch.end(),slice(s,b),slice(s,b+1));
+                for (std::size_t r=0;r<streams.size();++r) {
+                    const auto first=streams[r].begin();
+                    const auto from=static_cast<std::ptrdiff_t>(splits[r].end());
+                    const auto to=static_cast<std::ptrdiff_t>(splits[r].advance());
+                    batch.insert(batch.end(),first+from,first+to);
+                }
                 run_batch(stage,batch,data,target,kind,verdict);
                 batch.clear();
             }

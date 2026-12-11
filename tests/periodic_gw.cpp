@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -158,27 +159,31 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
 }
 
 // Each output accumulates its terms in walk order whatever the CPU panel
-// size and thread count, so Sigma must not change by a single bit. No output
-// may have two owners. Period 2x1x1 leaves fewer outputs than 8 ranks and
-// owners with fewer terms than panels.
+// size and OpenMP team, so Sigma must compare exactly equal (operator==, so
+// +0 and -0 match) in every run. CTest pins BLAS to one thread, which keeps
+// that independent of the BLAS library. The runs use one thread and the
+// whole OMP_NUM_THREADS team. No output may have two owners. Period 2x1x1
+// leaves owners with no terms and owners with fewer terms than panels.
 template<class T>
 void schedule_invariance(int rank,int ranks,Cell period) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
     std::vector<std::vector<T>> first;
-    int bad=0,runs=0;
-    for (std::size_t panel : {1,2,7,32}) for (int nt : {1,3}) {
+    int bad=0,runs=0,team=1;
 #ifdef _OPENMP
-        const int saved=omp_get_max_threads();
+    team=omp_get_max_threads();
+#endif
+    std::vector<int> teams{1};
+    if (team>1) teams.push_back(team);
+    for (std::size_t panel : {1,2,7,32}) for (int nt : teams) {
+#ifdef _OPENMP
         omp_set_num_threads(nt);
-#else
-        if (nt!=1) continue;
 #endif
         PeriodicGW<T> gw(ao,aux,panel);
         gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
         gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
         gw.cal_Sigmas({"c","w","g"});
 #ifdef _OPENMP
-        omp_set_num_threads(saved);
+        omp_set_num_threads(team);
 #endif
         std::vector<std::vector<T>> all;
         for (auto [a,p] : ao) for (auto [b,q] : ao)
@@ -198,8 +203,36 @@ void schedule_invariance(int rank,int ranks,Cell period) {
     }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"schedule ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
-                        <<sizeof(T)<<" runs="<<runs<<" bitwise_equal="<<!bad<<std::endl;
+                        <<sizeof(T)<<" threads="<<team<<" runs="<<runs<<" exact_equal="<<!bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,6);
+}
+
+// EvenSplit must reproduce floor(n*(b+1)/parts) even where n*(b+1)
+// overflows std::size_t. No allocation.
+void even_split() {
+    auto check=[](std::size_t n,std::size_t parts,std::size_t steps,auto reference) {
+        periodic_detail::EvenSplit split(n,parts);
+        for (std::size_t b=0;b<steps;++b) {
+            const std::size_t from=split.end(),to=split.advance();
+            if (to<from || to-from>n/parts+1 || to!=reference(b+1))
+                throw std::runtime_error("EvenSplit boundary is wrong");
+        }
+        if (steps==parts && split.end()!=n) throw std::runtime_error("EvenSplit lost items");
+    };
+    for (std::size_t n=0;n<=40;++n) for (std::size_t parts=1;parts<=12;++parts)
+        check(n,parts,parts,[&](std::size_t b){ return n*b/parts; });
+    std::size_t cases=41*12;
+#ifdef __SIZEOF_INT128__
+    __extension__ typedef unsigned __int128 Wide;
+    const std::size_t top=std::numeric_limits<std::size_t>::max();
+    for (std::size_t n : {top,top-1,top/2+5,top/3})
+        for (std::size_t parts : {std::size_t(3),std::size_t(7),std::size_t(1000),(std::size_t(1)<<40)+1}) {
+            const std::size_t steps=std::min<std::size_t>(parts,4096);
+            check(n,parts,steps,[&](std::size_t b){ return std::size_t(Wide(n)*b/parts); });
+            ++cases;
+        }
+#endif
+    std::cout<<"even_split cases="<<cases<<" ok"<<std::endl;
 }
 
 void wrapped_attachment(int rank,int ranks,bool gpu) {
@@ -296,6 +329,7 @@ int main(int argc,char** argv) {
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
         check_screening_order(rank,ranks);
+        if (!rank) even_split();
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
