@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <string_view>
 #include <ddla/ddla_config.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #if DDLA_HAS_GPU
 #include "detail/periodic_resident.hpp"
 #endif
@@ -54,7 +57,7 @@ public:
     using Position = std::array<double,3>;
     using Native = periodic_detail::Native<T>;
     Native Sigmas;
-    // The panel limit is global on CPU and per rank on GPU.
+    // The panel limit counts terms per rank and batch on CPU and GPU.
     // All ranks must use the same setup, field names, thresholds and call order.
     PeriodicGW(Basis ao,Basis aux) : PeriodicGW(std::move(ao),std::move(aux),32) { default_panel_=true; }
     PeriodicGW(Basis ao,Basis aux,std::size_t panel_terms)
@@ -200,10 +203,13 @@ private:
         // Local failures are agreed before every exchange and before return.
         Verdict verdict(comm_->value);
 #if DDLA_HAS_GPU
+        // Sigma is cleared below and replaced only after every rank has its result.
         auto run_resident=[&] {
             resident_->run(device_inputs,verdict);
-            verdict.run([&]{ if (download) Sigmas=resident_->download_result(); });
+            Native result;
+            verdict.run([&]{ if (download) result=resident_->download_result(); });
             verdict.agree();
+            Sigmas.swap(result);
         };
         if (resident_) {
             resident_->clear_result();
@@ -246,7 +252,12 @@ private:
             close_plan(Stage::Close12,right); close_plan(Stage::Close11,h);
             if (outputs.empty()) return;
             auto place_stage=[&](const auto& keys,Field kind) {
-                return place_3d(keys,ranks_,[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));});
+                auto bytes=[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));};
+#if DDLA_HAS_GPU
+                if (resident_) return place_3d(keys,ranks_,bytes);
+#endif
+                // The CPU balances bytes; interleaved batches keep every owner busy.
+                return place(keys,ranks_,bytes);
             };
             auto assign_needed=[&](Directory& tmp,Field kind) {
                 std::vector<Key> needed;
@@ -271,21 +282,47 @@ private:
         }
 #endif
         outputs.clear();
+        // Consecutive walk terms often share one output owner. Each batch takes an
+        // equal slice of every owner's terms in walk order, so every owner with
+        // terms left computes in each batch and each output still accumulates its
+        // terms in walk order. Slices hold equal term counts, not equal costs, and
+        // an owner with fewer terms than batches has empty slices.
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
+            std::vector<std::vector<Term>> streams;
             std::vector<Term> batch;
-            verdict.run([&] { batch.reserve(limit_); });
-            verdict.agree();
-            auto flush=[&] {
-                if (!batch.empty()) run_batch(stage,batch,data,target,kind,verdict);
-                batch.clear();
-            };
-            walk(stage,tmp,[&](const Term& term){
-                if (!target.owner.count(term.out)) return;
-                batch.push_back(term);
-                if (batch.size()==limit_) flush();
+            // Batch b takes terms [floor(n*b/batches), floor(n*(b+1)/batches)) of
+            // each owner's n terms. Everything a batch needs is allocated before
+            // the agreement, so a failure on one rank stops all ranks before any
+            // exchange.
+            std::vector<EvenSplit> splits;
+            std::size_t batches=0;
+            verdict.run([&] {
+                streams.resize(static_cast<std::size_t>(ranks_));
+                walk(stage,tmp,[&](const Term& term){
+                    const auto it=target.owner.find(term.out);
+                    if (it!=target.owner.end()) streams[static_cast<std::size_t>(it->second)].push_back(term);
+                });
+                for (const auto& s : streams) batches=std::max(batches,(s.size()+limit_-1)/limit_);
+                std::size_t widest=0;
+                for (const auto& s : streams) widest+=batches ? (s.size()+batches-1)/batches : 0;
+                batch.reserve(widest);
+                if (batches) {
+                    splits.reserve(streams.size());
+                    for (const auto& s : streams) splits.emplace_back(s.size(),batches);
+                }
             });
-            flush();
+            verdict.agree();
+            for (std::size_t b=0;b<batches;++b) {
+                for (std::size_t r=0;r<streams.size();++r) {
+                    const auto first=streams[r].begin();
+                    const auto from=static_cast<std::ptrdiff_t>(splits[r].end());
+                    const auto to=static_cast<std::ptrdiff_t>(splits[r].advance());
+                    batch.insert(batch.end(),first+from,first+to);
+                }
+                run_batch(stage,batch,data,target,kind,verdict);
+                batch.clear();
+            }
         };
         // Each scope releases its numerical pair intermediate before the next is allocated.
         {
@@ -303,12 +340,14 @@ private:
             evaluate(Stage::Pair11,empty,pairs,H); data[H]=&pairs;
             evaluate(Stage::Close11,pairs.owner,sigma,G);
         }
+        // A failed call keeps the previous Sigma on every rank: each rank swaps
+        // in its new Sigma only after all ranks have assembled theirs.
+        Native result;
         verdict.run([&] {
-            Native result;
             for (auto& [k,tile] : sigma.local) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(tile));
-            Sigmas.swap(result);
         });
         verdict.agree();
+        Sigmas.swap(result);
     }
 private:
     Basis ao_,aux_;
@@ -361,11 +400,10 @@ private:
         using Ref=std::pair<Field,Key>;
         std::map<Ref,std::set<int>> targets;
         std::map<Ref,Tile> received;
-        std::map<int,std::vector<T>> send_bufs,recv_bufs;
-        std::map<int,std::vector<std::pair<Ref,int>>> recv_items;
         std::vector<MPI_Request> requests;
         const auto ops=operands(stage);
-        // Coalesce point-to-point tiles per peer in deterministic Ref order.
+        // Every rank traverses identical refs and destinations. Tiles move from
+        // the owner's tile straight into the receiver's tile, with no staging copy.
         verdict.run([&] {
             for (const Term& t : batch) {
                 int target=result.owner.at(t.out);
@@ -374,61 +412,37 @@ private:
                     if (data[ref.first]->owner.at(ref.second)!=target) targets[ref].insert(target);
                 }
             }
+            std::size_t messages=0;
             for (const auto& [ref,destinations] : targets) {
-                auto [f,k]=ref;
-                const int from=data[f]->owner.at(k);
-                if (rank_==from) {
-                    const Tile& tile=data[f]->local.at(k);
-                    const int n=count(tile.shape);
-                    for (int to : destinations) {
-                        auto& buf=send_bufs[to];
-                        const auto off=buf.size();
-                        buf.resize(off+static_cast<std::size_t>(n));
-                        std::copy_n(tile.ptr(),n,buf.data()+off);
-                    }
-                } else if (destinations.count(rank_)) {
-                    recv_items[from].emplace_back(ref,count(shape(f,k,ao_,aux_)));
+                if (rank_==data[ref.first]->owner.at(ref.second)) messages+=destinations.size();
+                else if (destinations.count(rank_)) {
+                    received.try_emplace(ref,shape(ref.first,ref.second,ao_,aux_));
+                    ++messages;
                 }
             }
-            std::size_t messages=0;
-            auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
-            for (const auto& [peer,items] : recv_items) {
-                std::size_t tot=0;
-                for (const auto& [ref,n] : items) tot+=static_cast<std::size_t>(n);
-                recv_bufs[peer].resize(tot);
-                messages+=chunks(tot);
-            }
-            for (const auto& [peer,buf] : send_bufs) messages+=chunks(buf.size());
             requests.reserve(messages);
         });
         verdict.agree();
-        auto post=[&](T* ptr,std::size_t n,int peer,bool recv) {
-            while (n) {
-                const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
-                auto& req=requests.emplace_back();
-                if (recv) MPI_Irecv(ptr,c,datatype<T>(),peer,1,comm_->value,&req);
-                else MPI_Isend(ptr,c,datatype<T>(),peer,1,comm_->value,&req);
-                ptr+=c; n-=static_cast<std::size_t>(c);
+        // MPI preserves message order for each peer pair on this solver's private communicator.
+        for (const auto& [ref,destinations] : targets) {
+            const auto& [f,k]=ref;
+            const int from=data[f]->owner.at(k);
+            if (rank_==from) {
+                const Tile& tile=data[f]->local.at(k);
+                for (int to : destinations)
+                    MPI_Isend(tile.ptr(),count(tile.shape),datatype<T>(),to,1,comm_->value,&requests.emplace_back());
+            } else if (destinations.count(rank_)) {
+                Tile& tile=received.at(ref);
+                MPI_Irecv(tile.ptr(),count(tile.shape),datatype<T>(),from,1,comm_->value,&requests.emplace_back());
             }
-        };
-        for (auto& [peer,buf] : recv_bufs) post(buf.data(),buf.size(),peer,true);
-        for (auto& [peer,buf] : send_bufs) post(buf.data(),buf.size(),peer,false);
-        for (std::size_t i=0; i<requests.size();) {
+        }
+        // One MPI_Waitall takes at most INT_MAX requests.
+        for (std::size_t i=0;i<requests.size();) {
             const int n=static_cast<int>(std::min<std::size_t>(requests.size()-i,INT_MAX));
             MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
             i+=static_cast<std::size_t>(n);
         }
         verdict.run([&] {
-            for (const auto& [peer,items] : recv_items) {
-                const auto& buf=recv_bufs.at(peer);
-                std::size_t off=0;
-                for (const auto& [ref,n] : items) {
-                    Tile tile(shape(ref.first,ref.second,ao_,aux_));
-                    std::copy_n(buf.data()+off,n,tile.ptr());
-                    received.emplace(ref,std::move(tile));
-                    off+=static_cast<std::size_t>(n);
-                }
-            }
             auto get=[&](Field f,const Key& k)->const Tile& {
                 return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});
             };
@@ -440,8 +454,15 @@ private:
                 auto& target=result.local.try_emplace(k,shape(kind,k,ao_,aux_)).first->second;
                 tasks.emplace_back(&target,std::move(terms));
             }
+            // Threads split output tiles only when each thread gets one; fewer
+            // tiles run in order and let the BLAS thread each product.
+#ifdef _OPENMP
+            const bool split=tasks.size()>=static_cast<std::size_t>(omp_get_max_threads());
+#else
+            const bool split=false;
+#endif
             std::exception_ptr worker_error;
-            #pragma omp parallel if(tasks.size()>1)
+            #pragma omp parallel if(split)
             {
                 ProductScratch<T> scratch;
                 #pragma omp for schedule(dynamic)

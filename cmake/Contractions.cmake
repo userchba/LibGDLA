@@ -80,6 +80,18 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_gw_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    # The schedule test also runs with the whole OpenMP team, which takes the
+    # threaded and unthreaded tile paths. Three threads per rank: reserve three
+    # cores per rank and keep BLAS single-threaded. Open MPI and OpenMP leave
+    # the threads unbound, so an OMP_PROC_BIND in the caller's environment
+    # cannot pin both ranks' threads to the same cores (other launchers need
+    # their own unbound option in MPIEXEC_PREFLAGS).
+    add_test(NAME periodic_gw_cpu_threads_2
+        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(periodic_gw_cpu_threads_2 PROPERTIES
+        PROCESSORS 6 TIMEOUT 300
+        ENVIRONMENT "OMP_NUM_THREADS=3;OMP_PROC_BIND=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;OMPI_MCA_hwloc_base_binding_policy=none")
     add_executable(gdla_periodic_chi0_test tests/periodic_chi0.cpp)
     target_include_directories(gdla_periodic_chi0_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
     target_link_libraries(gdla_periodic_chi0_test PRIVATE gdla OpenMP::OpenMP_CXX)

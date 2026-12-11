@@ -151,6 +151,80 @@ int main(int argc, char** argv) {
             if (!rank)
                 std::printf("Periodic GW failure agreement passed (%s, %d failures)\n",
                             mode.empty() ? "CPU" : mode.c_str() + 2, fired);
+            // The names are built once: with the old libstdc++ string ABI each
+            // std::string allocates, and that allocation would fail in the caller.
+            const std::array<std::string, 3> names{"c", "w", "g"};
+            if (mode.empty()) {
+                // Fail each allocation of one CPU cal_Sigmas on one rank in turn,
+                // the batch scheduler's and the result assembly's included. The
+                // call computes a new Sigma from a negated W, and every rank owns
+                // blocks that change, so a rank that publishes its new Sigma early
+                // is seen. Every rank must throw and keep the previous Sigma, and
+                // a later call must publish the new one.
+                const std::array<std::string, 3> negated_names{"c", "negated", "g"};
+                auto negated = fixture(1, rank, ranks);
+                for (auto& row : negated)
+                    for (auto& [key, tile] : row.second)
+                        for (std::size_t i = 0; i < tile.shape.get_shape_all(); ++i) tile.ptr()[i] = -tile.ptr()[i];
+                gw.set_Ws(negated, 0, "negated");
+                gw.cal_Sigmas(negated_names);
+                const auto changed = flatten(gw.Sigmas);
+                require_all(changed != expected, "The negated W did not change every rank's Sigma");
+                unsigned long long swept = 0, total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    gw.cal_Sigmas(negated_names);
+                    counting = false;
+                    unsigned long long allocations = counted;
+                    MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    total += allocations;
+                    for (unsigned long long k = 1; k <= allocations; ++k) {
+                        gw.cal_Sigmas(names); // Restore the previous Sigma.
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { gw.cal_Sigmas(negated_names); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any) && flatten(gw.Sigmas) == expected,
+                                    "A Sigma allocation failure did not reach every rank or changed Sigma");
+                        swept += any;
+                    }
+                }
+                require_all(swept == total, "Not every counted Sigma allocation failed");
+                gw.cal_Sigmas(negated_names);
+                require_all(flatten(gw.Sigmas) == changed, "The retry did not publish the new Sigma");
+                if (!rank)
+                    std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
+                                swept, total);
+            } else {
+                // The GPU route clears Sigma before it runs. The last host
+                // allocation of a cal_Sigmas builds a downloaded Sigma block. A
+                // failure there on one rank must throw on every rank and leave
+                // every rank without a Sigma, and a later call must succeed.
+                require_all(!expected.empty(), "Every rank must own Sigma blocks");
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    gw.cal_Sigmas(names);
+                    counting = false;
+                    const std::size_t last = counted;
+                    failed = false;
+                    if (rank == victim) fail_at = last;
+                    bool caught = false;
+                    try { gw.cal_Sigmas(names); }
+                    catch (const std::exception&) { caught = true; }
+                    fail_at = 0;
+                    require_all(caught && failed == (rank == victim) && gw.Sigmas.empty(),
+                                "A Sigma download failure did not reach every rank or left a Sigma");
+                    gw.cal_Sigmas(names);
+                    require_all(flatten(gw.Sigmas) == expected, "Recomputed Sigma differs after a download failure");
+                }
+                if (!rank) std::printf("Periodic GW download failure and retry passed (GPU)\n");
+            }
         }
         {
             PeriodicPolarizability<double> chi(ao, aux);
