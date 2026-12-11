@@ -81,9 +81,10 @@ inline int count(const RI::Shape_Vector& s) {
     }
     return n;
 }
-// Cuts n items into `parts` consecutive ranges. Range b ends at
-// floor(n*(b+1)/parts); the carry keeps (n%parts)*b mod parts, so the product
-// n*b is never formed and cannot overflow.
+// Cuts n items into `parts` > 0 consecutive ranges. Range b ends at
+// floor(n*(b+1)/parts). The carry keeps (n%parts)*b mod parts and is compared
+// by subtraction, so neither n*b nor carry+extra is formed, and nothing
+// overflows over the `parts` advances.
 class EvenSplit {
 public:
     EvenSplit(std::size_t n, std::size_t parts) : base_(n/parts), extra_(n%parts), parts_(parts) {}
@@ -91,8 +92,8 @@ public:
     // Moves to the next range and returns its end.
     std::size_t advance() {
         end_ += base_;
-        carry_ += extra_;
-        if (carry_ >= parts_) { carry_ -= parts_; ++end_; }
+        if (carry_ >= parts_ - extra_) { carry_ -= parts_ - extra_; ++end_; }
+        else carry_ += extra_;
         return end_;
     }
 private:

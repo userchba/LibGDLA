@@ -288,6 +288,11 @@ private:
             if (target.owner.empty()) return;
             std::vector<std::vector<Term>> streams;
             std::vector<Term> batch;
+            // Batch b takes terms [floor(n*b/batches), floor(n*(b+1)/batches)) of
+            // each owner's n terms. Everything a batch needs is allocated before
+            // the agreement, so a failure on one rank stops all ranks before any
+            // exchange.
+            std::vector<EvenSplit> splits;
             std::size_t batches=0;
             verdict.run([&] {
                 streams.resize(static_cast<std::size_t>(ranks_));
@@ -299,14 +304,12 @@ private:
                 std::size_t widest=0;
                 for (const auto& s : streams) widest+=batches ? (s.size()+batches-1)/batches : 0;
                 batch.reserve(widest);
+                if (batches) {
+                    splits.reserve(streams.size());
+                    for (const auto& s : streams) splits.emplace_back(s.size(),batches);
+                }
             });
             verdict.agree();
-            if (!batches) return;
-            // Batch b takes terms [floor(n*b/batches), floor(n*(b+1)/batches)) of
-            // each owner's n terms.
-            std::vector<EvenSplit> splits;
-            splits.reserve(streams.size());
-            for (const auto& s : streams) splits.emplace_back(s.size(),batches);
             for (std::size_t b=0;b<batches;++b) {
                 for (std::size_t r=0;r<streams.size();++r) {
                     const auto first=streams[r].begin();

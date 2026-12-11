@@ -207,8 +207,8 @@ void schedule_invariance(int rank,int ranks,Cell period) {
     if (bad) MPI_Abort(MPI_COMM_WORLD,6);
 }
 
-// EvenSplit must reproduce floor(n*(b+1)/parts) even where n*(b+1)
-// overflows std::size_t. No allocation.
+// EvenSplit must reproduce floor(n*(b+1)/parts) even where n*(b+1) or the
+// carry plus remainder overflows std::size_t. No allocation.
 void even_split() {
     auto check=[](std::size_t n,std::size_t parts,std::size_t steps,auto reference) {
         periodic_detail::EvenSplit split(n,parts);
@@ -229,6 +229,11 @@ void even_split() {
         for (std::size_t parts : {std::size_t(3),std::size_t(7),std::size_t(1000),(std::size_t(1)<<40)+1}) {
             const std::size_t steps=std::min<std::size_t>(parts,4096);
             check(n,parts,steps,[&](std::size_t b){ return std::size_t(Wide(n)*b/parts); });
+            ++cases;
+        }
+    for (std::size_t parts : {top,top-1,top/2+1})
+        for (std::size_t n : {std::size_t(5),top/2,top-1,top}) {
+            check(n,parts,4096,[&](std::size_t b){ return std::size_t(Wide(n)*b/parts); });
             ++cases;
         }
 #endif

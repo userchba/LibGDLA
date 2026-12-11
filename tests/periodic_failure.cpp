@@ -151,6 +151,43 @@ int main(int argc, char** argv) {
             if (!rank)
                 std::printf("Periodic GW failure agreement passed (%s, %d failures)\n",
                             mode.empty() ? "CPU" : mode.c_str() + 2, fired);
+            if (mode.empty()) {
+                // Fail each allocation of one CPU cal_Sigmas on one rank in turn,
+                // the batch scheduler's included. Every rank must throw and keep
+                // the previous Sigma, and a later call must succeed. The names are
+                // built once: with the old libstdc++ string ABI each std::string
+                // allocates, and that allocation would fail in the caller.
+                const std::array<std::string, 3> names{"c", "w", "g"};
+                unsigned long long swept = 0, total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    gw.cal_Sigmas(names);
+                    counting = false;
+                    unsigned long long allocations = counted;
+                    MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    total += allocations;
+                    for (unsigned long long k = 1; k <= allocations; ++k) {
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { gw.cal_Sigmas(names); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any) && flatten(gw.Sigmas) == expected,
+                                    "A Sigma allocation failure did not reach every rank or changed Sigma");
+                        swept += any;
+                    }
+                }
+                require_all(swept == total, "Not every counted Sigma allocation failed");
+                gw.cal_Sigmas(names);
+                require_all(flatten(gw.Sigmas) == expected, "Recomputed Sigma differs after the sweep");
+                if (!rank)
+                    std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
+                                swept, total);
+            }
         }
         {
             PeriodicPolarizability<double> chi(ao, aux);
