@@ -280,8 +280,10 @@ private:
 #endif
         outputs.clear();
         // Consecutive walk terms often share one output owner. Each batch takes an
-        // equal slice of every owner's terms in walk order, so all ranks compute in
-        // every batch and each output still accumulates its terms in walk order.
+        // equal slice of every owner's terms in walk order, so every owner with
+        // terms left computes in each batch and each output still accumulates its
+        // terms in walk order. Slices hold equal term counts, not equal costs, and
+        // an owner with fewer terms than batches has empty slices.
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
             std::vector<std::vector<Term>> streams;
@@ -418,7 +420,12 @@ private:
                 MPI_Irecv(tile.ptr(),count(tile.shape),datatype<T>(),from,1,comm_->value,&requests.emplace_back());
             }
         }
-        if (!requests.empty()) MPI_Waitall(int(requests.size()),requests.data(),MPI_STATUSES_IGNORE);
+        // One MPI_Waitall takes at most INT_MAX requests.
+        for (std::size_t i=0;i<requests.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(requests.size()-i,INT_MAX));
+            MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
+            i+=static_cast<std::size_t>(n);
+        }
         verdict.run([&] {
             auto get=[&](Field f,const Key& k)->const Tile& {
                 return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});

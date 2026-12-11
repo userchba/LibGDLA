@@ -3,6 +3,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace {
 using namespace gdla::contractions;
@@ -154,6 +157,51 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
+// Each output accumulates its terms in walk order whatever the CPU panel
+// size and thread count, so Sigma must not change by a single bit. No output
+// may have two owners. Period 2x1x1 leaves fewer outputs than 8 ranks and
+// owners with fewer terms than panels.
+template<class T>
+void schedule_invariance(int rank,int ranks,Cell period) {
+    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
+    std::vector<std::vector<T>> first;
+    int bad=0,runs=0;
+    for (std::size_t panel : {1,2,7,32}) for (int nt : {1,3}) {
+#ifdef _OPENMP
+        const int saved=omp_get_max_threads();
+        omp_set_num_threads(nt);
+#else
+        if (nt!=1) continue;
+#endif
+        PeriodicGW<T> gw(ao,aux,panel);
+        gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
+        gw.cal_Sigmas({"c","w","g"});
+#ifdef _OPENMP
+        omp_set_num_threads(saved);
+#endif
+        std::vector<std::vector<T>> all;
+        for (auto [a,p] : ao) for (auto [b,q] : ao)
+            for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
+                for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
+                    auto k=std::make_pair(b,Cell{x,y,0});
+                    int present=gw.Sigmas.count(a) && gw.Sigmas.at(a).count(k);
+                    std::vector<T> value(p*q);
+                    if (present) std::copy_n(gw.Sigmas.at(a).at(k).ptr(),p*q,value.data());
+                    MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                    MPI_Allreduce(MPI_IN_PLACE,value.data(),int(p*q),periodic_detail::datatype<T>(),MPI_SUM,MPI_COMM_WORLD);
+                    if (present>1) bad=1;
+                    all.push_back(std::move(value));
+                }
+        if (!runs++) first=std::move(all);
+        else if (all!=first) bad=1;
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"schedule ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
+                        <<sizeof(T)<<" runs="<<runs<<" bitwise_equal="<<!bad<<std::endl;
+    if (bad) MPI_Abort(MPI_COMM_WORLD,6);
+}
+
 void wrapped_attachment(int rank,int ranks,bool gpu) {
     // A=0,B=1,I=1,J=0. Only term 22 has a stored Green block.
     PeriodicGW<> gw({{0,1},{1,1}},{{0,1},{1,1}},2);
@@ -251,6 +299,13 @@ int main(int argc,char** argv) {
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
+        if (!gpu) {
+            verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);
+            for (Cell period : {Cell{2,3,1},Cell{2,1,1}}) {
+                schedule_invariance<double>(rank,ranks,period);
+                schedule_invariance<std::complex<double>>(rank,ranks,period);
+            }
+        }
         if (gpu && ranks==1) streaming_panel(rank,ranks);
         if (gpu) {
             PeriodicGW<> gw(ao,aux);
