@@ -4,7 +4,6 @@
 #include <memory>
 #include <iterator>
 #include <cstdlib>
-#include <numeric>
 #include <string_view>
 #include <valarray>
 #include <ddla/ddla_config.h>
@@ -29,27 +28,54 @@ struct Comm {
     }
 };
 
-// Deals terms round-robin over their outputs in order of first appearance and
-// keeps each output's terms in their original order.
-inline void interleave_outputs(std::vector<Term>& terms) {
-    std::map<Key,std::size_t> lane_of;
-    std::vector<std::vector<Term>> lanes;
-    for (const Term& t : terms) {
-        const auto [it,fresh]=lane_of.try_emplace(t.out,lanes.size());
-        if (fresh) lanes.emplace_back();
-        lanes[it->second].push_back(t);
-    }
-    std::vector<std::size_t> active(lanes.size());
-    std::iota(active.begin(),active.end(),std::size_t{0});
-    terms.clear(); // Keeps the capacity, so the refill does not allocate.
-    for (std::size_t round=0;!active.empty();++round) {
-        std::size_t kept=0;
-        for (const std::size_t lane : active) {
-            terms.push_back(lanes[lane][round]);
-            if (round+1<lanes[lane].size()) active[kept++]=lane;
+// One linked list of indices per output, in first-appearance order.
+// The links become the old-to-new permutation as each index is consumed.
+class OutputLanes {
+    std::vector<std::size_t> heads_,next_;
+public:
+    explicit OutputLanes(const std::vector<Term>& terms) : next_(terms.size(),terms.size()) {
+        std::map<Key,std::size_t> tail;
+        for (std::size_t i=0;i<terms.size();++i) {
+            const auto [it,fresh]=tail.try_emplace(terms[i].out,i);
+            if (fresh) heads_.push_back(i);
+            else {
+                next_[it->second]=i;
+                it->second=i;
+            }
         }
-        active.resize(kept);
     }
+    // Consume each lane in order, dropping exhausted lanes after each round.
+    template<class Emit>
+    void walk(std::size_t chunk,Emit emit) const {
+        auto active=heads_;
+        while (!active.empty()) {
+            std::size_t kept=0;
+            for (std::size_t i : active) {
+                for (std::size_t k=0;k<chunk && i!=next_.size();++k) {
+                    const auto current=i;
+                    i=next_[current];
+                    emit(current);
+                }
+                if (i!=next_.size()) active[kept++]=i;
+            }
+            active.resize(kept);
+        }
+    }
+    void apply(std::vector<Term>& terms,std::size_t chunk) {
+        std::size_t pos=0;
+        walk(chunk,[&](std::size_t i){ next_[i]=pos++; });
+        for (std::size_t i=0;i<terms.size();++i) {
+            while (next_[i]!=i) {
+                const auto j=next_[i];
+                std::swap(terms[i],terms[j]);
+                std::swap(next_[i],next_[j]);
+            }
+        }
+    }
+};
+
+inline void interleave_outputs(std::vector<Term>& terms) {
+    OutputLanes(terms).apply(terms,1);
 }
 
 // Stage-local payload, in elements. Active receives plus idle buffers never

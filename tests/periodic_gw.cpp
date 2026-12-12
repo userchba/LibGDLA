@@ -263,8 +263,8 @@ void even_split() {
 }
 
 // interleave_outputs must deal terms round-robin over outputs in order of first
-// appearance, keep each output's terms in order, and reuse the input vector's
-// storage for the refill. The temporary lanes allocate separately.
+// appearance, keep each output's terms in order, and preserve the input vector's
+// storage. Temporary indices and the lane directory allocate separately.
 void interleave_order() {
     using periodic_detail::Term;
     using periodic_detail::Key;
