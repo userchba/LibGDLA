@@ -190,12 +190,12 @@ serially and BLAS can parallelize individual products. The same block
 can move to a different worker in the next panel.
 
 The CPU planner deals terms round-robin over each owner's outputs.
-In Close22, a remote W can otherwise be sent again in every panel that
-uses its output. Each owner compares groups of 1, 2 and 4 consecutive
-terms per output at the actual panel boundaries. It selects a larger
-group only if it reduces total remote X, W and C bytes while retaining
-at least as many panels with enough outputs for the team. All ranks
-exchange the selected widths before sending data. Close21 and Close12
+In Close22 each owner compares this schedule to the original walk order.
+If W is remote it also considers taking 2 or 4 consecutive terms per
+output. The planner counts each remote X, W and C block once per panel.
+It switches only for fewer remote bytes and at least as many panels with
+enough outputs for the team as when taking one term at a time. All ranks
+exchange the choices before sending data. Close21 and Close12
 keep walk order to reuse packed W·X products.
 
 Each CPU stage reuses receive storage by element count. On each rank

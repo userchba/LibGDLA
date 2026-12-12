@@ -92,6 +92,13 @@ if(BUILD_TESTING)
     set_tests_properties(periodic_gw_cpu_threads_2 PROPERTIES
         PROCESSORS 6 TIMEOUT 300
         ENVIRONMENT "OMP_NUM_THREADS=3;OMP_PROC_BIND=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;OMPI_MCA_hwloc_base_binding_policy=none")
+    # One thread on rank 0 and three on rank 1, with single-thread BLAS.
+    add_test(NAME periodic_gw_cpu_close22_owners_2
+        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --close22-owners)
+    set_tests_properties(periodic_gw_cpu_close22_owners_2 PROPERTIES
+        PROCESSORS 4 TIMEOUT 60
+        ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false;OMP_PROC_BIND=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;OMPI_MCA_hwloc_base_binding_policy=none")
     add_executable(gdla_periodic_chi0_test tests/periodic_chi0.cpp)
     target_include_directories(gdla_periodic_chi0_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
     target_link_libraries(gdla_periodic_chi0_test PRIVATE gdla OpenMP::OpenMP_CXX)

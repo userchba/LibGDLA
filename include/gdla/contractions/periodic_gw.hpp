@@ -86,6 +86,9 @@ inline void interleave_outputs(std::vector<Term>& terms) {
     OutputLanes(terms).apply(terms,1);
 }
 
+// Zero identifies the unmodified term stream. It is never a lane width.
+inline constexpr int close22_walk_order=0;
+
 // Close22 has one W per output. A wider turn can save repeated transfers
 // of a remote W, at the expense of C/X reuse and independent output tiles.
 // Score exactly the same owner slices and remote references as run_batch.
@@ -93,10 +96,17 @@ template<class T>
 std::size_t close22_chunk(const std::vector<Term>& terms,const OutputLanes& lanes,
                           const std::array<const Store<T>*,5>& data,const Basis& ao,
                           const Basis& aux,int owner,std::size_t batches,std::size_t team) {
-    if (batches<2 || terms.size()<=batches ||
-        std::none_of(lanes.heads().begin(),lanes.heads().end(),[&](std::size_t i) {
-            return data[W]->owner.at(terms[i].out)!=owner;
-        })) return 1;
+    if (batches<2 || terms.size()<=batches) return 1;
+    const bool remote_w=std::any_of(lanes.heads().begin(),lanes.heads().end(),
+        [&](std::size_t i){ return data[W]->owner.at(terms[i].out)!=owner; });
+    // In Close22 each W forms one run with distinct X and C keys. If all
+    // runs start on panel boundaries, walk order has no X/C reuse. Keep
+    // the local-W fast path for aligned panels (including MgO k444).
+    if (!remote_w && terms.size()%batches==0) {
+        const std::size_t panel=terms.size()/batches;
+        if (std::all_of(lanes.heads().begin(),lanes.heads().end(),
+                        [&](std::size_t i){ return i%panel==0; })) return 1;
+    }
 
     // Resolve ownership and dimensions only once per distinct operand.
     // The last panel stamp deduplicates a tile without a per-batch allocation.
@@ -113,12 +123,13 @@ std::size_t close22_chunk(const std::vector<Term>& terms,const OutputLanes& lane
     std::size_t stamp=0;
     std::size_t best=1,required=0;
     std::uint64_t best_elements=0;
-    for (std::size_t chunk : {1,2,4}) {
+    for (int chunk : {1,2,4,close22_walk_order}) {
+        if (!remote_w && (chunk==2 || chunk==4)) continue;
         EvenSplit split(terms.size(),batches);
         std::size_t pos=0,end=0,eligible=0;
         std::uint64_t elements=0;
         std::size_t outputs=0;
-        lanes.walk(chunk,[&](std::size_t index) {
+        auto score=[&](std::size_t index) {
             if (pos==end) {
                 end=split.advance();
                 ++stamp;
@@ -138,7 +149,12 @@ std::size_t close22_chunk(const std::vector<Term>& terms,const OutputLanes& lane
                 if (f==W) ++outputs; // In Close22 the W key is the output key.
             }
             if (++pos==end && outputs>=team) ++eligible;
-        });
+        };
+        if (chunk==close22_walk_order) {
+            for (std::size_t i=0;i<terms.size();++i) score(i);
+        } else {
+            lanes.walk(chunk,score);
+        }
         if (chunk==1) required=eligible;
         if (chunk==1 || (eligible>=required && elements<best_elements)) {
             best_elements=elements;
@@ -446,10 +462,10 @@ private:
         // equal slice of every owner's terms, so every owner with terms left
         // computes in each batch. Slices hold equal term counts, not equal costs,
         // and an owner with fewer terms than batches has empty slices. Each owner's
-        // terms are first dealt round-robin over its outputs, so one batch spans
-        // many outputs and its OpenMP team splits them; each output still
-        // accumulates its terms in walk order. Close21 and Close12 keep walk order
-        // because consecutive terms share one packed W-X product.
+        // terms are normally dealt round-robin over outputs, preserving
+        // per-output order. Close22 may retain the original stream to save
+        // transfers. Close21 and Close12 keep walk order because consecutive
+        // terms share one packed W-X product.
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
             std::vector<std::vector<Term>> streams;
@@ -497,8 +513,10 @@ private:
                 // same choices even if OpenMP team sizes differ across ranks.
                 MPI_Allgather(&local_chunk,1,MPI_INT,chunks.data(),1,MPI_INT,comm_->value);
                 verdict.run([&] {
-                    for (int r=0;r<ranks_;++r)
+                    for (int r=0;r<ranks_;++r) {
+                        if (chunks[r]==close22_walk_order) continue;
                         OutputLanes(streams[r]).apply(streams[r],chunks[r]);
+                    }
                 });
                 verdict.agree();
             }

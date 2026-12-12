@@ -6,9 +6,34 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+namespace {
+// Observe the actual collective in the two-rank integration test without
+// exposing a scheduler diagnostic on the public solver.
+struct Choices {
+    int calls=0;
+    std::array<int,2> widths{-1,-1};
+};
+thread_local std::optional<Choices> recording;
+}
+
+extern "C" int MPI_Allgather(const void* send,int n,MPI_Datatype type,
+                             void* recv,int m,MPI_Datatype result,MPI_Comm comm) {
+    const int rc=PMPI_Allgather(send,n,type,recv,m,result,comm);
+    if (recording && rc==MPI_SUCCESS && n==1 && m==1 && type==MPI_INT && result==MPI_INT) {
+        int size;
+        PMPI_Comm_size(comm,&size);
+        if (size==2) {
+            ++recording->calls;
+            std::copy_n(static_cast<const int*>(recv),2,recording->widths.begin());
+        }
+    }
+    return rc;
+}
 
 namespace {
 using namespace gdla::contractions;
@@ -68,13 +93,24 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 }
 
 template<class T>
-void verify(int rank,int ranks,Cell period,bool gpu) {
+void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
+            std::array<int,2> expected={-1,-1}) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
-    PeriodicGW<T> gw(ao,aux,7);
+    PeriodicGW<T> gw(ao,aux,panel);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
+    const bool check_choices=expected[0]>=0;
+    if (check_choices) recording.emplace();
     gw.cal_Sigmas({"c","w","g"});
+    if (check_choices) {
+        const auto observed=*recording;
+        recording.reset();
+        if (observed.calls!=1 || observed.widths!=expected)
+            throw std::runtime_error("Unexpected per-owner Close22 choices");
+        if (!rank) std::cout<<"close22 panel="<<panel<<" choices="<<observed.widths[0]
+                            <<","<<observed.widths[1]<<std::endl;
+    }
     Input<T> ref;
     if (!rank) {
         RI::GW<int,int,3,T> original;
@@ -88,6 +124,7 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
     }
     double error=0;
     int bad=0;
+    std::size_t local=0;
     for (auto [a,p] : ao) for (auto [b,q] : ao)
         for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
             for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
@@ -95,8 +132,10 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
                 int present=gw.Sigmas.count(a) && gw.Sigmas.at(a).count(k);
                 std::vector<T> value(p*q);
                 if (present) {
+                    ++local;
                     const auto& t=gw.Sigmas.at(a).at(k);
-                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q) bad=1;
+                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q ||
+                        !t.data || t.data->size()!=p*q) bad=1;
                     else std::copy_n(t.ptr(),p*q,value.data());
                 }
                 MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
@@ -104,6 +143,7 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
                 if (present>1) bad=1;
                 if (!rank) {
                     auto it=ref[a].find(k);
+                    if (check_choices && present!=int(it!=ref[a].end())) bad=1;
                     if (it!=ref[a].end() && it->second.norm(2)>1e-12 && present!=1) bad=1;
                     for (size_t i=0;i<p*q;++i) {
                         double d=std::abs(value[i]-(it==ref[a].end() ? T(0) : it->second.ptr()[i]));
@@ -112,6 +152,9 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
                     }
                 }
             }
+    std::size_t actual=0;
+    for (const auto& row : gw.Sigmas) actual+=row.second.size();
+    if (actual!=local) bad=1;
     if constexpr (std::is_same_v<T,double>) {
         GW api;
         api.use_atom_pairs(ao,aux);
@@ -368,6 +411,26 @@ void close22_schedule() {
                 throw std::runtime_error("Incorrect grouped Close22 order");
         }
     }
+    // With two outputs and seven threads no schedule can split either
+    // panel. Walk order receives two remote W blocks, all widths need four.
+    {
+        std::vector<Term> two;
+        for (int output=0;output<2;++output) {
+            const Key out{0,0,output,0,0};
+            w.owner[out]=1;
+            for (int k=0;k<32;++k) {
+                const Key in{0,0,output,k,0};
+                c.owner[in]=x.owner[in]=0;
+                two.push_back({out,{in,out,in}});
+            }
+        }
+        OutputLanes lanes(two);
+        if (close22_chunk(two,lanes,data,basis,basis,0,2,7)!=close22_walk_order)
+            throw std::runtime_error("Close22 retransmitted W without gaining parallelism");
+        // With two threads, both round-robin panels can instead run in parallel.
+        if (close22_chunk(two,lanes,data,basis,basis,0,2,2)!=1)
+            throw std::runtime_error("Close22 sacrificed eligible panels");
+    }
     // All remote C terms of one turn can share a large tile. A W-only
     // estimate would still pick four and retransmit C across batches.
     for (auto& t : terms) {
@@ -503,6 +566,16 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
+        if (argc>1 && std::string(argv[1])=="--close22-owners") {
+            if (ranks!=2) throw std::runtime_error("Close22 owner test needs two ranks");
+            omp_set_num_threads(rank==0 ? 1 : 3);
+            // Both ranks must observe the same two different choices. Reuse
+            // the independent LibRI comparison after each complete solve.
+            verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
+            verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+            MPI_Finalize();
+            return 0;
+        }
         check_screening_order(rank,ranks);
         if (!rank) { even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
