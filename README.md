@@ -2,6 +2,10 @@
 
 LibGDLA is a C++17 distributed matrix library built on MPI, LibDDLA, and LibRI. Its matrix interface supports real and complex single and double precision. A LibDDLA handle selects CPU or GPU execution. Use a CUDA-enabled or HIP-enabled LibDDLA installation for the corresponding device backend.
 
+For GW and χ₀, see the [tensor contraction tuning guide](docs/contraction-tuning.md)
+for layout choices, symmetry requirements, GPU options and ways to verify
+which optimizations ran.
+
 ## Matrix interface
 
 Include `<gdla/gdla.hpp>` for initialization, matrix multiplication, Cholesky, and no-pivot LU. Initialize MPI with at least `MPI_THREAD_FUNNELED` before creating a LibGDLA context. All ranks share the configured grid and agree on axis definitions, operations, and coefficients. Destroy matrices and their context before `MPI_Finalize`. Existing callers may continue to pass a configured LibDDLA handle to `gdla::Grid`. Each matrix selects storage at construction from the grid’s DDLA handle. A CPU handle allocates host storage. A GPU handle allocates device storage for the local dense buffer or each present sparse tile. A, B and C can also be constructed directly from the same configured handle.
