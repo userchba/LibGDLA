@@ -176,7 +176,39 @@ selects distributed dense half-products and atom-pair closures.
 
 ### Periodic CWCG on CPU and GPU
 
-For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. CPU panels default to 32 terms per rank. Each CPU panel takes an equal share of every rank's terms, so every rank with terms left computes in each panel. Each rank's terms are first dealt round-robin over its outputs, so a panel spans many outputs and the OpenMP team splits them across threads; the Close21 and Close12 closures keep the term order because consecutive terms reuse one packed W·X product. Each CPU stage reuses receive storage by element count. On each rank the total live receive payload is bounded by twice that stage's largest batch so far. Only idle buffers are evicted. On 4 ranks × 7 cores with MgO k444 inputs, one Σ call took 203 s, against 263 s with one output per panel and fresh buffers and 920 s when panels followed the term order. The shares have equal term counts, not equal costs, so terms with very different atom basis sizes can still leave the ranks unbalanced, and a rank with fewer terms than panels sits out some panels. Each output accumulates its terms in walk order for every panel size. Σ is therefore the same for every panel size when each GEMM returns the same bits for any BLAS thread count and whether or not it runs inside an OpenMP team; otherwise the panel size can change which GEMMs run threaded or inside the team, and with it the last bits. OpenBLAS 0.3.29 does not guarantee the second condition: for the MgO k444 Σ shapes, a GEMM called inside a team differed from the same call outside it by up to 5e-15. GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.
+For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build.
+
+CPU panels default to 32 terms per rank. The planner splits each owner's
+terms as evenly as possible across panels. Equal term counts can have
+different costs when basis sizes vary. An owner with fewer terms than
+panels has some empty slices.
+
+Within a panel, one worker accumulates all contributions to a given
+output block in walk order. Different output blocks can run concurrently.
+If there are fewer output blocks than threads, the outer loop runs
+serially and BLAS can parallelize individual products. The same block
+can move to a different worker in the next panel.
+
+The CPU planner deals terms round-robin over each owner's outputs.
+In Close22, a remote W can otherwise be sent again in every panel that
+uses its output. Each owner compares groups of 1, 2 and 4 consecutive
+terms per output at the actual panel boundaries. It selects a larger
+group only if it reduces total remote X, W and C bytes while retaining
+at least as many panels with enough outputs for the team. All ranks
+exchange the selected widths before sending data. Close21 and Close12
+keep walk order to reuse packed W·X products.
+
+Each CPU stage reuses receive storage by element count. On each rank
+the live receive payload, including idle buffers, is bounded by twice the
+largest batch receive payload seen in that stage. Only idle buffers can
+be evicted. Reusing storage still requires receiving the current data.
+
+Accumulation order is independent of panel size. Bitwise equality also
+requires reproducible GEMMs across BLAS thread counts and OpenMP
+execution contexts. With OpenBLAS 0.3.29, MgO k444 GEMMs inside and
+outside an active team differed by up to 5e-15 even with one BLAS thread.
+
+GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.
 
 A persistent numerical block has one owner for its oriented atom pair and centered relative translation. Setters sum additive rank contributions and periodic aliases before strict max-norm screening, then balance surviving blocks by bytes. Each output owner computes and keeps its entire block. The calculation forms one distributed pair intermediate at a time and transfers requested operand blocks directly from their owners for each batch. Sparse key directories are replicated.
 

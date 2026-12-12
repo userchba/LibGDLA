@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <valarray>
+#include <unordered_map>
 #include <ddla/ddla_config.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -35,15 +36,22 @@ class OutputLanes {
 public:
     explicit OutputLanes(const std::vector<Term>& terms) : next_(terms.size(),terms.size()) {
         std::map<Key,std::size_t> tail;
-        for (std::size_t i=0;i<terms.size();++i) {
-            const auto [it,fresh]=tail.try_emplace(terms[i].out,i);
-            if (fresh) heads_.push_back(i);
+        for (std::size_t i=0;i<terms.size();) {
+            // In Close22 each output is already one contiguous run.
+            const auto first=i++;
+            while (i<terms.size() && terms[i].out==terms[first].out) {
+                next_[i-1]=i;
+                ++i;
+            }
+            const auto [it,fresh]=tail.try_emplace(terms[first].out,i-1);
+            if (fresh) heads_.push_back(first);
             else {
-                next_[it->second]=i;
-                it->second=i;
+                next_[it->second]=first;
+                it->second=i-1;
             }
         }
     }
+    const std::vector<std::size_t>& heads() const { return heads_; }
     // Consume each lane in order, dropping exhausted lanes after each round.
     template<class Emit>
     void walk(std::size_t chunk,Emit emit) const {
@@ -76,6 +84,68 @@ public:
 
 inline void interleave_outputs(std::vector<Term>& terms) {
     OutputLanes(terms).apply(terms,1);
+}
+
+// Close22 has one W per output. A wider turn can save repeated transfers
+// of a remote W, at the expense of C/X reuse and independent output tiles.
+// Score exactly the same owner slices and remote references as run_batch.
+template<class T>
+std::size_t close22_chunk(const std::vector<Term>& terms,const OutputLanes& lanes,
+                          const std::array<const Store<T>*,5>& data,const Basis& ao,
+                          const Basis& aux,int owner,std::size_t batches,std::size_t team) {
+    if (batches<2 || terms.size()<=batches ||
+        std::none_of(lanes.heads().begin(),lanes.heads().end(),[&](std::size_t i) {
+            return data[W]->owner.at(terms[i].out)!=owner;
+        })) return 1;
+
+    // Resolve ownership and dimensions only once per distinct operand.
+    // The last panel stamp deduplicates a tile without a per-batch allocation.
+    struct Ref { std::size_t stamp=0; int elements=0; };
+    struct Hash {
+        std::size_t operator()(const Key& k) const noexcept {
+            std::size_t h=0;
+            for (int x : k) h=h*1000003u+static_cast<unsigned>(x);
+            return h;
+        }
+    };
+    std::array<std::unordered_map<Key,Ref,Hash>,3> refs;
+    const auto ops=operands(Stage::Close22);
+    std::size_t stamp=0;
+    std::size_t best=1,required=0;
+    std::uint64_t best_elements=0;
+    for (std::size_t chunk : {1,2,4}) {
+        EvenSplit split(terms.size(),batches);
+        std::size_t pos=0,end=0,eligible=0;
+        std::uint64_t elements=0;
+        std::size_t outputs=0;
+        lanes.walk(chunk,[&](std::size_t index) {
+            if (pos==end) {
+                end=split.advance();
+                ++stamp;
+                outputs=0;
+            }
+            const auto& t=terms[index];
+            for (int i=0;i<ops.count;++i) {
+                const auto f=ops.field[i];
+                const auto& k=t.input[i];
+                const auto [it,fresh]=refs[i].try_emplace(k);
+                auto& ref=it->second;
+                if (fresh && data[f]->owner.at(k)!=owner)
+                    ref.elements=count(shape(f,k,ao,aux));
+                if (ref.stamp==stamp) continue;
+                ref.stamp=stamp;
+                elements+=ref.elements;
+                if (f==W) ++outputs; // In Close22 the W key is the output key.
+            }
+            if (++pos==end && outputs>=team) ++eligible;
+        });
+        if (chunk==1) required=eligible;
+        if (chunk==1 || (eligible>=required && elements<best_elements)) {
+            best_elements=elements;
+            best=chunk;
+        }
+    }
+    return best;
 }
 
 // Stage-local payload, in elements. Active receives plus idle buffers never
@@ -390,15 +460,29 @@ private:
             // exchange.
             std::vector<EvenSplit> splits;
             std::size_t batches=0;
+            std::vector<int> chunks;
+            int local_chunk=1;
             verdict.run([&] {
                 streams.resize(static_cast<std::size_t>(ranks_));
+                auto it=target.owner.end();
                 walk(stage,tmp,[&](const Term& term){
-                    const auto it=target.owner.find(term.out);
+                    // Close22 emits all contributions to one W together.
+                    if (stage!=Stage::Close22 || it==target.owner.end() || it->first!=term.out)
+                        it=target.owner.find(term.out);
                     if (it!=target.owner.end()) streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
-                if (stage!=Stage::Close21 && stage!=Stage::Close12)
-                    for (auto& s : streams) interleave_outputs(s);
                 for (const auto& s : streams) batches=std::max(batches,(s.size()+limit_-1)/limit_);
+                if (stage==Stage::Close22) {
+                    chunks.resize(ranks_);
+                    int team=1;
+#ifdef _OPENMP
+                    team=omp_get_max_threads();
+#endif
+                    const auto& s=streams[rank_];
+                    local_chunk=static_cast<int>(close22_chunk(s,OutputLanes(s),data,ao_,aux_,rank_,batches,team));
+                } else if (stage!=Stage::Close21 && stage!=Stage::Close12) {
+                    for (auto& s : streams) interleave_outputs(s);
+                }
                 std::size_t widest=0;
                 for (const auto& s : streams) widest+=batches ? (s.size()+batches-1)/batches : 0;
                 batch.reserve(widest);
@@ -408,6 +492,16 @@ private:
                 }
             });
             verdict.agree();
+            if (stage==Stage::Close22) {
+                // Each owner scores only its own terms. All senders follow the
+                // same choices even if OpenMP team sizes differ across ranks.
+                MPI_Allgather(&local_chunk,1,MPI_INT,chunks.data(),1,MPI_INT,comm_->value);
+                verdict.run([&] {
+                    for (int r=0;r<ranks_;++r)
+                        OutputLanes(streams[r]).apply(streams[r],chunks[r]);
+                });
+                verdict.agree();
+            }
             // Released with the stage, so it never holds another stage's tile shapes.
             ReceivePool<T> pool;
             for (std::size_t b=0;b<batches;++b) {

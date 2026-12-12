@@ -338,6 +338,47 @@ void interleave_order() {
     std::cout<<"interleave_outputs cases="<<cases<<" ok"<<std::endl;
 }
 
+void close22_schedule() {
+    using namespace periodic_detail;
+    Store<double> c,w,x;
+    const std::array<const Store<double>*,5> data{&c,&w,nullptr,&x,nullptr};
+    const periodic_detail::Basis basis{{0,1}};
+    std::vector<Term> terms;
+    for (int output=0;output<8;++output) {
+        const Key out{0,0,output,0,0};
+        w.owner[out]=1;
+        for (int k=0;k<4;++k) {
+            const Key in{0,0,output,k,0};
+            c.owner[in]=x.owner[in]=0;
+            terms.push_back({out,{in,out,in}});
+        }
+    }
+    // Eight terms per slice. A turn of four leaves two independent
+    // outputs per slice, a turn of two leaves four, and singles leave eight.
+    for (int team : {2,3,7}) {
+        auto actual=terms;
+        OutputLanes lanes(actual);
+        const auto chunk=close22_chunk(actual,lanes,data,basis,basis,0,4,team);
+        const std::size_t want=team==2 ? 4 : team==3 ? 2 : 1;
+        if (chunk!=want) throw std::runtime_error("Incorrect Close22 group width");
+        lanes.apply(actual,chunk);
+        for (std::size_t i=0;i<actual.size();++i) {
+            const auto& expected=terms[(i/chunk%8)*4+(i/(8*chunk))*chunk+i%chunk];
+            if (actual[i].out!=expected.out || actual[i].input!=expected.input)
+                throw std::runtime_error("Incorrect grouped Close22 order");
+        }
+    }
+    // All remote C terms of one turn can share a large tile. A W-only
+    // estimate would still pick four and retransmit C across batches.
+    for (auto& t : terms) {
+        t.input[2]={0,0,0,t.input[0][3],0};
+        c.owner[t.input[2]]=1;
+    }
+    const periodic_detail::Basis large{{0,8}};
+    if (close22_chunk(terms,OutputLanes(terms),data,large,basis,0,4,2)!=1)
+        throw std::runtime_error("Close22 ignored remote C reuse");
+}
+
 // The same storage can serve a new shape, but never two live receives.
 void receive_pool() {
     using Tile=RI::Tensor<double>;
@@ -463,7 +504,7 @@ int main(int argc,char** argv) {
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
         check_screening_order(rank,ranks);
-        if (!rank) { even_split(); interleave_order(); receive_pool(); }
+        if (!rank) { even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
