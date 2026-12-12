@@ -338,6 +338,37 @@ void interleave_order() {
     std::cout<<"interleave_outputs cases="<<cases<<" ok"<<std::endl;
 }
 
+// The same storage can serve a new shape, but never two live receives.
+void receive_pool() {
+    using Tile=RI::Tensor<double>;
+    periodic_detail::ReceivePool<double> pool;
+    Tile first({2,3},pool.acquire(6));
+    std::fill_n(first.ptr(),6,std::numeric_limits<double>::quiet_NaN());
+    std::weak_ptr<std::valarray<double>> previous=first.data;
+    pool.release(std::move(first.data));
+    Tile a({3,2},pool.acquire(6)), b({1,6},pool.acquire(6));
+    if (previous.lock()!=a.data || a.ptr()==b.ptr() || a.shape[0]!=3 || a.shape[1]!=2)
+        throw std::runtime_error("Incorrect receive pool reuse or alias");
+    double x[]={1,2,3,4,5,6}, y[]={7,8,9,10,11,12};
+    MPI_Request req[4];
+    MPI_Irecv(a.ptr(),6,MPI_DOUBLE,0,0,MPI_COMM_SELF,&req[0]);
+    MPI_Irecv(b.ptr(),6,MPI_DOUBLE,0,0,MPI_COMM_SELF,&req[1]);
+    MPI_Isend(x,6,MPI_DOUBLE,0,0,MPI_COMM_SELF,&req[2]);
+    MPI_Isend(y,6,MPI_DOUBLE,0,0,MPI_COMM_SELF,&req[3]);
+    MPI_Waitall(4,req,MPI_STATUSES_IGNORE);
+    if (!std::equal(x,x+6,a.ptr()) || !std::equal(y,y+6,b.ptr()))
+        throw std::runtime_error("Incorrect receive pool overwrite");
+    pool.release(std::move(a.data));
+    pool.release(std::move(b.data));
+    // Many disjoint size classes must stay bounded even during checkout.
+    for (std::size_t n=1;n<=12;++n) {
+        auto buffer=pool.acquire(n);
+        if (pool.live_elements()>24) throw std::runtime_error("Receive pool exceeded budget");
+        pool.release(std::move(buffer));
+    }
+    if (!previous.expired()) throw std::runtime_error("Idle receive was never evicted");
+}
+
 void wrapped_attachment(int rank,int ranks,bool gpu) {
     // A=0,B=1,I=1,J=0. Only term 22 has a stored Green block.
     PeriodicGW<> gw({{0,1},{1,1}},{{0,1},{1,1}},2);
@@ -432,7 +463,7 @@ int main(int argc,char** argv) {
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
         check_screening_order(rank,ranks);
-        if (!rank) { even_split(); interleave_order(); }
+        if (!rank) { even_split(); interleave_order(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);

@@ -2,6 +2,7 @@
 #pragma once
 #include "detail/periodic_products.hpp"
 #include <memory>
+#include <iterator>
 #include <cstdlib>
 #include <numeric>
 #include <string_view>
@@ -51,10 +52,43 @@ inline void interleave_outputs(std::vector<Term>& terms) {
     }
 }
 
-// Receive buffers by element count, reused by the batches of one stage.
-// MPI_Irecv overwrites a whole buffer, so a reused buffer needs no zero fill.
+// Stage-local payload, in elements. Active receives plus idle buffers never
+// exceed twice the largest batch seen so far. Only idle buffers can be evicted.
 template<class T>
-using ReceivePool=std::map<std::size_t,std::vector<std::shared_ptr<std::valarray<T>>>>;
+class ReceivePool {
+    using Buffer=std::shared_ptr<std::valarray<T>>;
+    std::map<std::size_t,std::vector<Buffer>> spare_;
+    std::size_t active_=0, largest_=0, live_=0;
+public:
+    Buffer acquire(std::size_t n) {
+        active_+=n;
+        largest_=std::max(largest_,active_);
+        auto it=spare_.find(n);
+        if (it!=spare_.end() && !it->second.empty()) {
+            auto buffer=std::move(it->second.back());
+            it->second.pop_back();
+            return buffer;
+        }
+        // Evict largest idle tiles first to free space with few releases.
+        while (live_+n>2*largest_) {
+            auto last=std::prev(spare_.end());
+            if (!last->second.empty()) {
+                live_-=last->first;
+                last->second.pop_back();
+            }
+            if (last->second.empty()) spare_.erase(last);
+        }
+        live_+=n;
+        return std::make_shared<std::valarray<T>>(n);
+    }
+    // Called only after all MPI requests and all worker reads are complete.
+    void release(Buffer buffer) {
+        const auto n=buffer->size();
+        spare_[n].push_back(std::move(buffer));
+        active_-=n;
+    }
+    std::size_t live_elements() const { return live_; }
+};
 
 inline std::unique_ptr<Comm> duplicate_comm(MPI_Comm comm,Verdict& verdict) {
     std::unique_ptr<Comm> next;
@@ -456,11 +490,8 @@ private:
                 else if (destinations.count(rank_)) {
                     const auto tile_shape=shape(ref.first,ref.second,ao_,aux_);
                     const auto n=static_cast<std::size_t>(count(tile_shape));
-                    auto& spare=pool[n];
-                    std::shared_ptr<std::valarray<T>> buffer;
-                    if (spare.empty()) buffer=std::make_shared<std::valarray<T>>(n);
-                    else { buffer=std::move(spare.back()); spare.pop_back(); }
-                    received.try_emplace(ref,Tile(tile_shape,std::move(buffer)));
+                    // MPI overwrites the entire tile, including on a shape change.
+                    received.try_emplace(ref,Tile(tile_shape,pool.acquire(n)));
                     ++messages;
                 }
             }
@@ -527,7 +558,7 @@ private:
                 }
             }
             if (worker_error) std::rethrow_exception(worker_error);
-            for (auto& [ref,tile] : received) pool[tile.data->size()].push_back(std::move(tile.data));
+            for (auto& [ref,tile] : received) pool.release(std::move(tile.data));
         });
     }
 };
