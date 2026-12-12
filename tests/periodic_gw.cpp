@@ -160,12 +160,11 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
-// Each output accumulates its terms in walk order whatever the CPU panel
-// size and OpenMP team, so Sigma must compare exactly equal (operator==, so
-// +0 and -0 match) in every run. CTest pins BLAS to one thread, which keeps
-// that independent of the BLAS library. The runs use one thread and the
-// whole OMP_NUM_THREADS team. No output may have two owners. Period 2x1x1
-// leaves owners with no terms and owners with fewer terms than panels.
+// Check term order exactly in interleave_order(). With a single OpenMP
+// thread, compare each panel with the serial reference exactly. In an
+// active team even a single-threaded BLAS can round a GEMM differently.
+// Keep the local key set and shape fixed across runs, including zero tiles.
+// Period 2x1x1 also exercises ranks with empty slices.
 template<class T>
 void schedule_invariance(int rank,int ranks,Cell period) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
@@ -187,25 +186,46 @@ void schedule_invariance(int rank,int ranks,Cell period) {
 #ifdef _OPENMP
         omp_set_num_threads(team);
 #endif
+        // Compare locally so a move to a different owner cannot be hidden
+        // by summing values. Empty vectors denote absent tiles on this rank.
         std::vector<std::vector<T>> all;
+        std::vector<int> owners;
+        std::size_t local=0;
         for (auto [a,p] : ao) for (auto [b,q] : ao)
             for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
                 for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
                     auto k=std::make_pair(b,Cell{x,y,0});
-                    int present=gw.Sigmas.count(a) && gw.Sigmas.at(a).count(k);
-                    std::vector<T> value(p*q);
-                    if (present) std::copy_n(gw.Sigmas.at(a).at(k).ptr(),p*q,value.data());
-                    MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
-                    MPI_Allreduce(MPI_IN_PLACE,value.data(),int(p*q),periodic_detail::datatype<T>(),MPI_SUM,MPI_COMM_WORLD);
-                    if (present>1) bad=1;
-                    all.push_back(std::move(value));
+                    const bool present=gw.Sigmas.count(a) && gw.Sigmas.at(a).count(k);
+                    owners.push_back(present);
+                    auto& value=all.emplace_back();
+                    if (!present) continue;
+                    ++local;
+                    const auto& t=gw.Sigmas.at(a).at(k);
+                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q ||
+                        !t.data || t.data->size()!=p*q) { bad=1; continue; }
+                    value.assign(t.ptr(),t.ptr()+p*q);
+                    for (const T& v : value) if (!std::isfinite(std::abs(v))) bad=1;
                 }
-        if (!runs++) first=std::move(all);
-        else if (all!=first) bad=1;
+        std::size_t actual=0;
+        for (const auto& row : gw.Sigmas) actual+=row.second.size();
+        if (local!=actual) bad=1; // Unexpected key outside the fixture.
+        MPI_Allreduce(MPI_IN_PLACE,owners.data(),int(owners.size()),MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        for (int n : owners) if (n>1) bad=1;
+        if (!runs++) { first=std::move(all); continue; }
+        for (std::size_t i=0;i<all.size();++i) {
+            if (all[i].size()!=first[i].size()) { bad=1; continue; }
+            for (std::size_t j=0;j<all[i].size();++j) {
+                const T a=all[i][j], b=first[i][j];
+                // A small absolute floor covers cancellation in this fixture.
+                const double scale=std::max({1.,std::abs(a),std::abs(b)});
+                const double tol=128*std::numeric_limits<double>::epsilon()*scale;
+                if (nt==1 ? a!=b : std::abs(a-b)>tol) bad=1;
+            }
+        }
     }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"schedule ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
-                        <<sizeof(T)<<" threads="<<team<<" runs="<<runs<<" exact_equal="<<!bad<<std::endl;
+                        <<sizeof(T)<<" threads="<<team<<" runs="<<runs<<" schedule_ok="<<!bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,6);
 }
 
@@ -243,9 +263,11 @@ void even_split() {
 }
 
 // interleave_outputs must deal terms round-robin over outputs in order of first
-// appearance, keep each output's terms in order, and refill without reallocating.
+// appearance, keep each output's terms in order, and reuse the input vector's
+// storage for the refill. The temporary lanes allocate separately.
 void interleave_order() {
     using periodic_detail::Term;
+    using periodic_detail::Key;
     auto make=[](const std::vector<int>& outs) {
         std::vector<Term> terms;
         for (std::size_t i=0;i<outs.size();++i)
@@ -254,11 +276,11 @@ void interleave_order() {
     };
     auto reference=[](const std::vector<Term>& terms) {
         std::vector<std::vector<Term>> lanes;
-        std::vector<int> seen;
+        std::vector<Key> seen;
         for (const auto& t : terms) {
-            const auto it=std::find(seen.begin(),seen.end(),t.out[0]);
+            const auto it=std::find(seen.begin(),seen.end(),t.out);
             const auto lane=std::size_t(it-seen.begin());
-            if (it==seen.end()) { seen.push_back(t.out[0]); lanes.emplace_back(); }
+            if (it==seen.end()) { seen.push_back(t.out); lanes.emplace_back(); }
             lanes[lane].push_back(t);
         }
         std::vector<Term> out;
@@ -268,7 +290,7 @@ void interleave_order() {
     };
     auto same=[](const std::vector<Term>& a,const std::vector<Term>& b) {
         if (a.size()!=b.size()) return false;
-        for (std::size_t i=0;i<a.size();++i) if (a[i].out!=b[i].out || a[i].input[0]!=b[i].input[0]) return false;
+        for (std::size_t i=0;i<a.size();++i) if (a[i].out!=b[i].out || a[i].input!=b[i].input) return false;
         return true;
     };
     auto check=[&](const std::vector<int>& outs) {
@@ -280,6 +302,15 @@ void interleave_order() {
         if (!same(terms,expected) || terms.data()!=data || terms.capacity()!=capacity)
             throw std::runtime_error("interleave_outputs order or allocation is wrong");
     };
+    // Partner and translation components also distinguish output keys.
+    {
+        auto terms=make({5,5,5,5,5,5,5});
+        for (int d=1;d<5;++d) terms[d+1].out[d]=1;
+        for (auto& t : terms) { t.input[1]=t.out; t.input[2]=t.input[0]; }
+        const auto expected=reference(terms);
+        periodic_detail::interleave_outputs(terms);
+        if (!same(terms,expected)) throw std::runtime_error("interleave_outputs lost a key component");
+    }
     check({});
     check({7});
     check({2,2,2});
@@ -293,7 +324,7 @@ void interleave_order() {
                 throw std::runtime_error("interleave_outputs order is wrong");
     }
     std::uint64_t state=12345;
-    int cases=4;
+    int cases=5;
     for (int trial=0;trial<500;++trial,++cases) {
         state=state*6364136223846793005ull+1442695040888963407ull;
         const std::size_t n=(state>>33)%200, outputs=1+(state>>17)%40;
