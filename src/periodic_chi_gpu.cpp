@@ -72,4 +72,82 @@ void copy_chi_tiles(void* stream,const ChiCopy* device_copies,std::size_t count,
     }
 }
 
+namespace {
+
+template<int ScalarBytes>
+__device__ inline double load_abs_element(const void* data,std::size_t i);
+
+template<>
+__device__ inline double load_abs_element<4>(const void* data,std::size_t i) {
+    return static_cast<double>(fabsf(static_cast<const float*>(data)[i]));
+}
+
+template<>
+__device__ inline double load_abs_element<8>(const void* data,std::size_t i) {
+    return fabs(static_cast<const double*>(data)[i]);
+}
+
+template<>
+__device__ inline double load_abs_element<16>(const void* data,std::size_t i) {
+    const double2 v=static_cast<const double2*>(data)[i];
+    return hypot(v.x,v.y);
+}
+
+template<int ScalarBytes>
+__global__ void block_max_norms_kernel(const BlockNormSpec* specs,double* norms) {
+    __shared__ double shared[256];
+    const auto spec=specs[blockIdx.x];
+    double local_max=0.0;
+    for (std::size_t i=threadIdx.x;i<spec.size;i+=blockDim.x) {
+        const double v=load_abs_element<ScalarBytes>(spec.data,i);
+        if (v>local_max) local_max=v;
+    }
+    shared[threadIdx.x]=local_max;
+    __syncthreads();
+    for (unsigned stride=128;stride>0;stride>>=1) {
+        if (threadIdx.x<stride && shared[threadIdx.x+stride]>shared[threadIdx.x]) {
+            shared[threadIdx.x]=shared[threadIdx.x+stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x==0) norms[blockIdx.x]=shared[0];
+}
+
+} // namespace
+
+void compute_block_max_norms(void* stream,const BlockNormSpec* device_specs,
+                             std::size_t count,int scalar_bytes,
+                             double* device_norms) {
+    if (!count) return;
+#if defined(__HIPCC__)
+    auto queue=static_cast<hipStream_t>(stream);
+#else
+    auto queue=static_cast<cudaStream_t>(stream);
+#endif
+    constexpr unsigned block=256;
+    while (count) {
+        const auto n=unsigned(std::min<std::size_t>(65535,count));
+        switch (scalar_bytes) {
+        case 4:
+            block_max_norms_kernel<4><<<n,block,0,queue>>>(device_specs,device_norms);
+            break;
+        case 8:
+            block_max_norms_kernel<8><<<n,block,0,queue>>>(device_specs,device_norms);
+            break;
+        case 16:
+            block_max_norms_kernel<16><<<n,block,0,queue>>>(device_specs,device_norms);
+            break;
+        default:
+            throw std::invalid_argument("Unsupported periodic block norm device element size");
+        }
+        const auto status=GPU_RUNTIME(GetLastError)();
+        if (status!=gpu::success)
+            throw std::runtime_error(std::string("Periodic block norm reduction: ")+
+                                     GPU_RUNTIME(GetErrorString)(status));
+        device_specs+=n;
+        device_norms+=n;
+        count-=n;
+    }
+}
+
 } // namespace gdla::contractions::periodic_detail

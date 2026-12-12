@@ -240,28 +240,34 @@ struct Store {
     std::map<Key,RI::Tensor<T>> local;
 };
 
-template<class T>
-Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao,const Basis& aux,
-                    Field f,const Native<T>& input,double threshold) {
+template<class T, class ShapeFn>
+Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
+                           ShapeFn shape_fn,const Native<T>& input,double threshold) {
     using Tile = RI::Tensor<T>;
     std::map<Key,std::vector<const Tile*>> aliases;
     bool valid = true;
     for (const auto& [a,row] : input) for (const auto& [br,t] : row) {
         if (t.empty()) continue;
         auto k = key(a,br.first,displacement(br.second,{},{},period));
-        if (!ao.count(a) || !ao.count(br.first)) { valid=false; continue; }
-        auto expected = shape(f,k,ao,aux);
-        if (!std::equal(t.shape.begin(),t.shape.end(),expected.begin(),expected.end())) valid=false;
+        RI::Shape_Vector expected;
+        try {
+            expected = shape_fn(k);
+        } catch (...) {
+            valid = false;
+            continue;
+        }
+        if (t.shape.size() != expected.size() ||
+            !std::equal(t.shape.begin(),t.shape.end(),expected.begin(),expected.end())) valid=false;
         else aliases[k].push_back(&t);
     }
-    require(comm,valid,"Invalid periodic GW input atom or shape");
+    require(comm,valid,"Invalid periodic input atom or shape");
     std::vector<Key> keys;
     for (const auto& it : aliases) keys.push_back(it.first);
     std::map<Key,std::vector<int>> senders;
     visit_keys(comm,rank,ranks,keys,[&](auto k,int r){ senders[k].push_back(r); });
     keys.clear();
     for (const auto& it : senders) keys.push_back(it.first);
-    auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape(f,k,ao,aux)));};
+    auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape_fn(k)));};
     auto first = place(keys,ranks,weight);
     auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
         std::vector<MPI_Request> reqs;
@@ -292,7 +298,7 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
     for (const auto& [k,contributors] : senders) {
         int owner = first.at(k);
         if (rank!=owner && !aliases.count(k)) continue;
-        auto dims = shape(f,k,ao,aux);
+        auto dims = shape_fn(k);
         int n = count(dims);
         for (int r : contributors) {
             if (rank==r) {
@@ -321,7 +327,7 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
     for (const auto& [k,contributors] : senders) {
         int owner = first.at(k);
         if (rank!=owner) continue;
-        auto dims = shape(f,k,ao,aux);
+        auto dims = shape_fn(k);
         int n = count(dims);
         Tile sum(dims);
         for (int r : contributors) {
@@ -360,7 +366,7 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
             buf.resize(off+static_cast<std::size_t>(n));
             std::copy_n(node.mapped().ptr(),n,buf.data()+off);
         } else {
-            recv_items[from].emplace_back(k,count(shape(f,k,ao,aux)));
+            recv_items[from].emplace_back(k,count(shape_fn(k)));
         }
     }
     for (const auto& [peer,items] : recv_items) {
@@ -373,12 +379,19 @@ Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao
         const auto& buf = recv_bufs.at(peer);
         std::size_t off=0;
         for (const auto& [k,n] : items) {
-            Tile tile(shape(f,k,ao,aux));
+            Tile tile(shape_fn(k));
             std::copy_n(buf.data()+off,n,tile.ptr());
             result.local.emplace(k,std::move(tile));
             off += static_cast<std::size_t>(n);
         }
     }
     return result;
+}
+
+template<class T>
+Store<T> distribute(MPI_Comm comm,int rank,int ranks,Cell period,const Basis& ao,const Basis& aux,
+                    Field f,const Native<T>& input,double threshold) {
+    return distribute_shaped(comm,rank,ranks,period,
+        [&](const Key& k) { return shape(f,k,ao,aux); },input,threshold);
 }
 } // namespace gdla::contractions::periodic_detail

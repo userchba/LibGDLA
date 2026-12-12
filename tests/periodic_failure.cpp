@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
             const auto expected = flatten(gw.Sigmas);
 #if DDLA_HAS_GPU
             if (!mode.empty())
-                check_setup_failure(gw, sizeof(periodic_detail::PeriodicDevice<double>), rank);
+                check_setup_failure(gw, sizeof(periodic_detail::PeriodicLoop3Device<double>), rank);
 #endif
             require_all(flatten(gw.Sigmas) == expected, "Failed setup changed the previous Sigma");
             // Tile payload sizes of the inputs, intermediates and Sigma.
@@ -201,19 +201,29 @@ int main(int argc, char** argv) {
                     std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
                                 swept, total);
             } else {
-                // The GPU route clears Sigma before it runs. The last host
-                // allocation of a cal_Sigmas builds a downloaded Sigma block. A
-                // failure there on one rank must throw on every rank and leave
-                // every rank without a Sigma, and a later call must succeed.
+                // The GPU route clears Sigma before it runs. Target the middle
+                // of the Sigma download allocations so minor host allocation
+                // jitter inside async GPU event/driver runtimes cannot overshoot
+                // the download phase. A failure there on one rank must throw on
+                // every rank and leave every rank without a Sigma, and a later
+                // call must succeed.
                 require_all(!expected.empty(), "Every rank must own Sigma blocks");
                 for (int victim = 0; victim < ranks; ++victim) {
+                    gw.cal_Sigmas_device(names);
+                    counted = 0;
+                    counting = rank == victim;
+                    gw.download_Sigmas();
+                    counting = false;
+                    const std::size_t dl_allocs = counted;
+                    require_all(rank != victim || dl_allocs > 0, "Sigma download performed no host allocations");
                     counted = 0;
                     counting = rank == victim;
                     gw.cal_Sigmas(names);
                     counting = false;
                     const std::size_t last = counted;
+                    const std::size_t target = last > dl_allocs / 2 ? last - dl_allocs / 2 : last;
                     failed = false;
-                    if (rank == victim) fail_at = last;
+                    if (rank == victim) fail_at = target;
                     bool caught = false;
                     try { gw.cal_Sigmas(names); }
                     catch (const std::exception&) { caught = true; }

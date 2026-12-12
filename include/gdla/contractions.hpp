@@ -3,6 +3,7 @@
 #include "contractions/detail/GW_Loop3_2D.h"
 #include "contractions/detail/RPA_Loop3_2D.h"
 #include "contractions/periodic_chi0.hpp"
+#include "contractions/periodic_loop3.hpp"
 
 namespace gdla::contractions {
 
