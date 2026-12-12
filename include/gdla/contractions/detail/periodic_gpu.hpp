@@ -1,25 +1,85 @@
-// Batched, image-resolved GW products on a DDLA GPU queue.
+// Batched GEMM launcher on a DDLA GPU queue.
 #pragma once
 #include "periodic_products.hpp"
 #include "periodic_gpu_context.hpp"
 #include <ddla/ddla_vector.h>
+#include <algorithm>
+#include <utility>
 
 namespace gdla::contractions::periodic_detail {
 namespace gpu = detail::GPU_Backend;
+
+// Growth-only pinned host buffer backed by LibDDLA host allocation for async H2D DMA.
+template<class U>
+class PinnedHostBuffer {
+    gpu::Queue queue_;
+    U* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t cap_ = 0;
+public:
+    explicit PinnedHostBuffer(gpu::Queue q) : queue_(q) {}
+    PinnedHostBuffer(const PinnedHostBuffer&) = delete;
+    PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+    PinnedHostBuffer(PinnedHostBuffer&& o) noexcept
+        : queue_(o.queue_), data_(o.data_), size_(o.size_), cap_(o.cap_) {
+        o.data_ = nullptr;
+        o.size_ = 0;
+        o.cap_ = 0;
+    }
+    PinnedHostBuffer& operator=(PinnedHostBuffer&& o) noexcept {
+        if (this != &o) {
+            if (data_) ddla::ddlaFreeHost(queue_, data_);
+            queue_ = o.queue_;
+            data_ = o.data_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            o.data_ = nullptr;
+            o.size_ = 0;
+            o.cap_ = 0;
+        }
+        return *this;
+    }
+    ~PinnedHostBuffer() {
+        if (data_) ddla::ddlaFreeHost(queue_, data_);
+    }
+
+    void resize(std::size_t n) {
+        if (n > cap_) {
+            void* raw = nullptr;
+            ddla::DDLA_CHECK(ddla::ddlaMallocHost(queue_, &raw, n * sizeof(U)));
+            if (data_) ddla::ddlaFreeHost(queue_, data_);
+            data_ = static_cast<U*>(raw);
+            cap_ = n;
+        }
+        size_ = n;
+    }
+
+    void assign(std::size_t n, const U& val) {
+        resize(n);
+        if (n) std::fill_n(data_, n, val);
+    }
+
+    U* data() noexcept { return data_; }
+    const U* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    U& operator[](std::size_t i) noexcept { return data_[i]; }
+    const U& operator[](std::size_t i) const noexcept { return data_[i]; }
+};
 
 // Row-major matrices are handed to column-major BLAS in reverse order.
 // Each entry has independent output storage, even when terms share a physical key.
 template<class T>
 class BatchGemm {
     gpu::Queue queue_;
-    std::vector<T*> pointers_;
-    std::vector<int> sizes_;
+    PinnedHostBuffer<T*> pointers_;
+    PinnedHostBuffer<int> sizes_;
     ddla::vector<T*> device_ptrs_;
     ddla::vector<int> device_sizes_;
     std::size_t entries_=0, used_=0;
     bool transpose_a_=false,transpose_b_=false, uniform_=true;
 public:
-    explicit BatchGemm(gpu::Queue q) : queue_(q),device_ptrs_(q),device_sizes_(q) {}
+    explicit BatchGemm(gpu::Queue q)
+        : queue_(q),pointers_(q),sizes_(q),device_ptrs_(q),device_sizes_(q) {}
     void prepare(std::size_t n,bool ta=false,bool tb=false) {
         entries_=n; used_=0; transpose_a_=ta; transpose_b_=tb; uniform_=true;
         pointers_.resize(3*n);
@@ -54,104 +114,6 @@ public:
             ddla::gemmVbatched(queue_,ta,tb,d,d+stride,d+2*stride,T(1),a,d+3*stride,
                                b,d+4*stride,beta,c,d+5*stride,int(entries_));
         }
-    }
-};
-
-template<class T>
-class PeriodicDevice {
-    std::shared_ptr<gpu::Context> context_;
-    gpu::Queue queue_;
-    ddla::vector<T> tmp_,partials_,ones_;
-    BatchGemm<T> first_,second_,reduce_;
-public:
-    gpu::Queue queue() const { return queue_; }
-    struct View { T* ptr; const RI::Shape_Vector& shape; };
-    static void pack(T* dst,const T* src,const RI::Shape_Vector& dims,Stage stage,Field f) {
-        bool close22=stage==Stage::Close22;
-        if (f!=C || !(close22 || stage==Stage::Close21 || stage==Stage::Close12)) {
-            std::copy_n(src,count(dims),dst);
-        } else {
-            // Both closure layouts use (j,v,s). Other stages consume the raw C.
-            const auto v=dims[0], j=dims[close22?2:1], s=dims[close22?1:2];
-            for (std::size_t l=0;l<j;++l) for (std::size_t h=0;h<v;++h) {
-                if (close22) {
-                    for (std::size_t x=0;x<s;++x) *dst++=src[(h*s+x)*j+l];
-                } else {
-                    std::copy_n(src+(h*j+l)*s,s,dst);
-                    dst+=s;
-                }
-            }
-        }
-    }
-    void upload(const std::vector<T>& host,ddla::vector<T>& device) {
-        device.resize(host.size());
-        gpu::upload(host.size(),host.data(),device.data(),queue_);
-    }
-    explicit PeriodicDevice(std::shared_ptr<gpu::Context> context)
-        : context_(std::move(context)),queue_(context_->queue()),
-          tmp_(queue_),partials_(queue_),ones_(queue_),first_(queue_),second_(queue_),reduce_(queue_) {}
-
-    template<class Input,class Output>
-    void products(Stage stage,const std::map<Key,std::vector<const Term*>>& groups,
-                  std::size_t jobs,Input view,Output output) {
-        if (!jobs) return;
-        auto ops=operands(stage);
-        const bool pair=stage==Stage::Pair11,reverse=stage==Stage::Close12;
-        // For these two closures the W key also fixes X. Neighboring C images
-        // read the same temporary in the second GEMM of a resident panel.
-        const bool share_wx=stage==Stage::Close21 || reverse;
-        std::map<Key,std::size_t> wx_offsets;
-        std::size_t ntemp=0,npartial=0,longest=0;
-        for (const auto& [k,terms]:groups) {
-            longest=std::max(longest,terms.size());
-            npartial+=terms.size()*count(output(k).shape);
-            if (ops.count==3) for (auto t:terms) {
-                if (share_wx && !wx_offsets.try_emplace(t->input[1],ntemp).second) continue;
-                const auto& a=view(ops.field[0],t->input[0]).shape;
-                const auto& b=view(W,t->input[1]).shape;
-                ntemp+=a[1]*a[2]*b[reverse?0:1];
-            }
-        }
-        tmp_.resize(ntemp); partials_.resize(npartial);
-        // Keep this host array alive through the queue synchronization below.
-        std::vector<T> units;
-        if (ones_.size()<longest) { units.assign(longest,T(1)); upload(units,ones_); }
-        first_.prepare(share_wx?wx_offsets.size():jobs,ops.count==3,reverse || stage==Stage::RightCG);
-        if (ops.count==3) second_.prepare(jobs,pair||reverse,reverse);
-        reduce_.prepare(groups.size());
-        std::size_t ti=0,pi=0;
-        for (const auto& [k,terms]:groups) {
-            const auto target=output(k);
-            const auto& out=target.shape;
-            auto elements=count(out);
-            reduce_.add(1,elements,int(terms.size()),ones_.data(),partials_.data()+pi,
-                        target.ptr);
-            for (auto t:terms) {
-                auto a=view(ops.field[0],t->input[0]), b=view(ops.field[1],t->input[1]);
-                T* partial=partials_.data()+pi;
-                if (stage==Stage::Close11) {
-                    first_.add(out[0],out[1],a.shape[1]*a.shape[2],a.ptr,b.ptr,partial);
-                } else if (ops.count==2) {
-                    first_.add(a.shape[0]*a.shape[1],out[2],a.shape[2],a.ptr,b.ptr,partial);
-                } else {
-                    auto c=view(ops.field[2],t->input[2]);
-                    auto p=a.shape[1],j=a.shape[2],v=b.shape[reverse?0:1];
-                    const auto offset=share_wx ? wx_offsets.at(t->input[1]) : ti;
-                    T* tmp=tmp_.data()+offset;
-                    if (offset==ti) { // First use in the same traversal order as allocation above.
-                        first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
-                        ti+=p*j*v;
-                    }
-                    if (pair) second_.add(j*v,c.shape[1],p,tmp,c.ptr,partial);
-                    else if (reverse) second_.add(out[0],p,j*v,c.ptr,tmp,partial);
-                    else second_.add(p,out[1],j*v,tmp,c.ptr,partial);
-                }
-                pi+=elements;
-            }
-        }
-        first_.launch();
-        if (ops.count==3) second_.launch();
-        reduce_.launch(T(1)); gpu::sync(queue_);
     }
 };
 } // namespace gdla::contractions::periodic_detail

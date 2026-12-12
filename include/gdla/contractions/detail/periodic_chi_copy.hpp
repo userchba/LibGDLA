@@ -17,4 +17,13 @@ struct ChiCopy {
 void copy_chi_tiles(void* stream,const ChiCopy* device_copies,std::size_t count,
                     std::size_t largest_tile,int scalar_bytes);
 
+struct BlockNormSpec {
+    const void* data;
+    std::size_t size;
+};
+
+void compute_block_max_norms(void* stream,const BlockNormSpec* device_specs,
+                             std::size_t count,int scalar_bytes,
+                             double* device_norms);
+
 } // namespace gdla::contractions::periodic_detail

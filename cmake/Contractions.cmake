@@ -109,6 +109,25 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_chi0_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    add_executable(gdla_periodic_loop3_test tests/periodic_loop3.cpp)
+    target_include_directories(gdla_periodic_loop3_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
+    target_link_libraries(gdla_periodic_loop3_test PRIVATE gdla OpenMP::OpenMP_CXX)
+    foreach(np IN ITEMS 1 4)
+        add_test(NAME periodic_loop3_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_loop3_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(periodic_loop3_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
+    add_executable(gdla_periodic_matrix_bridge_test tests/periodic_matrix_bridge.cpp)
+    target_link_libraries(gdla_periodic_matrix_bridge_test PRIVATE gdla OpenMP::OpenMP_CXX)
+    foreach(np IN ITEMS 1 4)
+        add_test(NAME periodic_matrix_bridge_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(periodic_matrix_bridge_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
     # A rank-local allocation failure must throw on every rank, never hang.
     add_executable(gdla_periodic_failure_test tests/periodic_failure.cpp)
     target_link_libraries(gdla_periodic_failure_test PRIVATE gdla)
@@ -138,6 +157,16 @@ if(BUILD_TESTING)
                 COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(periodic_gw_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            add_test(NAME periodic_loop3_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_loop3_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(periodic_loop3_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            add_test(NAME periodic_matrix_bridge_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(periodic_matrix_bridge_gpu_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
             if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
                 add_test(NAME contractions_gpu_${np}

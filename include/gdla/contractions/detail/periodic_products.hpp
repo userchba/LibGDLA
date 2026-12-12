@@ -1,73 +1,35 @@
 #pragma once
 #include "periodic_distribution.hpp"
 #include <RI/global/Blas_Interface.h>
+#include <memory>
 #include <optional>
 
 namespace gdla::contractions::periodic_detail {
+struct Comm {
+    MPI_Comm value = MPI_COMM_NULL;
+    Comm() = default;
+    Comm(const Comm&) = delete;
+    ~Comm() {
+        if (value==MPI_COMM_NULL) return;
+        int finished;
+        MPI_Finalized(&finished);
+        if (!finished) MPI_Comm_free(&value);
+    }
+};
+
+inline std::unique_ptr<Comm> duplicate_comm(MPI_Comm comm,Verdict& verdict) {
+    std::unique_ptr<Comm> next;
+    verdict.run([&] { next=std::make_unique<Comm>(); });
+    verdict.agree();
+    MPI_Comm_dup(comm,&next->value);
+    return next;
+}
+
 enum class Stage { LeftCG, RightCG, Close22, Close21, Close12, Pair11, Close11 };
 struct Term {
     Key out;
     std::array<Key,3> input;
 };
-struct Operands {
-    std::array<Field,3> field;
-    int count;
-};
-inline Operands operands(Stage stage) {
-    switch (stage) {
-    case Stage::LeftCG: case Stage::RightCG: return {{C,G,G},2};
-    case Stage::Pair11: return {{C,W,G},3};
-    case Stage::Close11: return {{H,C,C},2};
-    default: return {{X,W,C},3};
-    }
-}
-
-// Metadata-only sparse joins. Each loop pairs at most two independent translations.
-template<class Emit>
-void visit(Stage stage,const Directory& cs,const Directory& ws,const Directory& gs,
-           const Directory& tmp,Cell period,Emit emit) {
-    std::map<int,std::vector<Key>> by_atom;
-    if (stage==Stage::LeftCG || stage==Stage::RightCG) {
-        const bool right = stage==Stage::RightCG;
-        for (const auto& [g,owner] : gs) by_atom[g[right ? 1 : 0]].push_back(g);
-        for (const auto& [c,owner] : cs) for (const auto& g : by_atom[c[1]]) {
-            auto r = right ? displacement(cell(c),{},cell(g),period)
-                           : displacement(cell(c),cell(g),{},period);
-            emit(Term{key(c[0],g[right ? 0 : 1],r),{c,g,{}}});
-        }
-        return;
-    }
-    for (const auto& [c,owner] : cs) by_atom[c[0]].push_back(c);
-    if (stage==Stage::Close11) {
-        for (const auto& [h,owner] : tmp) for (const auto& c : by_atom[h[1]])
-            emit(Term{key(h[0],c[1],displacement(cell(h),cell(c),{},period)),{h,c,{}}});
-        return;
-    }
-    for (const auto& [w,owner] : ws) {
-        if (stage==Stage::Pair11) {
-            if (!gs.count(w)) continue;
-            for (const auto& c : by_atom[w[0]])
-                emit(Term{key(c[1],w[1],displacement(cell(w),{},cell(c),period)),{c,w,w}});
-            continue;
-        }
-        const bool reverse=stage==Stage::Close12;
-        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
-            Key x,out;
-            if (stage==Stage::Close22) {
-                x=key(w[0],c[1],displacement(cell(w),cell(c),{},period));
-                out=w;
-            } else if (reverse) {
-                x=key(w[1],w[0],displacement({},{},cell(w),period));
-                out=key(c[1],w[1],displacement(cell(w),{},cell(c),period));
-            } else {
-                x=w;
-                out=key(w[0],c[1],displacement(cell(w),cell(c),{},period));
-            }
-            if (tmp.count(x)) emit(Term{out,{x,w,c}});
-        }
-    }
-}
-
 template<class T>
 void gemm(bool ta,bool tb,int m,int n,int k,const T* a,const T* b,T* out,bool add=false) {
     RI::Blas_Interface::gemm(ta?'T':'N',tb?'T':'N',m,n,k,T(1),a,ta?m:k,

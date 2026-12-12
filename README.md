@@ -237,6 +237,23 @@ The callback visits only the current rank's row-major tiles. The pointers are re
 
 The periodic MPI tests compare real and complex results with original LibRI and check rank ownership on an eight-by-eight-by-eight mesh. See [the test](tests/periodic_gw.cpp) and [the periodic products](include/gdla/contractions/detail/periodic_products.hpp).
 
+### General 18-pattern periodic Loop3 and `gdla::Matrix<T>` interoperability
+
+`gdla::contractions::PeriodicLoop3<T>` (`T = double` or `std::complex<double>`) generalizes the periodic CWCG engine to all 18 `RI::Label::ab_ab` contraction patterns across five canonical topologies (`Close22`, `Close21`, `Close12`, `Pair11`, and `Crossed`) on both CPU (round-robin `OutputLanes` scheduling, per-owner `Close22` group-width selection, stage-local `ReceivePool` buffer reuse, direct per-tile MPI, and OpenMP) and device-resident GPU (double-buffered async panels, flat panel dispatch, and RCCL/NCCL or LibDDLA device-to-device transport). `PeriodicGW<T>` is implemented directly on top of `PeriodicLoop3<T>`. See [the Loop3 test](tests/periodic_loop3.cpp).
+
+For supercell / Gamma-point workflows (or single-cell extraction from a multi-cell run via an optional `Cell` argument defaulting to `{0, 0, 0}`), both `PeriodicLoop3<T>` and `PeriodicGW<T>` interoperate directly with `gdla::Matrix<T>` across all four format combinations (`Storage::{Dense, Tiled}` x `Partition::{Fixed, AtomPair}`):
+
+```cpp
+// Inputs and outputs stay on-device when both the solver and Matrix<T> use GPU
+// (Device-to-Device packing via copy_chi_tiles + CCL/DDLA exchange, zero host round-trip).
+gw.set_Ws(W_matrix);                     // or set_tensor(Link::a0b0, W_matrix, tol, name, cell)
+gw.set_Gs(G_matrix);                     // or set_tensors({...}, G_matrix, tol, name, cell)
+gw.cal_Sigmas(Sigma_matrix);             // or cal_loop3(pattern, out_matrix, names, cell)
+gw.export_Sigmas(Sigma_matrix, cell);    // extract a specific real-space Cell
+```
+
+Real `Structure::Hermitian` (`Uplo::Upper` / `Uplo::Lower`) inputs are supported on `Tiled` formats; complex GPU matrix imports require `Structure::General`. See [the matrix-bridge test](tests/periodic_matrix_bridge.cpp).
+
 ## Periodic polarizability
 
 For an unrestricted periodic cell, construct `gdla::contractions::PeriodicPolarizability<T> chi(ao, aux)`. Real and complex FP64 use the same interface. Select `chi.use_gpu()` before parallel setup for a GPU build of LibDDLA. Each rank supplies its additive real-space blocks through the ordinary setters.
