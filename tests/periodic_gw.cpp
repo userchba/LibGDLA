@@ -1,6 +1,8 @@
 #include <gdla/contractions.hpp>
 #include <RI/physics/GW.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -240,6 +242,71 @@ void even_split() {
     std::cout<<"even_split cases="<<cases<<" ok"<<std::endl;
 }
 
+// interleave_outputs must deal terms round-robin over outputs in order of first
+// appearance, keep each output's terms in order, and refill without reallocating.
+void interleave_order() {
+    using periodic_detail::Term;
+    auto make=[](const std::vector<int>& outs) {
+        std::vector<Term> terms;
+        for (std::size_t i=0;i<outs.size();++i)
+            terms.push_back(Term{{outs[i],0,0,0,0},{{{int(i),0,0,0,0},{},{}}}});
+        return terms;
+    };
+    auto reference=[](const std::vector<Term>& terms) {
+        std::vector<std::vector<Term>> lanes;
+        std::vector<int> seen;
+        for (const auto& t : terms) {
+            const auto it=std::find(seen.begin(),seen.end(),t.out[0]);
+            const auto lane=std::size_t(it-seen.begin());
+            if (it==seen.end()) { seen.push_back(t.out[0]); lanes.emplace_back(); }
+            lanes[lane].push_back(t);
+        }
+        std::vector<Term> out;
+        for (std::size_t round=0;out.size()<terms.size();++round)
+            for (const auto& lane : lanes) if (round<lane.size()) out.push_back(lane[round]);
+        return out;
+    };
+    auto same=[](const std::vector<Term>& a,const std::vector<Term>& b) {
+        if (a.size()!=b.size()) return false;
+        for (std::size_t i=0;i<a.size();++i) if (a[i].out!=b[i].out || a[i].input[0]!=b[i].input[0]) return false;
+        return true;
+    };
+    auto check=[&](const std::vector<int>& outs) {
+        auto terms=make(outs);
+        const auto expected=reference(terms);
+        const auto* data=terms.data();
+        const auto capacity=terms.capacity();
+        periodic_detail::interleave_outputs(terms);
+        if (!same(terms,expected) || terms.data()!=data || terms.capacity()!=capacity)
+            throw std::runtime_error("interleave_outputs order or allocation is wrong");
+    };
+    check({});
+    check({7});
+    check({2,2,2});
+    // Outputs 5, 9 and 1 first appear in that order: 5 5 9 1 1 5 1 1 -> 5 9 1 5 1 5 1 1.
+    {
+        auto terms=make({5,5,9,1,1,5,1,1});
+        periodic_detail::interleave_outputs(terms);
+        const std::vector<std::pair<int,int>> want{{5,0},{9,2},{1,3},{5,1},{1,4},{5,5},{1,6},{1,7}};
+        for (std::size_t i=0;i<want.size();++i)
+            if (terms[i].out[0]!=want[i].first || terms[i].input[0][0]!=want[i].second)
+                throw std::runtime_error("interleave_outputs order is wrong");
+    }
+    std::uint64_t state=12345;
+    int cases=4;
+    for (int trial=0;trial<500;++trial,++cases) {
+        state=state*6364136223846793005ull+1442695040888963407ull;
+        const std::size_t n=(state>>33)%200, outputs=1+(state>>17)%40;
+        std::vector<int> outs(n);
+        for (auto& o : outs) {
+            state=state*6364136223846793005ull+1442695040888963407ull;
+            o=int((state>>33)%outputs);
+        }
+        check(outs);
+    }
+    std::cout<<"interleave_outputs cases="<<cases<<" ok"<<std::endl;
+}
+
 void wrapped_attachment(int rank,int ranks,bool gpu) {
     // A=0,B=1,I=1,J=0. Only term 22 has a stored Green block.
     PeriodicGW<> gw({{0,1},{1,1}},{{0,1},{1,1}},2);
@@ -334,7 +401,7 @@ int main(int argc,char** argv) {
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
         check_screening_order(rank,ranks);
-        if (!rank) even_split();
+        if (!rank) { even_split(); interleave_order(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);

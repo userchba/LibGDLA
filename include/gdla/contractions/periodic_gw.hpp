@@ -3,7 +3,9 @@
 #include "detail/periodic_products.hpp"
 #include <memory>
 #include <cstdlib>
+#include <numeric>
 #include <string_view>
+#include <valarray>
 #include <ddla/ddla_config.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -25,6 +27,34 @@ struct Comm {
         if (!finished) MPI_Comm_free(&value);
     }
 };
+
+// Deals terms round-robin over their outputs in order of first appearance and
+// keeps each output's terms in their original order.
+inline void interleave_outputs(std::vector<Term>& terms) {
+    std::map<Key,std::size_t> lane_of;
+    std::vector<std::vector<Term>> lanes;
+    for (const Term& t : terms) {
+        const auto [it,fresh]=lane_of.try_emplace(t.out,lanes.size());
+        if (fresh) lanes.emplace_back();
+        lanes[it->second].push_back(t);
+    }
+    std::vector<std::size_t> active(lanes.size());
+    std::iota(active.begin(),active.end(),std::size_t{0});
+    terms.clear(); // Keeps the capacity, so the refill does not allocate.
+    for (std::size_t round=0;!active.empty();++round) {
+        std::size_t kept=0;
+        for (const std::size_t lane : active) {
+            terms.push_back(lanes[lane][round]);
+            if (round+1<lanes[lane].size()) active[kept++]=lane;
+        }
+        active.resize(kept);
+    }
+}
+
+// Receive buffers by element count, reused by the batches of one stage.
+// MPI_Irecv overwrites a whole buffer, so a reused buffer needs no zero fill.
+template<class T>
+using ReceivePool=std::map<std::size_t,std::vector<std::shared_ptr<std::valarray<T>>>>;
 
 inline std::unique_ptr<Comm> duplicate_comm(MPI_Comm comm,Verdict& verdict) {
     std::unique_ptr<Comm> next;
@@ -283,10 +313,13 @@ private:
 #endif
         outputs.clear();
         // Consecutive walk terms often share one output owner. Each batch takes an
-        // equal slice of every owner's terms in walk order, so every owner with
-        // terms left computes in each batch and each output still accumulates its
-        // terms in walk order. Slices hold equal term counts, not equal costs, and
-        // an owner with fewer terms than batches has empty slices.
+        // equal slice of every owner's terms, so every owner with terms left
+        // computes in each batch. Slices hold equal term counts, not equal costs,
+        // and an owner with fewer terms than batches has empty slices. Each owner's
+        // terms are first dealt round-robin over its outputs, so one batch spans
+        // many outputs and its OpenMP team splits them; each output still
+        // accumulates its terms in walk order. Close21 and Close12 keep walk order
+        // because consecutive terms share one packed W-X product.
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
             std::vector<std::vector<Term>> streams;
@@ -303,6 +336,8 @@ private:
                     const auto it=target.owner.find(term.out);
                     if (it!=target.owner.end()) streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
+                if (stage!=Stage::Close21 && stage!=Stage::Close12)
+                    for (auto& s : streams) interleave_outputs(s);
                 for (const auto& s : streams) batches=std::max(batches,(s.size()+limit_-1)/limit_);
                 std::size_t widest=0;
                 for (const auto& s : streams) widest+=batches ? (s.size()+batches-1)/batches : 0;
@@ -313,6 +348,8 @@ private:
                 }
             });
             verdict.agree();
+            // Released with the stage, so it never holds another stage's tile shapes.
+            ReceivePool<T> pool;
             for (std::size_t b=0;b<batches;++b) {
                 for (std::size_t r=0;r<streams.size();++r) {
                     const auto first=streams[r].begin();
@@ -320,7 +357,7 @@ private:
                     const auto to=static_cast<std::ptrdiff_t>(splits[r].advance());
                     batch.insert(batch.end(),first+from,first+to);
                 }
-                run_batch(stage,batch,data,target,kind,verdict);
+                run_batch(stage,batch,data,target,kind,pool,verdict);
                 batch.clear();
             }
         };
@@ -395,7 +432,8 @@ private:
         fields_.merge(staged);
     }
     void run_batch(Stage stage,const std::vector<Term>& batch,const std::array<const Store*,5>& data,
-                   Store& result,Field kind,periodic_detail::Verdict& verdict) const {
+                   Store& result,Field kind,periodic_detail::ReceivePool<T>& pool,
+                   periodic_detail::Verdict& verdict) const {
         using namespace periodic_detail;
         using Ref=std::pair<Field,Key>;
         std::map<Ref,std::set<int>> targets;
@@ -416,7 +454,13 @@ private:
             for (const auto& [ref,destinations] : targets) {
                 if (rank_==data[ref.first]->owner.at(ref.second)) messages+=destinations.size();
                 else if (destinations.count(rank_)) {
-                    received.try_emplace(ref,shape(ref.first,ref.second,ao_,aux_));
+                    const auto tile_shape=shape(ref.first,ref.second,ao_,aux_);
+                    const auto n=static_cast<std::size_t>(count(tile_shape));
+                    auto& spare=pool[n];
+                    std::shared_ptr<std::valarray<T>> buffer;
+                    if (spare.empty()) buffer=std::make_shared<std::valarray<T>>(n);
+                    else { buffer=std::move(spare.back()); spare.pop_back(); }
+                    received.try_emplace(ref,Tile(tile_shape,std::move(buffer)));
                     ++messages;
                 }
             }
@@ -483,6 +527,7 @@ private:
                 }
             }
             if (worker_error) std::rethrow_exception(worker_error);
+            for (auto& [ref,tile] : received) pool[tile.data->size()].push_back(std::move(tile.data));
         });
     }
 };
