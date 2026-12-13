@@ -1,5 +1,111 @@
 // Fixed-shape distributed Gamma contractions. Included inside the GPU backend's
 // anonymous namespace so the CUDA and HIP implementations use the same kernels.
+struct Term22Profile {
+    bool summary = false;
+    bool enabled = false;
+    bool is_3d = false;
+    bool c_cache_hit = false;
+    int pa = 1, pb = 1, pj = 1;
+    const char *map_name = "2d";
+    int panel_width = 0;
+    int nn_products = 0;
+    double total_cwcg_ms = 0.0;
+    double term22_ms = 0.0;
+    double x_redist_ms = 0.0;
+    double x_comm_ms = 0.0;
+    double c_redist_ms = 0.0;
+    double c_comm_ms = 0.0;
+    double w_repl_ms = 0.0;
+    double pack_ms = 0.0;
+    double wc_gemm_ms = 0.0;
+    double final_gemm_ms = 0.0;
+    double sigma_reduce_ms = 0.0;
+    size_t x_redist_recv_bytes = 0, x_redist_send_bytes = 0;
+    size_t x_comm_recv_bytes = 0, x_comm_send_bytes = 0;
+    size_t c_redist_recv_bytes = 0, c_redist_send_bytes = 0;
+    size_t c_comm_recv_bytes = 0, c_comm_send_bytes = 0;
+    size_t w_repl_recv_bytes = 0, w_repl_send_bytes = 0;
+    size_t sigma_reduce_recv_bytes = 0, sigma_reduce_send_bytes = 0;
+    size_t peak_used_bytes = 0;
+    size_t total_vram_bytes = 0;
+
+    void sample_vram() {
+        if (!summary) return;
+        size_t free_b = 0, total_b = 0;
+        if (GPU_RUNTIME(MemGetInfo)(&free_b, &total_b) == gpu::success) {
+            total_vram_bytes = total_b;
+            const size_t used_b = total_b > free_b ? total_b - free_b : 0;
+            if (used_b > peak_used_bytes) peak_used_bytes = used_b;
+        }
+    }
+
+    template <class Fn>
+    double measure(Fn &&fn) {
+        if (!enabled) {
+            fn();
+            return 0.0;
+        }
+        check(GPU_RUNTIME(DeviceSynchronize)());
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        check(GPU_RUNTIME(DeviceSynchronize)());
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    void report(const Grid &grid, int n, bool term22_only) const {
+        if (!summary) return;
+        double t_local[11] = {
+            total_cwcg_ms, term22_ms, x_redist_ms, x_comm_ms, c_redist_ms,
+            c_comm_ms, w_repl_ms, pack_ms, wc_gemm_ms, final_gemm_ms, sigma_reduce_ms
+        };
+        double t_max[11]{};
+        MPI_Reduce(t_local, t_max, 11, MPI_DOUBLE, MPI_MAX, 0, grid.comm());
+
+        const double recv_total = double(x_redist_recv_bytes + x_comm_recv_bytes +
+            c_redist_recv_bytes + c_comm_recv_bytes + w_repl_recv_bytes + sigma_reduce_recv_bytes);
+        const double send_total = double(x_redist_send_bytes + x_comm_send_bytes +
+            c_redist_send_bytes + c_comm_send_bytes + w_repl_send_bytes + sigma_reduce_send_bytes);
+        double b_local[9] = {
+            double(x_redist_recv_bytes), double(x_comm_recv_bytes),
+            double(c_redist_recv_bytes), double(c_comm_recv_bytes),
+            double(w_repl_recv_bytes), double(sigma_reduce_recv_bytes),
+            recv_total, send_total, double(peak_used_bytes)
+        };
+        double b_max[9]{}, b_sum[9]{};
+        MPI_Reduce(b_local, b_max, 9, MPI_DOUBLE, MPI_MAX, 0, grid.comm());
+        MPI_Reduce(b_local, b_sum, 9, MPI_DOUBLE, MPI_SUM, 0, grid.comm());
+        int nn_sum = 0;
+        MPI_Reduce(&nn_products, &nn_sum, 1, MPI_INT, MPI_SUM, 0, grid.comm());
+        if (grid.rank() == 0) {
+            const double inv_p = 1.0 / double(grid.size());
+            constexpr double MiB = 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                "GDLA_TERM22_PROFILE mode=%s grid=%dx%dx%d map=%s n=%d panel=%d term22_only=%d c_hit=%d nn_sum=%d "
+                "cwcg_ms=%.3f term22_ms=%.3f x_redist_ms=%.3f x_comm_ms=%.3f c_redist_ms=%.3f c_comm_ms=%.3f "
+                "w_repl_ms=%.3f pack_ms=%.3f wc_gemm_ms=%.3f final_gemm_ms=%.3f sigma_red_ms=%.3f "
+                "x_redist_avg_mb=%.2f x_comm_avg_mb=%.2f c_redist_avg_mb=%.2f c_comm_avg_mb=%.2f "
+                "w_repl_avg_mb=%.2f sigma_red_avg_mb=%.2f recv_avg_mb=%.2f recv_max_mb=%.2f send_avg_mb=%.2f "
+                "peak_vram_max_mb=%.1f\n",
+                is_3d ? "3d" : "2d", pa, pb, pj, map_name, n, panel_width, int(term22_only), int(c_cache_hit), nn_sum,
+                t_max[0], t_max[1], t_max[2], t_max[3], t_max[4], t_max[5],
+                t_max[6], t_max[7], t_max[8], t_max[9], t_max[10],
+                b_sum[0] * inv_p / MiB, b_sum[1] * inv_p / MiB,
+                b_sum[2] * inv_p / MiB, b_sum[3] * inv_p / MiB,
+                b_sum[4] * inv_p / MiB, b_sum[5] * inv_p / MiB,
+                b_sum[6] * inv_p / MiB, b_max[6] / MiB, b_sum[7] * inv_p / MiB,
+                b_max[8] / MiB);
+        }
+    }
+};
+
+template <class Fn>
+inline double timed_stage(Term22Profile *profile, Fn &&fn) {
+    if (profile && profile->enabled) return profile->measure(std::forward<Fn>(fn));
+    fn();
+    return 0.0;
+}
+
 __global__ void pack_owned_k(const double *source, double *payload, int words, int outer,
                              int local_cols, int local_first, int count, bool row) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -25,7 +131,9 @@ class MpiDenseStrip {
 public:
     explicit MpiDenseStrip(double *shared_payload) : shared_payload_(shared_payload) {}
 
-    const double *get(const Grid &grid, const double *field, int words, bool row, int begin, int count) {
+    const double *get(const Grid &grid, const double *field, int words, bool row, int begin, int count,
+                      Term22Profile *prof = nullptr, double *comm_ms = nullptr, double *pack_ms = nullptr,
+                      size_t *recv_bytes = nullptr, size_t *send_bytes = nullptr) {
         const int owners = row ? grid.ncols() : grid.nrows();
         const int coord = row ? grid.mycol() : grid.myrow();
         const int outer = static_cast<int>(row ? grid.row_atoms().size() : grid.col_atoms().size());
@@ -43,14 +151,29 @@ public:
             // MPI finishes using the shared payload before returning. The
             // interleave and the next GPU producer are on the same stream.
             if (root == coord) {
-                pack_owned_k<<<(n+255)/256,256>>>(field, payload, words, outer,
-                    static_cast<int>(grid.col_atoms().size()), (begin + first) / owners, total, row);
-                check(GPU_RUNTIME(GetLastError)());
+                const double pms = timed_stage(prof, [&] {
+                    pack_owned_k<<<(n+255)/256,256>>>(field, payload, words, outer,
+                        static_cast<int>(grid.col_atoms().size()), (begin + first) / owners, total, row);
+                    check(GPU_RUNTIME(GetLastError)());
+                });
+                if (pack_ms) *pack_ms += pms;
             }
-            if (owners > 1)
-                broadcast_panel(payload, n, root, row);
-            interleave_owned_k<<<(n+255)/256,256>>>(payload, storage_.ptr(), stride, total, first, owners);
-            check(GPU_RUNTIME(GetLastError)());
+            if (owners > 1) {
+                const double cms = timed_stage(prof, [&] {
+                    broadcast_panel(payload, n, root, row);
+                });
+                if (comm_ms) *comm_ms += cms;
+                if (coord != root) {
+                    if (recv_bytes) *recv_bytes += size_t(n) * sizeof(double);
+                } else {
+                    if (send_bytes) *send_bytes += size_t(n) * sizeof(double);
+                }
+            }
+            const double ims = timed_stage(prof, [&] {
+                interleave_owned_k<<<(n+255)/256,256>>>(payload, storage_.ptr(), stride, total, first, owners);
+                check(GPU_RUNTIME(GetLastError)());
+            });
+            if (pack_ms) *pack_ms += ims;
         }
         return storage_.ptr();
     }
@@ -162,10 +285,20 @@ __global__ void pack_mpi_term22(const double *strip, double *dest, int centers, 
 }
 
 void mpi_term22(const Grid &grid, const double *cr, const double *w, const double *x0, const double *x1,
-                double *out0, double *out1, int width, bool triangular, Engine &engine) {
+                double *out0, double *out1, int width, bool triangular, Engine &engine,
+                Term22Profile *profile = nullptr) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size();
     const double one=1.0,zero=0.0;
+    if (profile) {
+        profile->is_3d = false;
+        profile->pa = grid.nrows();
+        profile->pb = grid.ncols();
+        profile->pj = 1;
+        profile->map_name = "2d";
+        profile->panel_width = width;
+        profile->sample_vram();
+    }
     MpiDenseStrip xs(engine.mpi_dense_payload), cs(engine.mpi_dense_payload);
     Buffer<double> c,x,wc,result,transposed_x;
     c.reserve(size_t(width)*nc*tile); wc.reserve(size_t(width)*nc*tile);
@@ -185,13 +318,25 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
         const int count=std::min(width,n-begin), k=count*ao*aux;
         const dim3 cb((ao*ao+31)/32,(aux+31)/32,count*nc);
         const dim3 xb(cb.x,cb.y,count*nr);
-        const auto *cp=cs.get(grid,cr,tile,false,begin,count);
-        pack_mpi_term22<<<cb,threads>>>(cp,c.ptr(),nc,count,0,1);
-        check(GPU_RUNTIME(GetLastError)());
+        const auto *cp=cs.get(grid,cr,tile,false,begin,count, profile,
+            profile ? &profile->c_comm_ms : nullptr, profile ? &profile->pack_ms : nullptr,
+            profile ? &profile->c_comm_recv_bytes : nullptr, profile ? &profile->c_comm_send_bytes : nullptr);
+        {
+            const double pms = timed_stage(profile, [&] {
+                pack_mpi_term22<<<cb,threads>>>(cp,c.ptr(),nc,count,0,1);
+                check(GPU_RUNTIME(GetLastError)());
+            });
+            if (profile) profile->pack_ms += pms;
+        }
         for (int z=0;z<2;++z) {
-            const auto *xp=xs.get(grid,z ? x1 : x0,tile,true,begin,count);
-            pack_mpi_term22<<<xb,threads>>>(xp,x.ptr(),nr,count,z,2);
-            check(GPU_RUNTIME(GetLastError)());
+            const auto *xp=xs.get(grid,z ? x1 : x0,tile,true,begin,count, profile,
+                profile ? &profile->x_comm_ms : nullptr, profile ? &profile->pack_ms : nullptr,
+                profile ? &profile->x_comm_recv_bytes : nullptr, profile ? &profile->x_comm_send_bytes : nullptr);
+            const double pms = timed_stage(profile, [&] {
+                pack_mpi_term22<<<xb,threads>>>(xp,x.ptr(),nr,count,z,2);
+                check(GPU_RUNTIME(GetLastError)());
+            });
+            if (profile) profile->pack_ms += pms;
         }
         for (int a=0; a<nr; ++a) {
             // Atom ordinals in each rank's 2x2 cyclic block are 2*a+row and 2*b+col.
@@ -200,30 +345,39 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
             if (active_cols == 0) continue;
             const int m = active_cols * ao, outputs = 2 * active_cols * ao * ao;
             if (triangular) computed_tiles += active_cols;
-            blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::transpose,gpu::no_transpose,
-                aux,ao*count*ao,aux,&one,w+(size_t(a)*nc+first)*aux*aux,aux,aux*aux,
-                c.ptr()+size_t(first)*ao*k,aux,ao*k,&zero,wc.ptr(),aux,ao*k,active_cols));
+            const double wc_ms = timed_stage(profile, [&] {
+                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::transpose,gpu::no_transpose,
+                    aux,ao*count*ao,aux,&one,w+(size_t(a)*nc+first)*aux*aux,aux,aux*aux,
+                    c.ptr()+size_t(first)*ao*k,aux,ao*k,&zero,wc.ptr(),aux,ao*k,active_cols));
+            });
+            if (profile) profile->wc_gemm_ms += wc_ms;
             const double *signed_x = x.ptr() + size_t(a) * 2 * ao * k;
             const int output_first = a * nc + first;
-            if (use_term22_nn(allow_nn,count,active_cols)) {
-                term22_nn_product(engine,wc.ptr(),signed_x,m,k,0,transposed_x,result);
-                add_term22_panel<term22_nn_parts,true><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,output_first,active_cols);
-                ++nn_products;
-            } else if (split_k) {
-                const int chunk = k / parts;
-                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
-                    m, 2*ao, chunk, &one, wc.ptr(), k, chunk, signed_x, k, chunk,
-                    &zero, result.ptr(), m, outputs, parts));
-                add_term22_panel<parts><<<(outputs+255)/256,256>>>(
-                    result.ptr(),out0,out1,output_first,active_cols);
-            } else {
-                blas(GPU_BLAS(Dgemm)(engine.handle,gpu::transpose,gpu::no_transpose,m,2*ao,k,
-                    &one,wc.ptr(),k,signed_x,k,&zero,result.ptr(),m));
-                add_term22_panel<1><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,output_first,active_cols);
-            }
-            check(GPU_RUNTIME(GetLastError)());
+            const bool run_nn = use_term22_nn(allow_nn,count,active_cols);
+            const double fg_ms = timed_stage(profile, [&] {
+                if (run_nn) {
+                    term22_nn_product(engine,wc.ptr(),signed_x,m,k,0,transposed_x,result);
+                    add_term22_panel<term22_nn_parts,true><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,output_first,active_cols);
+                } else if (split_k) {
+                    const int chunk = k / parts;
+                    blas(GPU_BLAS(DgemmStridedBatched)(engine.handle, gpu::transpose, gpu::no_transpose,
+                        m, 2*ao, chunk, &one, wc.ptr(), k, chunk, signed_x, k, chunk,
+                        &zero, result.ptr(), m, outputs, parts));
+                    add_term22_panel<parts><<<(outputs+255)/256,256>>>(
+                        result.ptr(),out0,out1,output_first,active_cols);
+                } else {
+                    blas(GPU_BLAS(Dgemm)(engine.handle,gpu::transpose,gpu::no_transpose,m,2*ao,k,
+                        &one,wc.ptr(),k,signed_x,k,&zero,result.ptr(),m));
+                    add_term22_panel<1><<<(outputs+255)/256,256>>>(result.ptr(),out0,out1,output_first,active_cols);
+                }
+                check(GPU_RUNTIME(GetLastError)());
+            });
+            if (run_nn) ++nn_products;
+            if (profile) profile->final_gemm_ms += fg_ms;
         }
+        if (begin == 0 && profile) profile->sample_vram();
     }
+    if (profile) profile->nn_products += nn_products;
     if (experiment_flag("GDLA_DENSE22_AUDIT"))
         std::fprintf(stderr,"GDLA_MPI_TERM22_NN rank=%d products=%d\n",grid.rank(),nn_products);
     if (triangular && experiment_flag("GDLA_DENSE22_AUDIT"))
