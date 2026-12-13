@@ -31,6 +31,15 @@ if(BUILD_TESTING)
                     ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-pair)
         set_tests_properties(mpi_dense_pair_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+        add_executable(gdla_term22_3d_test tests/term22_3d.cpp)
+        target_link_libraries(gdla_term22_3d_test PRIVATE gdla)
+        add_test(NAME term22_3d_gpu_4
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_term22_3d_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(term22_3d_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+        add_executable(gdla_term22_3d_bench tests/term22_3d_bench.cpp)
+        target_link_libraries(gdla_term22_3d_bench PRIVATE gdla)
     elseif(gdla_test_gamma_gpu)
         add_test(NAME gamma_device_transport_required_gpu_2
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
