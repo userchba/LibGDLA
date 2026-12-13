@@ -68,4 +68,7 @@ void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Siz
                                     const Map &c, const Map &w, const Map &g0, const Map &g1,
                                     std::array<Map, 2> &sigma, int target_cluster_size,
                                     SuperAtomCache &cache);
+bool try_contract_mpi_term22_only_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                         const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                         std::array<Map,2> &sigma, MpiDenseCache *coefficients = nullptr);
 } // namespace gdla::contractions::detail::Pair2D

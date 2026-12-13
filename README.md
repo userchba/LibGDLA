@@ -553,3 +553,30 @@ accept `--mpi` for a verified GPU-aware MPI runtime or `--ccl` for the vendor
 collective library. With `--gpu` they use LibDDLA's default GPU transport.
 
 An installed consumer can use `find_package(LibGDLA CONFIG REQUIRED)` and link `gdla::gdla`. Make LibDDLA, LibRI, and cereal discoverable to the consumer. The license notice for the ported LibRI code is in [licenses/LibRI-NOTICE.md](licenses/LibRI-NOTICE.md).
+
+## 3D J-parallel CWCG Term 22 (experimental)
+
+On multi-GPU runs with `GDLA_MPI_DENSE_PAIR=1`, LibGDLA provides an experimental 3D $J$-parallel contraction path for real FP64 Gamma-point paired CWCG Term 22:
+
+$$\Sigma_{AB}^{22,\pm,ps} = \sum_{r_J=0}^{P_J-1} \sum_{J \in \mathcal{J}_{r_J}} \sum_{j\mu\nu} X_{AJ}^{\pm,\mu pj} W_{AB}^{\mu\nu} C_{BJ}^{\nu sj}, \qquad X^{\pm} = C G^{\pm}$$
+
+The 2D process grid $P = P_A \times P_B$ is remapped to a logical 3D grid $P = P_A \times P_B \times P_J$ with coordinates $(r_A, r_B, r_J)$. Each $J$-layer contracts a disjoint cyclic subset $\mathcal{J}_{r_J}$ using the existing device-resident $WC$ batched GEMM, gfx906 `term22_nn_product` / Split-K / GEMM kernels, and signed $\pm\tau$ pairing, then reduces partial $\Sigma^{\pm,(r_J)}$ along $J$ via `ncclReduceScatter` (never `Allreduce`) and accumulates (`+=`) back onto the original 2D `Pair2D_Grid` owners before Terms 11/12/21 are added.
+
+### Enabling and tuning
+
+| Environment variable | Values | Description |
+|---|---|---|
+| `GDLA_MPI_DENSE_PAIR` | `1` | Required to activate the distributed dense paired GPU CWCG path. |
+| `GDLA_TERM22_J_LAYERS` | integer $\ge 1$ (default `1`) | Number of $J$-layers $P_J$. `1` keeps the original 2D SUMMA implementation untouched. When $P_J > 1$, $(P_A, P_B)$ is factored from $P / P_J$ unless overridden. |
+| `GDLA_TERM22_3D_GRID` | `<Pa>x<Pb>x<Pj>` | Explicit 3D logical grid override (must satisfy $P_A \cdot P_B \cdot P_J = P$). Example: `2x1x2`, `1x2x2`, `2x2x2`, `4x1x2`. |
+| `GDLA_TERM22_3D_MAP` | `auto` \| `j_inner` \| `layer_major` | Rank-to-coordinate mapping. `j_inner` (`rank = (rB*Pa + rA)*Pj + rJ`) can preserve 2D $X$ ownership on matching grids and groups consecutive ranks along $J$; `layer_major` (`rank = (rJ*Pa + rA)*Pb + rB`) keeps each $P_A \times P_B$ layer contiguous. |
+| `GDLA_MPI_DENSE_PANEL` | integer (default `32`) | $J$-panel width inside each $J$-layer. `32` enables the fused gfx906 `term22_nn_product` kernel for DZP `(13 AO, 61 AUX)`. |
+| `GDLA_TERM22_3D_PROFILE` | `0` \| `1` \| `2` | `1`: detailed per-stage timing (with device syncs), communication bytes, and peak VRAM. `2`: synchronized CWCG and Term 22 timers. Per-stage times and communication estimates apply only to 3D. Memory is sampled. |
+
+### Applicability and Phase 1 limitations
+
+- **Scope**: Real FP64 Gamma-point paired CWCG Term 22 only. Terms 11/12/21, $\chi_0$, periodic multi-$k$ CWCG, and the public `gdla::Matrix` interface are unchanged.
+- **Transport**: Requires RCCL/NCCL (`GDLA_HAS_PANEL_CCL`) with a distinct GPU per local rank. Unsupported grids (e.g., $P_J \nmid P$ or mismatched `GDLA_TERM22_3D_GRID`) raise `std::invalid_argument`; unsupported basis dimensions or transports decline/error explicitly rather than producing wrong results.
+- **Triangular symmetry**: Experimental triangular symmetry flags are automatically disabled when 3D Term 22 is active.
+- **Caching & memory**: The 3D-distributed $C$ buffer is cached alongside the 2D coefficient cache (`GDLA_MPI_DENSE_CACHE_C`, default enabled) across imaginary-time pairs and invalidated automatically when $C$ is replaced. Replicated $W$ and cached $C$ increase peak device memory compared to 2D SUMMA.
+- **Verification & benchmark binaries**: Built as `gdla_term22_3d_test` (numerical correctness suite) and `gdla_term22_3d_bench` (synthetic DZP benchmark). Use `--no-detailed` for external maximum-rank wall times without profiling. Add `--reverse` to reverse grid order. Run `--profile` separately for synchronized timing. Automatic dispatch retains the 2D memory budget and never selects 3D.
