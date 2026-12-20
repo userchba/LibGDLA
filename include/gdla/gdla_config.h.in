@@ -5,6 +5,7 @@
 
 /* Atom-pair and periodic chi0 device kernels (HIP or CUDA backend). */
 #define GDLA_HAS_ATOM_PAIR_KERNELS @GDLA_HAS_ATOM_PAIR_KERNELS@
+#define GDLA_HAS_GAMMA_EXCHANGE_DERIVATIVE GDLA_HAS_ATOM_PAIR_KERNELS
 #define GDLA_HAS_CHI0_KERNELS @GDLA_HAS_CHI0_KERNELS@
 
 /* LibDDLA provides ddlaBroadcast and ddlaExchange on device buffers. */

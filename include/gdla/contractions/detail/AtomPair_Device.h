@@ -16,6 +16,13 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 void release_chi0_coefficients(const Grid &grid);
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma);
+// Add this rank's contribution for a single Cartesian component at Gamma.
+// dc and dw differentiate the first center. Distribute every input on grid
+// owners, then sum the returned endpoint contributions over the grid.
+// Both input densities may be non-symmetric and may have different sparsity.
+void exchange_derivative_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                const Map &c, const Map &w, const Map &dc, const Map &dw,
+                                const Map &inner, const Map &outer, std::map<int, double> &contributions);
 bool try_contract_mixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                     const Map &c, const Map &w, const Map &g0, const Map &g1,
                                     std::array<Map,2> &sigma);

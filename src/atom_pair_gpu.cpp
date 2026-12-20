@@ -2380,6 +2380,7 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 }
 
 
+#include "detail/gamma_exchange_derivative.inc"
 #include "detail/superatom_gpu.inc"
 
 } // namespace gdla::contractions::detail::Pair2D
