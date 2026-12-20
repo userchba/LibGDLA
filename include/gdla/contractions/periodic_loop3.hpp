@@ -1422,6 +1422,12 @@ private:
                     first.g->store.owner, interms, out_owner);
                 policy = gw_cost_->placement;
             }
+#if DDLA_HAS_GPU
+            // Compact GPU GW: even out the work of the atom-grid columns.
+            if (compact_gw_ && policy == Placement::AtomGrid && !gw_weights_ && !accumulate_into_result)
+                balance_gw_placement<T>(ranks_, left_[1], left_[0], period_, partner != nullptr,
+                    first.a->store.owner, first.w->store.owner, first.g->store.owner, interms, out_owner);
+#endif
             if (cache_gw_host_ && !sectors_.active() && !accumulate_into_result) {
                 auto plan = std::make_unique<GwHostPlan>();
                 plan->inputs = {first.a->store.owner, first.w->store.owner, first.g->store.owner};
