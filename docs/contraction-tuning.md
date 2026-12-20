@@ -615,6 +615,22 @@ the other GEMM scratch. The profile reports local counts in
 `real_pair_terms` and `real_close_terms`. Sum them over ranks for each
 call. Include packing and both signed products in performance comparisons.
 
+To find which part of a compact GW call to tune, read the per-stage and
+per-exchange split in `compact_profile()`. All values are local to the
+rank and accumulate over the call, like the totals they divide.
+`stage_products`, `stage_flops` and `stage_agreement` are indexed by
+`Stage`. They hold batched GEMM time, GEMM FLOPs as issued (8 per complex
+and 2 per real multiply-add) and the wait at the agreements after the stage.
+Packed CG kernels are not counted. A long wait after a stage on some ranks
+shows that the other ranks did more work in that stage. `setup_agreement`
+holds the waits before the first stage. The `site_*` arrays split the CCL
+exchanges by field: C, W, G, left X, right X, H, returned Sigma and the
+partner G of a paired call. They hold the exchange time, the wait at the
+agreements inside the exchange, and the bytes this rank sends in total and
+to other nodes. The split adds no device events or barriers. On MnF2 with
+8 DCUs, one paired call kept its wall time within 0.2% and its outputs
+bitwise identical (Slurm 23909337).
+
 #### Automatic compact GW placement
 
 Compact periodic GPU GW selects a layout when it builds a plan. Set

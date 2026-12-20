@@ -77,17 +77,22 @@ class BatchGemm {
     ddla::vector<int> device_sizes_;
     std::size_t entries_=0, used_=0;
     bool transpose_a_=false,transpose_b_=false, uniform_=true;
+    double flops_=0;
 public:
     explicit BatchGemm(gpu::Queue q)
         : queue_(q),pointers_(q),sizes_(q),device_ptrs_(q),device_sizes_(q) {}
     void prepare(std::size_t n,bool ta=false,bool tb=false) {
-        entries_=n; used_=0; transpose_a_=ta; transpose_b_=tb; uniform_=true;
+        entries_=n; used_=0; transpose_a_=ta; transpose_b_=tb; uniform_=true; flops_=0;
         pointers_.resize(3*n);
         // MAGMA's batched dimension arrays have a spare sentinel slot.
         sizes_.assign(6*(n+1),0);
     }
+    // FLOPs of the entries added since prepare (8 per complex multiply-add);
+    // reset on read.
+    double take_flops() noexcept { const double v=flops_; flops_=0; return v; }
     void add(int m,int n,int k,T* a,T* b,T* c,int stride_b=0) {
         auto i=used_++;
+        flops_+=(std::is_floating_point_v<T> ? 2. : 8.)*double(m)*double(n)*double(k);
         const std::array<int,6> sizes{n,m,k,stride_b ? stride_b : (transpose_b_?k:n),transpose_a_?m:k,n};
         for (std::size_t s=0;s<sizes.size();++s) {
             auto offset=s*(entries_+1);
