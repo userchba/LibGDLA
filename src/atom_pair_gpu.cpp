@@ -89,11 +89,17 @@ using Pointers = std::vector<const Tile *>;
 struct CoefficientPanelCounts {
     size_t resident = 0, uploaded = 0;
 };
+struct Strip {
+    Buffer<double> data;
+    std::vector<std::vector<unsigned long long>> offsets;
+    std::vector<size_t> starts;
+};
 struct CoefficientPanels {
     const Map &host_map;
     const double *device_tiles;
     bool reversed_keys;
     CoefficientPanelCounts *audit;
+    const Strip *row = nullptr, *col = nullptr;
 };
 struct FieldSegment {
     const double *source;
@@ -118,6 +124,12 @@ struct Panel {
     std::vector<FieldSegment> host_segments;
     PanelOffsetWindow window;
     const Panel *resident_weights = nullptr;
+    size_t cursor = 0;
+    void read(const Strip &strip) {
+        packed.offsets = strip.offsets.at(cursor);
+        base = packed.offsets.back() ? strip.data.ptr() + strip.starts.at(cursor) : nullptr;
+        ++cursor;
+    }
 
     double *weight_row(const Grid &grid, int atom) {
         const auto &rows = grid.row_atoms();
@@ -133,6 +145,10 @@ struct Panel {
     }
     template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false);
     void share(const Grid &grid, const CoefficientPanels &source, int atom, Scope scope) {
+        if (const auto *strip = scope == Scope::Row ? source.row : source.col) {
+            read(*strip);
+            return;
+        }
         if (!source.device_tiles) {
             share(grid, source.host_map, atom, scope);
             if (source.audit && !host.empty()) ++source.audit->uploaded;
@@ -193,6 +209,11 @@ public:
     gpu::BlasHandle handle() const { return handle_; }
 };
 } // namespace
+
+struct GammaCoefficients {
+    Map reversed;
+    Strip x, both, h11, hc, y;
+};
 
 struct DenseFixedCoefficients {
     Panel tiles;
@@ -397,6 +418,7 @@ struct Perm {
     double *dst;
     int x, y, z;
     bool swap_last;
+    int accumulate = 0;
 };
 __global__ void permute(const Perm *ops) {
     const Perm t = ops[blockIdx.y];
@@ -405,7 +427,8 @@ __global__ void permute(const Perm *ops) {
          q += size_t(gridDim.x) * blockDim.x) {
         const size_t a = q / t.z / t.y, b = q / t.z % t.y, c = q % t.z;
         const size_t dst = t.swap_last ? (a * t.z + c) * t.y + b : (b * t.x + a) * t.z + c;
-        t.dst[dst] = t.src[q];
+        if (t.accumulate) t.dst[dst] += t.accumulate * t.src[q];
+        else t.dst[dst] = t.src[q];
     }
 }
 // Variable-shape atom-pair batches share one launch. Prefix sums map CTA
@@ -702,11 +725,13 @@ struct WeightedCell {
 class WeightedBatch {
     Engine &engine_;
     Weight kind_;
+    int accumulate_;
     std::vector<WeightedCell> cells_;
     size_t words_ = 0;
 
   public:
-    WeightedBatch(Engine &engine, Weight kind) : engine_(engine), kind_(kind) {}
+    WeightedBatch(Engine &engine, Weight kind, int accumulate = 0)
+        : engine_(engine), kind_(kind), accumulate_(accumulate) {}
     void push(const WeightedCell &cell) {
         const size_t target = engine_.scratch_words;
         if (!cells_.empty() && (cell.words > target - std::min(target, words_) || cells_.size() >= 32768))
@@ -736,10 +761,10 @@ class WeightedBatch {
                     second.add(true, false, e.q * e.v, e.s, e.p, tmp, e.other_g, e.other_h);
             } else if (kind_ == Weight::RightPartner) {
                 first.add(true, false, e.v, e.p * e.s, e.u, e.w, e.left, tmp);
-                perms.push_back({tmp, e.out, e.v, e.p, e.s, false});
+                perms.push_back({tmp, e.out, e.v, e.p, e.s, false, accumulate_});
             } else {
                 first.add(false, false, e.u, e.s * e.p, e.v, e.w, e.left, tmp);
-                perms.push_back({tmp, e.out, e.u, e.s, e.p, true});
+                perms.push_back({tmp, e.out, e.u, e.s, e.p, true, accumulate_});
             }
             offset += e.words;
         }
@@ -752,12 +777,13 @@ class WeightedBatch {
 };
 
 void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c,
-                  const Panel &weight, const Field &x, Field &result, Engine &engine) {
+                  const Panel &weight, const Field &x, Field &result, Engine &engine, const Strip *strip = nullptr) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     Panel left, right;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row);
-        right.share(grid, reversed_c, j, Scope::Column, true);
+        if (strip) right.read(*strip);
+        else right.share(grid, reversed_c, j, Scope::Column, true);
         WeightedBatch batch(engine, Weight::BothCenters);
         const int q = ao.at(j);
         cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
@@ -773,8 +799,8 @@ void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map
 }
 
 void weighted_right(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel &weight,
-                    const Field &x, Field &h, Engine &engine) {
-    WeightedBatch batch(engine, Weight::RightPartner);
+                    const Field &x, Field &h, Engine &engine, int accumulate = 0) {
+    WeightedBatch batch(engine, Weight::RightPartner, accumulate);
     cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
         if (!x.at(id) || !weight.at(id)) return;
         const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b);
@@ -810,8 +836,8 @@ size_t add_h11(const Grid &grid, const Sizes &ao, const Sizes &aux, const Coeffi
 }
 template <class Input>
 void weighted_y(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel &weight, const Input &input,
-                Field &out, Engine &engine) {
-    WeightedBatch batch(engine, Weight::Y);
+                Field &out, Engine &engine, int accumulate = 0) {
+    WeightedBatch batch(engine, Weight::Y, accumulate);
     cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
         if (!weight.at(id) || !input.at(id))
             return;
@@ -1598,13 +1624,20 @@ const char *panel_transport_name() {
 
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                    const Map &g, Map &sigma, int width, bool use_dense_x, ddla::DdlaHandle_t queue,
-    DenseFixedCoefficients *resident = nullptr) {
+    DenseFixedCoefficients *resident = nullptr, const GammaCoefficients *cached = nullptr) {
     Engine engine;
-    const auto reversed_c = resident ? Map{} : reversed_coefficients(grid, c);
+    const auto temporary = resident || cached ? Map{} : reversed_coefficients(grid, c);
+    const auto &reversed_c = cached ? cached->reversed : temporary;
+    const auto strip = [cached](Strip GammaCoefficients::*member) -> const Strip * {
+        return cached && !(cached->*member).offsets.empty() ? &(cached->*member) : nullptr;
+    };
     const auto *device_c = resident ? resident->tiles.base : nullptr;
     CoefficientPanelCounts counts;
     auto *audit = queue && experiment_flag("GDLA_DENSE22_AUDIT") ? &counts : nullptr;
-    const CoefficientPanels forward{c, device_c, false, audit}, reversed{reversed_c, device_c, true, audit};
+    const CoefficientPanels forward{c, device_c, false, audit,
+                                    strip(&GammaCoefficients::x), strip(&GammaCoefficients::hc)};
+    const CoefficientPanels reversed{reversed_c, device_c, true, audit,
+                                     strip(&GammaCoefficients::h11), strip(&GammaCoefficients::y)};
     Field out(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; });
     std::optional<DenseProducts> dense;
     Panel weight;
@@ -1629,11 +1662,11 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
                         dense.emplace(grid, queue, c_tiles, g, previous);
                         dense->green_product(Product::X, x);
                     } else dense_x(grid, g, c_tiles, x, engine);
-                } else multiply(grid, ao, aux, c, g, Product::X, x, engine);
+                } else multiply(grid, ao, aux, forward, g, Product::X, x, engine);
             });
             const double term22_ms = stage_ms(profile, [&] {
                 if (width) dense_both_centers(grid, width, reversed_c, weight, c_tiles, x, out, engine, queue);
-                else both_centers(grid, ao, aux, reversed_c, weight, x, out, engine);
+                else both_centers(grid, ao, aux, reversed_c, weight, x, out, engine, strip(&GammaCoefficients::both));
             });
             if (profile)
                 std::fprintf(stderr, "GDLA_DENSE22_STAGE panel=%d dense_x=%d x_ms=%.3f term22_ms=%.3f\n",
@@ -1691,6 +1724,70 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     DevicePanelScope collectives(grid);
     run_sweep(grid, "atom-pair contraction", [&] {
         contract_impl(grid, ao, aux, c, w, g, sigma, width, use_dense_x, nullptr);
+    });
+}
+
+// Each orientation is immutable until set_Cs/free_Cs or a grid change.
+// Size sparse strips collectively before any allocation. A miss on one
+// rank keeps the streaming path on the whole grid.
+void contract_cached_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
+                            const Map &w, const Map &g, Map &sigma, GammaCache &cache) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "cached Gamma contraction", [&] {
+        if (!cache) {
+            auto next = std::make_shared<GammaCoefficients>();
+            next->reversed = reversed_coefficients(grid, c);
+            const auto &rc = next->reversed;
+            const auto count = [&](const Map &m, bool row) {
+                unsigned long long words = 0;
+                for (const auto &item : m) words += item.second.shape.get_shape_all();
+                MPI_Allreduce(MPI_IN_PLACE, &words, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, grid.panel_group(row));
+                return words;
+            };
+            const auto x = count(c, true), hc = count(c, false);
+            const auto h11 = count(rc, true), y = count(rc, false);
+            size_t free_bytes = 0, total = 0;
+            check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total));
+            const size_t budget = std::min<size_t>(size_t(4) << 30, free_bytes / 3);
+            size_t used = 0;
+            int retained = 0;
+            const auto store = [&](Strip &strip, const Map &m, Scope scope, size_t words, bool aux_last) {
+                int fit = words <= (budget - used) / sizeof(double);
+                MPI_Allreduce(MPI_IN_PLACE, &fit, 1, MPI_INT, MPI_MIN, grid.comm());
+                if (!fit) return;
+                Panel panel;
+                strip.data.reserve(words);
+                size_t offset = 0;
+                for (int atom : grid.atoms()) {
+                    panel.share(grid, m, atom, scope, aux_last);
+                    const size_t n = panel.packed.offsets.back();
+                    if (n > words - offset) throw std::logic_error("Gamma strip size mismatch");
+                    strip.offsets.emplace_back(panel.packed.offsets);
+                    strip.starts.push_back(offset);
+                    if (n) check(GPU_RUNTIME(MemcpyAsync)(strip.data.ptr() + offset, panel.base,
+                                                          n * sizeof(double), gpu::device_to_device, 0));
+                    offset += n;
+                }
+                if (offset != words) throw std::logic_error("incomplete Gamma strip");
+                used += words * sizeof(double);
+                ++retained;
+            };
+            // Cache the CPU-transposed panel first. Stream any orientation
+            // that cannot fit on every rank, preserving its original order.
+            store(next->both, rc, Scope::Column, y, true);
+            store(next->x, c, Scope::Row, x, false);
+            store(next->y, rc, Scope::Column, y, false);
+            store(next->hc, c, Scope::Column, hc, false);
+            store(next->h11, rc, Scope::Row, h11, false);
+            if (experiment_flag("GDLA_DENSE22_AUDIT"))
+                std::fprintf(stderr, "GDLA_GAMMA_CACHE_C strips=%d bytes=%zu\n", retained, used);
+            cache = std::move(next);
+        }
+        contract_impl(grid, ao, aux, c, w, g, sigma, 0, false, nullptr, nullptr, cache.get());
     });
 }
 

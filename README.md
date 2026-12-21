@@ -126,6 +126,29 @@ CCL-enabled LibDDLA build, RCCL/NCCL uses the same LibDDLA interface as MPI.
 Release distributed GPU solvers before `MPI_Finalize`.
 Single-rank calls gather their panels locally on the device.
 
+### Repeated real Γ exchange on multiple GPUs
+
+For repeated single-density `cal_Sigmas()` calls on the ordinary atom-pair
+GPU layout, set `GDLA_GAMMA_CACHE_C=1` before `set_parallel`. The first call
+redistributes the default C field and packs up to five panel orientations
+on each device. The total panel payload per rank is limited to the smaller
+of 4 GiB and one third of free device memory at setup. An orientation that
+does not fit on every rank is streamed. Reversed coefficients also occupy
+host memory. W and the density may change between calls. Replace C through
+`set_Cs` to invalidate the snapshot. Freeing C or changing the grid also
+discards it. Named C fields, super-atoms and paired calls keep their own
+dispatch. Rebuild header consumers when updating the library.
+
+With `GDLA_HAS_GAMMA_EXCHANGE_GRADIENT`, the detail function
+`Pair2D::exchange_gradient_device` accepts three first-center dC and dW
+maps and three additive endpoint outputs in Cartesian order. Distribute
+all maps on the same grid, including empty maps on ranks without tiles.
+Sum the outputs over ranks once. The grouped calculation shares products
+of the undifferentiated fields and combines signed terms before the final
+matrix products. A collective workspace check can select three individual
+`exchange_derivative_device` calls. Use `GDLA_DENSE22_AUDIT=1` to inspect
+`GDLA_GAMMA_CACHE_C strips=` and `GDLA_GAMMA_GRADIENT fused=` on stderr.
+
 ### Paired real Γ CWCG on multiple GPUs
 
 When both signed Green fields are submitted together, CUDA and HIP

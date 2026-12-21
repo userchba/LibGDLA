@@ -16,6 +16,12 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 void release_chi0_coefficients(const Grid &grid);
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma);
+struct GammaCoefficients;
+using GammaCache = std::shared_ptr<GammaCoefficients>;
+// The caller owns one cache for a fixed grid and C snapshot. Reset on
+// replacement of either. W and the density are reread on every call.
+void contract_cached_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
+                            const Map &w, const Map &g, Map &sigma, GammaCache &cache);
 // Add this rank's contribution for a single Cartesian component at Gamma.
 // dc and dw differentiate the first center. Distribute every input on grid
 // owners, then sum the returned endpoint contributions over the grid.
@@ -23,6 +29,12 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 void exchange_derivative_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                 const Map &c, const Map &w, const Map &dc, const Map &dw,
                                 const Map &inner, const Map &outer, std::map<int, double> &contributions);
+// As above, but share the density-dependent products across x, y and z.
+// All six derivative pointers must be valid, including for empty local maps.
+void exchange_gradient_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                              const Map &c, const Map &w, const std::array<const Map *, 3> &dc,
+                              const std::array<const Map *, 3> &dw, const Map &inner, const Map &outer,
+                              std::array<std::map<int, double>, 3> &contributions);
 bool try_contract_mixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                     const Map &c, const Map &w, const Map &g0, const Map &g1,
                                     std::array<Map,2> &sigma);

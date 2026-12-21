@@ -78,6 +78,8 @@ public:
         mpi_dense_coefficients_.reset();
         mpi_dense_c_name_.clear();
         superatom_caches_.clear();
+        gamma_cache_.reset();
+        cache_gamma_ = false;
 #endif
         if (!superatom_explicit_) {
             superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
@@ -132,6 +134,13 @@ public:
             block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
             Pair2D::initialize_device_panels(*grid_);
             if (!selected_ && grid_->size() > 1) {
+                int cache = 0;
+                if (!grid_->rank()) {
+                    const char *value = std::getenv("GDLA_GAMMA_CACHE_C");
+                    cache = value && std::string_view(value) == "1";
+                }
+                MPI_Bcast(&cache, 1, MPI_INT, 0, grid_->comm());
+                cache_gamma_ = cache != 0;
                 int enabled = 0;
                 if (grid_->rank() == 0) {
                     const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
@@ -195,6 +204,7 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
+            if (suffix.empty()) gamma_cache_.reset();
 #endif
             return;
         }
@@ -220,6 +230,7 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
+            if (suffix.empty()) gamma_cache_.reset();
 #endif
             return;
         }
@@ -323,7 +334,9 @@ public:
                 const bool ran_fixed = dense && grid_->size() == 1 &&
                     Pair2D::try_contract_dense_fixed_device(*grid_, ao_, aux_, c->second, w->second, g->second,
                         out, block_gpu_->context.queue(), &block_gpu_->coefficients[suffix[0]]);
-                if (!ran_fixed)
+                if (!dense && cache_gamma_ && suffix[0].empty())
+                    Pair2D::contract_cached_device(*grid_, ao_, aux_, c->second, w->second, g->second, out, gamma_cache_);
+                else if (!ran_fixed)
                     Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
             }
             if (dense) Block2D::detail::drop_zero_sigma_blocks(out);
@@ -358,6 +371,8 @@ private:
     };
     std::unique_ptr<BlockGPU> block_gpu_;
 #if GDLA_HAS_ATOM_PAIR_KERNELS
+    bool cache_gamma_ = false;
+    Pair2D::GammaCache gamma_cache_;
     bool mpi_dense_cache_enabled_ = false;
     std::string mpi_dense_c_name_;
     Pair2D::MpiDenseCache mpi_dense_coefficients_;

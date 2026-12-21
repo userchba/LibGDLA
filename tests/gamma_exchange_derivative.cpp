@@ -38,12 +38,27 @@ int main(int argc, char **argv) {
                 }
         for (Map *m : {&c, &w, &g, &dc, &dw, &e})
             *m = grid.to_owners(*m);
+        GammaCache cache;
+        for (const Map *density : {&g, &e, &g}) {
+            Map fresh, reused;
+            contract_device(grid, ao, aux, c, w, *density, fresh);
+            contract_cached_device(grid, ao, aux, c, w, *density, reused, cache);
+            if (fresh.size() != reused.size()) MPI_Abort(MPI_COMM_WORLD, 10);
+            for (const auto &[key, tile] : fresh)
+                for (size_t j = 0; j < tile.shape.get_shape_all(); ++j)
+                    if (!(std::abs(tile.ptr()[j] - reused.at(key).ptr()[j]) < 1e-11))
+                        MPI_Abort(MPI_COMM_WORLD, 11);
+        }
+        Map empty;
+        std::array<std::map<int, double>, 3> gradient;
+        exchange_gradient_device(grid, ao, aux, c, w, {&dc, &empty, &dc}, {&empty, &dw, &dw}, g, e, gradient);
         for (int mode = 0; mode < 3; ++mode) {
-            Map empty;
             std::map<int, double> partial;
             exchange_derivative_device(grid, ao, aux, c, w, mode == 1 ? empty : dc, mode == 0 ? empty : dw, g, e,
                                        partial);
-            std::vector<double> result(n), ref(n);
+            std::vector<double> result(n), ref(n), grouped(n);
+            for (int i : atoms) grouped[i] = gradient[mode][i];
+            MPI_Allreduce(MPI_IN_PLACE, grouped.data(), n, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             for (int i : atoms)
                 result[i] = partial[i];
             MPI_Allreduce(MPI_IN_PLACE, result.data(), n, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -87,8 +102,8 @@ int main(int argc, char **argv) {
                                                 }
             double err = 0.;
             for (int i : atoms) {
-                if (!std::isfinite(result[i])) MPI_Abort(MPI_COMM_WORLD, 8);
-                err = std::max(err, std::abs(ref[i] - result[i]));
+                if (!std::isfinite(result[i]) || !std::isfinite(grouped[i])) MPI_Abort(MPI_COMM_WORLD, 8);
+                err = std::max({err, std::abs(ref[i] - result[i]), std::abs(ref[i] - grouped[i])});
             }
             if (!grid.rank()) printf("n=%d mode=%d max_error=%.5e\n", n, mode, err);
             if (err > 1e-10) MPI_Abort(MPI_COMM_WORLD, 9);

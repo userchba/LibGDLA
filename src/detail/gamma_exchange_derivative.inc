@@ -114,3 +114,111 @@ void exchange_derivative_device(const Grid &grid, const Sizes &ao, const Sizes &
         contract_endpoint(grid, right, external, 0, 1, forces);
     });
 }
+
+// Group the three components by common intermediate. Only the small AO
+// endpoint matrices survive the three phases. Never assume G or E symmetric.
+void exchange_gradient_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
+                              const std::array<const Map *, 3> &dc, const std::array<const Map *, 3> &dw,
+                              const Map &g, const Map &external, std::array<std::map<int, double>, 3> &forces) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g, ao, aux, 'G');
+    detail::check_field(grid, external, ao, aux, 'G');
+    for (int k = 0; k < 3; ++k) {
+        detail::check_field(grid, *dc.at(k), ao, aux, 'C');
+        detail::check_field(grid, *dw.at(k), ao, aux, 'W');
+    }
+    // The fused path needs three live auxiliary fields instead of two.
+    // Use the low-memory single-component sweep collectively if space is tight.
+    size_t free_bytes = 0, total = 0;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total));
+    long double working = 0;
+    for (int a : grid.row_atoms()) for (int b : grid.col_atoms()) {
+        const long double pq = static_cast<long double>(ao.at(a)) * ao.at(b);
+        const long double u = aux.at(a), v = aux.at(b);
+        working += sizeof(double) * (pq * (7 + 3 * std::max(u, v)) + 2 * u * v);
+    }
+    int fit = 2 * working + (size_t(1) << 30) < free_bytes;
+    MPI_Allreduce(MPI_IN_PLACE, &fit, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (experiment_flag("GDLA_DENSE22_AUDIT") && !grid.rank())
+        std::fprintf(stderr, "GDLA_GAMMA_GRADIENT fused=%d\n", fit);
+    if (!fit) {
+        for (int k = 0; k < 3; ++k)
+            exchange_derivative_device(grid, ao, aux, c, w, *dc[k], *dw[k], g, external, forces[k]);
+        return;
+    }
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "Gamma exchange gradient", [&] {
+        Engine engine;
+        const auto rc = reversed_coefficients(grid, c);
+        const CoefficientPanels reverse{rc, nullptr, true, nullptr};
+        const auto shape = [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; };
+        const auto hshape = [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; };
+        const auto xshape = [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; };
+        const auto yshape = [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; };
+        Panel weight, deriv;
+        weight.set(local_weights(grid, w));
+        std::array<Map, 3> rd;
+        std::array<std::optional<Field>, 3> left, right;
+        {
+            Field x(grid, xshape);
+            multiply(grid, ao, aux, c, g, Product::X, x, engine);
+            for (int k = 0; k < 3; ++k) {
+                rd[k] = reversed_coefficients(grid, *dc[k]);
+                deriv.set(local_weights(grid, *dw[k]));
+                left[k].emplace(grid, shape);
+                right[k].emplace(grid, shape);
+                both_centers(grid, ao, aux, rd[k], weight, x, *right[k], engine);
+                Field both(grid, shape);
+                both_centers(grid, ao, aux, rc, deriv, x, both, engine);
+                contract_endpoint(grid, both, external, 1, -1, forces[k]);
+
+                // H(dC,W) and H(C,dW) share the final HC product.
+                Field h(grid, hshape);
+                {
+                    Field dx(grid, xshape);
+                    multiply(grid, ao, aux, *dc[k], g, Product::X, dx, engine);
+                    both_centers(grid, ao, aux, rc, weight, dx, *left[k], engine);
+                    weighted_right(grid, ao, aux, weight, dx, h, engine);
+                }
+                weighted_right(grid, ao, aux, deriv, x, h, engine, 1);
+                const auto negative = opposite(rd[k]);
+                const CoefficientPanels minus{negative, nullptr, true, nullptr};
+                add_h11(grid, ao, aux, minus, w, g, weight, h, engine);
+                multiply(grid, ao, aux, h, c, Product::HC, *left[k], engine);
+            }
+            Field h(grid, hshape);
+            weighted_right(grid, ao, aux, weight, x, h, engine);
+            add_h11(grid, ao, aux, reverse, w, g, weight, h, engine);
+            for (int k = 0; k < 3; ++k)
+                multiply(grid, ao, aux, h, opposite(*dc[k]), Product::HC, *right[k], engine);
+        }
+        {
+            Field y(grid, yshape);
+            multiply(grid, ao, aux, g, rc, Product::Y, y, engine);
+            {
+                Field t(grid, xshape);
+                weighted_y(grid, ao, aux, weight, y, t, engine);
+                for (int k = 0; k < 3; ++k) {
+                    multiply(grid, ao, aux, opposite(rd[k]), t, Product::CT, *left[k], engine);
+                    contract_endpoint(grid, *left[k], external, 1, 0, forces[k]);
+                    left[k].reset();
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                Field t(grid, xshape);
+                {
+                    Field dy(grid, yshape);
+                    multiply(grid, ao, aux, g, rd[k], Product::Y, dy, engine);
+                    weighted_y(grid, ao, aux, weight, dy, t, engine);
+                }
+                // The right endpoint carries -dW. Fold it into T before CT.
+                deriv.set(local_weights(grid, *dw[k]));
+                weighted_y(grid, ao, aux, deriv, y, t, engine, -1);
+                multiply(grid, ao, aux, rc, t, Product::CT, *right[k], engine);
+                contract_endpoint(grid, *right[k], external, 0, 1, forces[k]);
+            }
+        }
+    });
+}
