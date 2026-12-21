@@ -98,6 +98,12 @@ double max_diff_native(MPI_Comm comm, const Native &a, const Native &b) {
         return flat;
     };
     const auto fa = flatten(a), fb = flatten(b);
+    // Error relative to max(1, max|a|): large systems accumulate O(1e2) entries.
+    double local_scale = 1.0;
+    for (const auto &kv : fa) {
+        const auto &ta = *kv.second;
+        for (size_t k = 0; k < ta.shape.get_shape_all(); ++k) local_scale = std::max(local_scale, std::abs(ta.ptr()[k]));
+    }
     double local_err = 0.0;
     for (const auto &kv : fa) {
         auto it = fb.find(kv.first);
@@ -117,9 +123,15 @@ double max_diff_native(MPI_Comm comm, const Native &a, const Native &b) {
         const size_t sz = tb.shape.get_shape_all();
         for (size_t k = 0; k < sz; ++k) local_err = std::max(local_err, std::abs(tb.ptr()[k]));
     }
-    double global_err = 0.0;
-    MPI_Allreduce(&local_err, &global_err, 1, MPI_DOUBLE, MPI_MAX, comm);
-    return global_err;
+    double global_err[2] = {0.0, 0.0}, local[2] = {local_err, local_scale};
+    MPI_Allreduce(local, global_err, 2, MPI_DOUBLE, MPI_MAX, comm);
+    return global_err[0] / global_err[1];
+}
+
+std::string sci(double v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.3e", v);
+    return buf;
 }
 
 void require_true(MPI_Comm comm, bool cond, const std::string &msg) {
@@ -188,12 +200,12 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
         rpa_sa.set_Gs_neg(G1, 0.0);
         rpa_sa.cal_chi0s();
         const double chi0_err = max_diff_native(comm, chi0_ref, rpa_sa.chi0s);
-        require_true(comm, chi0_err < 1e-10, tag + " chi0 err=" + std::to_string(chi0_err));
+        require_true(comm, chi0_err < 1e-10, tag + " chi0 err=" + sci(chi0_err));
 
         // Second call reuses cache
         rpa_sa.cal_chi0s();
         const double chi0_err2 = max_diff_native(comm, chi0_ref, rpa_sa.chi0s);
-        require_true(comm, chi0_err2 < 1e-10, tag + " chi0 cached err=" + std::to_string(chi0_err2));
+        require_true(comm, chi0_err2 < 1e-10, tag + " chi0 cached err=" + sci(chi0_err2));
 
         // 2. GW single + paired
         GW gw_sa;
@@ -208,11 +220,11 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
 
         gw_sa.cal_Sigmas({"", "", "pos"});
         const double gw0_err = max_diff_native(comm, sig0_ref, gw_sa.Sigmas);
-        require_true(comm, gw0_err < 1e-10, tag + " GW single pos err=" + std::to_string(gw0_err));
+        require_true(comm, gw0_err < 1e-10, tag + " GW single pos err=" + sci(gw0_err));
 
         gw_sa.cal_Sigmas({"", "", "neg"});
         const double gw1_err = max_diff_native(comm, sig1_ref, gw_sa.Sigmas);
-        require_true(comm, gw1_err < 1e-10, tag + " GW single neg err=" + std::to_string(gw1_err));
+        require_true(comm, gw1_err < 1e-10, tag + " GW single neg err=" + sci(gw1_err));
 
         if (gw_sa.can_try_Sigmas_pair()) {
             std::array<Native, 2> pair_out;
@@ -221,7 +233,7 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
             const double p0_err = max_diff_native(comm, sig0_ref, pair_out[0]);
             const double p1_err = max_diff_native(comm, sig1_ref, pair_out[1]);
             require_true(comm, p0_err < 1e-10 && p1_err < 1e-10,
-                         tag + " GW pair err=(" + std::to_string(p0_err) + "," + std::to_string(p1_err) + ")");
+                         tag + " GW pair err=(" + sci(p0_err) + "," + sci(p1_err) + ")");
         }
 
         // 3. Cache invalidation on set_Cs / free_Cs
@@ -233,7 +245,7 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
             rpa_sa.set_Cs(C2, 0.0);
             rpa_sa.cal_chi0s();
             const double inv_chi_err = max_diff_native(comm, rpa_ref.chi0s, rpa_sa.chi0s);
-            require_true(comm, inv_chi_err < 1e-10, tag + " chi0 cache invalidation err=" + std::to_string(inv_chi_err));
+            require_true(comm, inv_chi_err < 1e-10, tag + " chi0 cache invalidation err=" + sci(inv_chi_err));
 
             gw_ref.set_Cs(C2, 0.0);
             gw_ref.cal_Sigmas({"", "", "pos"});
@@ -241,7 +253,7 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
             gw_sa.set_Cs(C2, 0.0);
             gw_sa.cal_Sigmas({"", "", "pos"});
             const double inv_gw_err = max_diff_native(comm, gw_ref.Sigmas, gw_sa.Sigmas);
-            require_true(comm, inv_gw_err < 1e-10, tag + " GW cache invalidation err=" + std::to_string(inv_gw_err));
+            require_true(comm, inv_gw_err < 1e-10, tag + " GW cache invalidation err=" + sci(inv_gw_err));
         }
     }
     if (rank == 0) {
@@ -301,8 +313,31 @@ int main(int argc, char **argv) {
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     bool use_gpu = false;
+    int repro_n = 0, repro_cluster = 0;
+    double repro_rcut2 = 0.0;
+    size_t repro_ao[2] = {4, 5}, repro_aux[2] = {9, 11};
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--gpu") use_gpu = true;
+        // --case N CLUSTER RCUT2: one two-species case only (B/N-like basis widths).
+        if (std::string(argv[i]) == "--case" && i + 3 < argc) {
+            repro_n = std::atoi(argv[i + 1]);
+            repro_cluster = std::atoi(argv[i + 2]);
+            repro_rcut2 = std::atof(argv[i + 3]);
+            i += 3;
+        }
+        // --widths AO0 AUX0 AO1 AUX1: basis widths of the two alternating species.
+        if (std::string(argv[i]) == "--widths" && i + 4 < argc) {
+            repro_ao[0] = std::atoi(argv[i + 1]); repro_aux[0] = std::atoi(argv[i + 2]);
+            repro_ao[1] = std::atoi(argv[i + 3]); repro_aux[1] = std::atoi(argv[i + 4]);
+            i += 4;
+        }
+    }
+    if (repro_n > 0) {
+        Basis ao, aux;
+        for (int i = 0; i < repro_n; ++i) { ao[i] = repro_ao[i % 2]; aux[i] = repro_aux[i % 2]; }
+        run_case(MPI_COMM_WORLD, use_gpu, "two_species", repro_n, ao, aux, repro_rcut2, repro_cluster);
+        MPI_Finalize();
+        return 0;
     }
 
     test_api_and_env(MPI_COMM_WORLD, use_gpu);
@@ -447,6 +482,21 @@ int main(int argc, char **argv) {
         Basis ao, aux;
         for (int i = 0; i < 5; ++i) { ao[i] = 3 + (i % 2); aux[i] = 6 + (i % 3); }
         run_case(MPI_COMM_WORLD, use_gpu, "small_clamp_n5_c16", 5, ao, aux, 12.0, 16);
+    }
+
+    // Case 4: 8 atoms x 22 AO per cluster: chi0 direct cuts K = 22 x 176 into two equal k-slabs
+    // that accumulate into one C; they must not share a batched GEMM call.
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 16; ++i) { ao[i] = 22; aux[i] = 9 + 2 * (i % 2); }
+        run_case(MPI_COMM_WORLD, use_gpu, "slabs_n16_c8", 16, ao, aux, 1e4, 8);
+    }
+
+    // Case 5: column atoms wider than 128 AO take the unbatched chi0 direct kernel.
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 6; ++i) { ao[i] = (i % 2) ? 6 : 130; aux[i] = 7 + (i % 3); }
+        run_case(MPI_COMM_WORLD, use_gpu, "wide_atom_n6_c2", 6, ao, aux, 1e4, 2);
     }
 
     MPI_Barrier(MPI_COMM_WORLD);

@@ -827,30 +827,42 @@ class BatchedGemmQueue {
 
     void flush(gpu::BlasHandle handle) {
         if (groups_.empty()) return;
-        size_t total_ptrs = 0;
+        // One batched call runs its entries concurrently, so it must not write the same C twice:
+        // k-slabs accumulating into one C (beta = 1) would lose updates. Split each group into
+        // waves in which every C appears at most once; waves run in push order on the stream.
+        struct Wave { const Key *key; std::vector<BatchedGemmOp> ops; };
+        std::vector<Wave> waves;
         for (const auto &kv : groups_) {
-            if (kv.second.size() > 1) total_ptrs += kv.second.size() * 3;
+            std::map<const double *, size_t> uses;
+            const size_t first = waves.size();
+            for (const auto &op : kv.second) {
+                const size_t w = first + uses[op.C]++;
+                if (w == waves.size()) waves.push_back({&kv.first, {}});
+                waves[w].ops.push_back(op);
+            }
+        }
+        size_t total_ptrs = 0;
+        for (const auto &wv : waves) {
+            if (wv.ops.size() > 1) total_ptrs += wv.ops.size() * 3;
         }
         host_ptrs_.clear();
         host_ptrs_.reserve(total_ptrs);
-        std::vector<size_t> group_offsets;
-        group_offsets.reserve(groups_.size());
-        for (const auto &kv : groups_) {
-            const auto &ops = kv.second;
-            group_offsets.push_back(host_ptrs_.size());
-            if (ops.size() > 1) {
-                for (const auto &op : ops) host_ptrs_.push_back(op.A);
-                for (const auto &op : ops) host_ptrs_.push_back(op.B);
-                for (const auto &op : ops) host_ptrs_.push_back(op.C);
+        std::vector<size_t> wave_offsets;
+        wave_offsets.reserve(waves.size());
+        for (const auto &wv : waves) {
+            wave_offsets.push_back(host_ptrs_.size());
+            if (wv.ops.size() > 1) {
+                for (const auto &op : wv.ops) host_ptrs_.push_back(op.A);
+                for (const auto &op : wv.ops) host_ptrs_.push_back(op.B);
+                for (const auto &op : wv.ops) host_ptrs_.push_back(op.C);
             }
         }
         if (!host_ptrs_.empty()) ptr_buf_.upload(host_ptrs_);
         const double **dev_base = ptr_buf_.ptr();
 
-        size_t gidx = 0;
-        for (const auto &kv : groups_) {
-            const Key &s = kv.first;
-            const auto &ops = kv.second;
+        for (size_t wi = 0; wi < waves.size(); ++wi) {
+            const Key &s = *waves[wi].key;
+            const auto &ops = waves[wi].ops;
             const bool ta = s[0] != 0, tb = s[1] != 0;
             const int m = s[2], n = s[3], k = s[4];
             const int lda = s[5], ldb = s[6], ldc = s[7];
@@ -859,7 +871,7 @@ class BatchedGemmQueue {
                 rm_gemm(handle, ta, tb, m, n, k, one, ops[0].A, lda, ops[0].B, ldb, beta, ops[0].C, ldc);
             } else {
                 const size_t cnt = ops.size();
-                const double **ap = dev_base + group_offsets[gidx];
+                const double **ap = dev_base + wave_offsets[wi];
                 const double **bp = ap + cnt;
                 double **cp = const_cast<double **>(bp + cnt);
                 blas(GPU_BLAS(DgemmBatched)(handle,
@@ -868,7 +880,6 @@ class BatchedGemmQueue {
                                             n, m, k, &one, bp, ldb, ap, lda, &beta, cp, ldc,
                                             safe_int(cnt, "bg count")));
             }
-            ++gidx;
         }
         groups_.clear();
     }
@@ -3700,7 +3711,7 @@ inline void run_chi0_direct_multi(const SuperAtomCoefficients &sc, int n_g,
 
                     const size_t max_u_chunk = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, K_dim * sizeof(double)));
                     const size_t n_s_tiles = (at.s_c + 15) / 16;
-                    const size_t n_q_tiles = (A_act + 15) / 16;
+                    const size_t n_q_tiles = (A_act + 63) / 64; // the kernel takes 64-wide q tiles
                     size_t r_beg = 0;
                     while (r_beg < n_r) {
                         size_t r_end = r_beg, U_chunk = 0, max_u_r = 0;
@@ -3716,7 +3727,7 @@ inline void run_chi0_direct_multi(const SuperAtomCoefficients &sc, int n_g,
                         dim3 blocks(static_cast<unsigned int>(n_s_tiles * n_q_tiles),
                                     static_cast<unsigned int>(std::min<size_t>(n_r_chunk * max_u_blocks, 65535u)));
                         for (int gi = 0; gi < n_g; ++gi) {
-                            GPU_LAUNCH(sa_chi0_direct_step_a, blocks, dim3(16, 16), 0, 0,
+                            GPU_LAUNCH(sa_chi0_direct_step_a, blocks, dim3(64, 4), 0, 0,
                                        x_base + size_t(gi) * x_stride, G_arr[gi]->ptr(), ws.scratch1.ptr(),
                                        sc.d_row_fused_off.ptr(), sc.d_row_ao_off.ptr(), sc.d_row_aux_off.ptr(),
                                        sc.d_row_aux.ptr(), sc.d_row_ao.ptr(),
