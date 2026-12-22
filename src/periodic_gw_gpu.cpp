@@ -1,5 +1,6 @@
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/exx_slice.hpp"
+#include "detail/exx_columns.hpp"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -99,5 +100,64 @@ void device_slice(void* stream, double* dst, const double* src, Slice s, bool sc
     const auto status = GPU_RUNTIME(GetLastError)();
     if (status != gpu::success)
         throw std::runtime_error(GPU_RUNTIME(GetErrorString)(status));
+}
+} // namespace gdla::contractions::exx_detail
+
+
+namespace gdla::contractions::exx_detail {
+namespace {
+// All threads in the block reach each barrier, including empty rows.
+template<int Width>
+__device__ double row_sum(double value) {
+    __shared__ double sums[Width];
+    const int lane = threadIdx.x;
+    sums[lane] = value;
+    __syncthreads();
+    for (int s = Width/2; s; s /= 2) {
+        if (lane < s) sums[lane] += sums[lane+s];
+        __syncthreads();
+    }
+    return sums[0];
+}
+
+constexpr int threads = 128;
+__global__ void squared_norms(double* norms, const double* e, int m, int n) {
+    const int i = blockIdx.x;
+    double sum = 0;
+    for (int v = threadIdx.x; v < m; v += threads) {
+        const double a = e[v*n+i];
+        sum += a*a;
+    }
+    sum = row_sum<threads>(sum);
+    if (!threadIdx.x) norms[i] = sum;
+}
+
+template<bool Dense>
+__global__ void expand_columns(double* dst, const double* f, EXXPanel a) {
+    const unsigned t = blockIdx.x*blockDim.x+threadIdx.x;
+    if (t >= unsigned(a.np*a.nv*a.nk)) return;
+    const int k = t%a.nk, v = (t/a.nk)%a.nv, p = t/(a.nk*a.nv);
+    const int offset = a.map[p*a.nk+k];
+    dst[t] = !Dense && offset < 0 ? 0. : f[v*a.stride+offset];
+}
+
+void check_exx_launch() {
+    auto status = GPU_RUNTIME(GetLastError)();
+    if (status != gpu::success)
+        throw std::runtime_error(GPU_RUNTIME(GetErrorString)(status));
+}
+} // namespace
+
+void device_exx_panel(void* stream, double* dst, const double* f, EXXPanel a) {
+    const auto queue = static_cast<GPU_RUNTIME(Stream_t)>(stream);
+    const unsigned n = unsigned(a.np)*a.nv*a.nk;
+    if (a.dense) expand_columns<true><<<(n+threads-1)/threads,threads,0,queue>>>(dst,f,a);
+    else expand_columns<false><<<(n+threads-1)/threads,threads,0,queue>>>(dst,f,a);
+    check_exx_launch();
+}
+void device_exx_norms(void* stream, double* norms, const double* e, int m, int n) {
+    const auto queue = static_cast<GPU_RUNTIME(Stream_t)>(stream);
+    squared_norms<<<n,threads,0,queue>>>(norms,e,m,n);
+    check_exx_launch();
 }
 } // namespace gdla::contractions::exx_detail

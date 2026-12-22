@@ -1,3 +1,4 @@
+#include <gdla/contractions/screened_exx_plan.hpp>
 #include <gdla/contractions/indexed_exx_plan.hpp>
 #include <gdla/contractions/periodic_exx_plan.hpp>
 #include <gdla/contractions/periodic_exx.hpp>
@@ -60,6 +61,8 @@ void compare(const Map& a, const Map& b) {
     }
 }
 
+using Selection = gdla::contractions::EXXSelection;
+using Screened = gdla::contractions::ScreenedEXXPlan;
 using Indexed = gdla::contractions::IndexedEXXPlan;
 
 // The oracle uses full AO and auxiliary dimensions and the old dense solver.
@@ -104,6 +107,43 @@ void indexed(gdla::Grid grid) {
         return expected;
     };
     auto expected = check_exact(d);
+    Screened grouped(grid,ao,aux,period,c,v);
+    auto test_grouped = [&](const Map& density, const Map& ref) {
+        auto result=grouped.apply(density);
+        compare(result,ref);
+        compare(ref,result);
+        const auto full=grouped.stats();
+        check(full.pairs==full.pairs_kept && full.pairs_tested==0);
+        auto orbital=grouped.apply(density,{0,.015});
+        const auto one=grouped.stats();
+        auto both=grouped.apply(density,{.015,.015});
+        compare(orbital,both);
+        compare(both,orbital);
+        check(grouped.stats().pairs_kept==one.pairs_kept);
+        check(grouped.stats().flops()==one.flops());
+    };
+    test_grouped(d,expected);
+    expect<std::invalid_argument>([&]{ Screened bad(grid,ao,aux,period,c,v,0,{2,2}); });
+    expect<std::invalid_argument>([&]{ grouped.apply(d,{0,0,static_cast<Selection>(-1)}); });
+    auto axes=grouped.apply(d,{.015,.015,Selection::RowsAndColumns});
+    auto fine=grouped.apply(d,{0,.015,Selection::RowsAndColumns});
+    compare(axes,fine);
+    compare(fine,axes);
+    Map sum;
+    for (int rank=0; rank<3; ++rank) {
+        Screened shard(grid,ao,aux,period,c,v,0,{rank,3});
+        auto part=shard.apply(d,{.015,.015,Selection::RowsAndColumns});
+        for (const auto& [i,row] : part) for (const auto& [jk,b] : row) {
+            auto& a=sum[i][jk];
+            if (a.empty()) {
+                a=Tensor(b.shape);
+                std::fill_n(a.ptr(),a.data->size(),0.);
+            }
+            for (std::size_t q=0; q<b.data->size(); ++q) a.ptr()[q]+=b.ptr()[q];
+        }
+    }
+    compare(sum,axes);
+    compare(axes,sum);
     check(plan.stats().products > 0 && plan.stats().tiles_built > 0);
     check(plan.stats().cv_bytes < dense.stats().cv_bytes);
     const double budget = 10;
@@ -117,7 +157,12 @@ void indexed(gdla::Grid grid) {
     compare(dropped,{});
     auto changed = symmetric(ao);
     changed[2].erase({2,{2,0,0}});
-    check_exact(changed);
+    test_grouped(changed,check_exact(changed));
+    check(grouped.apply({}).empty() && grouped.stats().flops()==0);
+    test_grouped(d,expected);
+    expect<std::invalid_argument>([&]{ grouped.apply(d,{-1,0}); });
+    expect<std::invalid_argument>([&]{ grouped.apply(d,{0,std::numeric_limits<double>::quiet_NaN()}); });
+    expect<std::invalid_argument>([&]{ grouped.apply(d,{0,std::numeric_limits<double>::infinity()}); });
     check(plan.apply({}).empty() && plan.stats().candidates == 0);
     check_exact(d);
     expect<std::length_error>([&]{ Indexed bad(grid,ao,aux,period,c,v,{1}); });
@@ -130,12 +175,93 @@ void indexed(gdla::Grid grid) {
     expect<std::invalid_argument>([&]{ Indexed bad(grid,ao,aux,period,invalid,v,{512}); });
     auto asym = symmetric(ao);
     asym[7].clear();
+    expect<std::invalid_argument>([&]{ grouped.apply(asym); });
     expect<std::invalid_argument>([&]{ plan.apply(asym); });
     v.erase({7,2,-1,1,0});
     expect<std::invalid_argument>([&]{ Indexed bad(grid,ao,aux,period,c,v,{512}); });
 }
 
+// Analytic reference. With V=1, D=I, diagonal C=(1,.01), the four
+// attachments each contribute diag(1,.0001). Only FE and HC are screened.
+void test_thresholds(gdla::Grid grid) {
+    Screened::Blocks c,v;
+    Tensor a({1,2,2}), b({1,1}), rho({2,2});
+    std::fill_n(a.ptr(),4,0.);
+    std::fill_n(rho.ptr(),4,0.);
+    a.ptr()[0]=b.ptr()[0]=rho.ptr()[0]=rho.ptr()[3]=1.;
+    a.ptr()[3]=.01;
+    c[{3,3,0,0,0}]={{{0},{0,1},{0,1}},a};
+    v[{3,3,0,0,0}]={{{0},{0}},b};
+    Map d;
+    d[3][{3,{0,0,0}}]=rho;
+    Screened grouped(grid,{{3,2}},{{3,1}},{1,1,1},c,v);
+    a.ptr()[0]=b.ptr()[0]=7.; // check snapshot ownership
+    auto check_diag=[&](double block,double pair,double first,double last) {
+        auto out=grouped.apply(d,{block,pair});
+        const auto val=out.at(3).at({3,{0,0,0}}).ptr();
+        check(std::abs(val[0]-first)<1e-12 && std::abs(val[3]-last)<1e-12);
+        check(val[1]==0 && val[2]==0);
+        return grouped.stats();
+    };
+    auto all=check_diag(0,0,4,.0004);
+    auto coarse=check_diag(.1,0,4,.0004);
+    auto fine=check_diag(0,.1,4,.0002);
+    auto both=check_diag(.1,.1,4,.0002);
+    check(all.pairs==4 && coarse.pairs_tested==0 && coarse.pairs_kept==4);
+    check(fine.pairs_kept==1 && both.pairs_kept==1 && both.cv_flops==2);
+    auto split=check_diag(.001,.001,4,.0003);
+    check(split.fe_pairs==1 && split.hc_pairs==2 && split.pairs_kept==2);
+    auto closed=grouped.apply(d,{.001,.001,Selection::RowsAndColumns});
+    check(grouped.stats().fe_pairs==1 && grouped.stats().hc_pairs==4);
+    check(grouped.stats().pairs_kept==4 && grouped.stats().cv_windows==1);
+    check(std::abs(closed.at(3).at({3,{0,0,0}}).ptr()[3]-.0003)<1.e-12);
+    auto skip=check_diag(1.,.1,2,.0002);
+    check(skip.blocks_skipped==1 && skip.pairs_tested==0 && skip.tiles_built==0);
+    check_diag(0,1.,2,.0002);
+    // Both off-diagonal entries are below the threshold but nonzero.
+    a.ptr()[0]=b.ptr()[0]=1.;
+    a.ptr()[1]=a.ptr()[2]=.00001;
+    a.ptr()[3]=1.;
+    Screened holes(grid,{{3,2}},{{3,1}},{1,1,1},c,v);
+    auto exact=holes.apply(d);
+    auto rectangle=holes.apply(d,{.001,.001,Selection::RowsAndColumns});
+    compare(rectangle,exact);
+    compare(exact,rectangle);
+    auto pairs=holes.apply(d,{.001,.001});
+    check(holes.stats().pairs_kept==2);
+    check(std::abs(pairs.at(3).at({3,{0,0,0}}).ptr()[1]-exact.at(3).at({3,{0,0,0}}).ptr()[1])>1.e-6);
+    rho.ptr()[0]=rho.ptr()[3]=.01;
+    check(check_diag(.1,.1,.02,.000002).blocks_skipped==1);
+    check_diag(0,0,.04,.000004);
+}
+
+// A uniform window, one singleton tail and shared K destinations.
+// With one AO and C=V=D=1 each attachment sums over two cell labels.
+void test_cv_window(gdla::Grid grid) {
+    constexpr int cells=33;
+    Screened::Blocks c,v;
+    Map d;
+    Tensor a({1,1,1}), b({1,1});
+    a.ptr()[0]=b.ptr()[0]=1.;
+    for (int t=0; t<cells; ++t) {
+        c[{0,0,t,0,0}]={{{0},{0},{0}},a};
+        v[{0,0,t,0,0}]={{{0},{0}},b};
+        d[0][{0,{t,0,0}}]=b;
+    }
+    Screened grouped(grid,{{0,1}},{{0,1}},{cells,1,1},c,v);
+    for (auto mode : {Selection::OrbitalPairs, Selection::RowsAndColumns}) {
+        auto out=grouped.apply(d,{.5,.5,mode});
+        auto counts=grouped.stats();
+        check(out.at(0).size()==cells && counts.tiles_built==cells*cells);
+        check(counts.batched_tiles==32*cells && counts.cv_windows==2*cells);
+        for (const auto& [jr,val] : out.at(0))
+            check(std::abs(val.ptr()[0]-4.*cells*cells)<1.e-10);
+    }
+}
+
 void run(gdla::Grid grid) {
+    test_thresholds(grid);
+    test_cv_window(grid);
     indexed(grid);
     Map c;
     c[2][{2,{0,0,0}}] = block({3,2,2}, .31);

@@ -1,19 +1,12 @@
-#include <gdla/contractions/indexed_exx_plan.hpp>
-#include "detail/periodic_exx.hpp"
-#include "detail/exx_slice.hpp"
-#include <functional>
+#include "detail/indexed_exx.hpp"
 
 namespace gdla::contractions {
 namespace {
 using namespace periodic_detail;
 using namespace exx_detail;
-using Input = IndexedEXXPlan::Block;
+using namespace exx_detail::indexed;
 using Axis = std::vector<int>;
 constexpr auto identity = std::numeric_limits<std::size_t>::max();
-
-void check(bool ok, const char* message) {
-    if (!ok) throw std::invalid_argument(message);
-}
 
 // Each column of an intersection maps the same physical auxiliary index
 // to its compact location in C and V. Reuse the maps for all four closures.
@@ -74,37 +67,6 @@ struct Target {
     long double discarded = 0;
 };
 
-using Blocks = std::map<Key, const Input*>;
-Blocks validate(const IndexedEXXPlan::Blocks& src, Field field, const Basis& ao,
-                const Basis& aux, Cell period) {
-    Blocks result;
-    for (const auto& [k,b] : src) {
-        auto full = shape(field,k,ao,aux);
-        check(b.axes.size() == full.size(),"Incorrect indexed exchange block rank");
-        auto dims = full;
-        for (std::size_t a = 0; a < full.size(); ++a) {
-            const auto& ids = b.axes[a];
-            check(!ids.empty() && ids.front() >= 0 && std::size_t(ids.back()) < full[a] &&
-                  std::adjacent_find(ids.begin(),ids.end(),std::greater_equal<int>()) == ids.end(),
-                  "Invalid indexed exchange support");
-            dims[a] = ids.size();
-        }
-        check(has_valid_shape_and_storage(b.values,dims),"Incorrect indexed exchange tensor");
-        const auto folded = key(k[0],k[1],displacement(cell(k),{},{},period));
-        check(result.emplace(folded,&b).second,"Duplicate folded indexed exchange key");
-    }
-    return result;
-}
-
-double frobenius(const double* base, int n) {
-    long double sum = 0;
-    for (int k = 0; k < n; ++k) {
-        const long double a = base[k];
-        sum += a*a;
-    }
-    return double(std::sqrt(sum));
-}
-
 // Keep all allocations and exception handling outside the OpenMP region.
 struct BoundsJob {
     Coeff* entry;
@@ -135,23 +97,6 @@ void copy_to(ddla::DdlaHandle_t q, ddla::vector<T>& dst, const std::vector<T>& w
     if (!words.empty()) ddla::DDLA_CHECK(ddla::ddlaMemcpy(q,dst.data(),words.data(),words.size()*sizeof(T)));
 }
 
-void transfer(Grid grid, double* dst, const double* src, Slice s, bool scatter) {
-#if GDLA_HAS_ATOM_PAIR_KERNELS
-    if (grid.on_device()) {
-        device_slice(ddla::ddlaGetStream(grid.handle()),dst,src,s,scatter);
-        return;
-    }
-#else
-    (void)grid;
-#endif
-    int t = 0;
-    for (int b = 0; b < s.batches; ++b) for (int i = 0; i < s.rows; ++i)
-        for (int j = 0; j < s.cols; ++j, ++t) {
-            const int k = (b*s.source_rows+(s.r ? s.r[i] : i))*s.source_cols+(s.c ? s.c[j] : j);
-            if (scatter) dst[k] += src[t];
-            else dst[t] = src[k];
-        }
-}
 } // namespace
 
 using namespace periodic_detail;

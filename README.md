@@ -427,6 +427,82 @@ input compression, symmetry tolerance, roundoff and subsequent transforms.
 When summing partial results, split the budget across plans and sum
 their reported bounds. The default zero budget disables screening.
 
+### Block and orbital-pair screening of periodic exchange
+
+[ScreenedEXXPlan](include/gdla/contractions/screened_exx_plan.hpp) is an opt-in
+FP64 contraction using the same indexed C and V inputs, inverse symmetry
+requirements and one-rank grid as IndexedEXXPlan. Include its header explicitly.
+The two local thresholds can change on each density update.
+
+```cpp
+using gdla::contractions::ScreenedEXXPlan;
+using gdla::contractions::EXXScreening;
+ScreenedEXXPlan plan(context.grid(), ao, aux, period, coefficients, interactions);
+EXXScreening s;
+s.block_threshold = 1.e-7;
+s.orbital_threshold = 1.e-7;
+auto K = plan.apply(D, s);
+auto counts = plan.stats();
+```
+
+| Argument to apply after D | Selection of F = CV |
+|---|---|
+| omitted or `{}` | Keep all structurally connected columns |
+| `{eps, 0}` | Keep the whole block if any column passes either test |
+| `{0, eps}` | Test individual AO pairs |
+| `{coarse, fine}` | Reject whole blocks first, then test AO pairs in survivors |
+
+Set `s.selection = gdla::contractions::EXXSelection::RowsAndColumns` to
+retain all combinations of active rows and columns independently for FE
+and FD. This may recover small contributions and change K compared with
+the default `OrbitalPairs`. Both use the union for CV. Only the latter
+zeros holes. Neither applies an additional threshold to CD or projection.
+After planning a bounded window, equal shapes use batched CV products
+with disjoint destinations. Updates accumulate in the original order.
+`cv_windows` counts CV synchronization boundaries and `batched_tiles`
+counts tiles that actually used a multi-product GEMM.
+
+Optionally pass `EXXPartition{rank, size}` after the constructor's symmetry
+tolerance. Use identical C, V, D and settings on every independent grid,
+then sum partial K once, treating missing blocks as zero. This partitions
+inverse task pairs. Do not also shard V in this mode.
+
+Thresholds must be finite and nonnegative. A positive threshold retains
+strictly larger scores. The first stage uses maxima over the anchor AO
+at each neighbor AO. If coarse <= fine and fine > 0, it cannot remove a
+column that passes fine. A larger coarse threshold intentionally takes
+precedence and can remove such columns.
+
+For C on anchor i with AO pair p,k and translation R, and interaction
+V between i and j at T, let c be the norm of that C column over auxiliary
+indices and v the Frobenius norm of V. For the FE contribution the score
+is c v times the largest auxiliary norm over q of E_j(q,k) at T-R,
+with E = CD. For the FD contribution use c v times the largest absolute
+element in D_ij(T) and the largest C column norm on j. The union of
+surviving columns is multiplied once. Each update uses its own subset,
+discarding empty rows and columns. The pair mode zeros interior holes. Both mixed
+attachments use unscreened E and inverse-transpose averaging. Even if
+every F block is skipped, K can be nonzero. The estimates apply locally
+and do not bound total error. For an absolute omission budget use
+IndexedEXXPlan instead. Check K and any derived observables at the desired
+accuracy before using a positive threshold.
+
+For maximum auxiliary width M and AO width A, the two E panels and H
+occupy 3 M A² FP64 words. Each of two work arrays uses at most
+max(M A², 2²²) words, the third uses at most max(M A², M², 2²²)
+and the final small buffer uses A². These bounds exclude inputs,
+outputs, support maps and norms. A window holds at most 32 CV products.
+The grid must outlive the plan. As an alternative to task partitioning,
+one can shard V by inverse partners, supply full C and D and sum raw K.
+This can repeat CD work across ranks. Existing EXX dispatch is unchanged.
+
+Stats reset on each apply. blocks_skipped counts only first-stage
+rejections. pairs_tested counts individual comparisons after that gate,
+pairs_kept counts the union, and fe_pairs and hc_pairs count each use.
+flops() counts executed GEMMs including rectangular padding. It excludes
+screening, packing and symmetry restoration. For sparse or very small
+inputs the original indexed algorithm may require less work.
+
 ### Exchange derivatives, Hartree and linear response
 
 These interfaces keep LibRI tensor storage. Their production algorithms live
