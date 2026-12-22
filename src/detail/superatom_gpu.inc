@@ -881,7 +881,9 @@ Map exchange_map_by_owner(const Grid &grid, const Map &src, OwnerFn owner_of) {
     if (grid.size() == 1) return src;
     const int nprocs = grid.size();
     std::vector<std::vector<int>> s_meta(nprocs);
-    std::vector<std::vector<double>> s_vals(nprocs);
+    // Count first: do not retain a second payload per peer while exchanging
+    // the flat receive buffer. The input map stays immutable through packing.
+    std::vector<size_t> send_words(nprocs, 0);
 
     for (const auto &kv : src) {
         const auto &t = kv.second;
@@ -893,16 +895,14 @@ Map exchange_map_by_owner(const Grid &grid, const Map &src, OwnerFn owner_of) {
         const int nd = static_cast<int>(t.shape.size());
         m.push_back(nd);
         for (int d = 0; d < 3; ++d) m.push_back(d < nd ? static_cast<int>(t.shape[d]) : 0);
-        const size_t words = t.shape.get_shape_all();
-        auto &v = s_vals[dst];
-        v.insert(v.end(), t.ptr(), t.ptr() + words);
+        send_words[dst] += t.shape.get_shape_all();
     }
 
     std::vector<int> sc_meta(nprocs, 0), rc_meta(nprocs, 0);
     std::vector<int> sc_vals(nprocs, 0), rc_vals(nprocs, 0);
     for (int p = 0; p < nprocs; ++p) {
         sc_meta[p] = safe_int(s_meta[p].size(), "mpi meta send");
-        sc_vals[p] = safe_int(s_vals[p].size(), "mpi val send");
+        sc_vals[p] = safe_int(send_words[p], "mpi val send");
     }
     MPI_Alltoall(sc_meta.data(), 1, MPI_INT, rc_meta.data(), 1, MPI_INT, grid.comm());
     MPI_Alltoall(sc_vals.data(), 1, MPI_INT, rc_vals.data(), 1, MPI_INT, grid.comm());
@@ -925,13 +925,22 @@ Map exchange_map_by_owner(const Grid &grid, const Map &src, OwnerFn owner_of) {
     std::vector<double> flat_sv(tot_sv), flat_rv(tot_rv);
     for (int p = 0; p < nprocs; ++p) {
         if (sc_meta[p]) std::copy(s_meta[p].begin(), s_meta[p].end(), flat_sm.begin() + sd_meta[p]);
-        if (sc_vals[p]) std::copy(s_vals[p].begin(), s_vals[p].end(), flat_sv.begin() + sd_vals[p]);
+        send_words[p] = sd_vals[p];
+    }
+    for (const auto &kv : src) {
+        const auto &t = kv.second;
+        if (t.empty()) continue;
+        size_t &at = send_words[owner_of(kv.first.first, kv.first.second)];
+        const size_t words = t.shape.get_shape_all();
+        std::copy_n(t.ptr(), words, flat_sv.data() + at);
+        at += words;
     }
     MPI_Alltoallv(flat_sm.data(), sc_meta.data(), sd_meta.data(), MPI_INT,
                   flat_rm.data(), rc_meta.data(), rd_meta.data(), MPI_INT, grid.comm());
     MPI_Alltoallv(flat_sv.data(), sc_vals.data(), sd_vals.data(), MPI_DOUBLE,
                   flat_rv.data(), rc_vals.data(), rd_vals.data(), MPI_DOUBLE, grid.comm());
 
+    std::vector<double>().swap(flat_sv);
     Map out;
     size_t vpos = 0;
     for (size_t mpos = 0; mpos < flat_rm.size(); mpos += 6) {
@@ -1297,9 +1306,9 @@ struct SuperAtomCoefficients {
         }
 
         // Redistribute C for C_fwd (owner = (cid[a], cid[b])) and C_rev (owner = (cid[b], cid[a]))
-        const Map c_fwd_map = superatom_gpu::exchange_map_by_owner(
-            grid, c, [&](int a, int b) { return atom_owner(a, b); });
         {
+            const Map c_fwd_map = superatom_gpu::exchange_map_by_owner(
+                grid, c, [&](int a, int b) { return atom_owner(a, b); });
             std::vector<double> host_fwd(fwd_words, 0.0);
             for (const auto &kv : c_fwd_map) {
                 const auto &t = kv.second;
@@ -1318,6 +1327,9 @@ struct SuperAtomCoefficients {
                     std::copy_n(src + f * nq, nq, host_fwd.data() + blk_off + (f_off + f) * A_cb + q_off);
                 }
             }
+            if (experiment_flag("GDLA_SUPERATOM_AUDIT"))
+                std::fprintf(stderr, "GDLA_COMPACT_C rank=%d fwd=%zu rev=%zu\n",
+                             grid.rank(), fwd_words * sizeof(double), rev_words * sizeof(double));
             const size_t total_c_bytes = (fwd_words + rev_words) * sizeof(double);
             int local_stream = (total_c_bytes > 6000000000ULL) ? 1 : 0;
             int any_stream = 0;
@@ -2614,30 +2626,56 @@ inline void run_cwcg_right_partner(const SuperAtomCoefficients &sc, const Buffer
         for (int atom_c : cl.members) c_indices.push_back(sc.col_atom_pos.at(atom_c));
     }
     const size_t max_tile_bytes = 128ULL * 1024ULL * 1024ULL;
-    size_t r_beg = 0;
     const size_t n_r = sc.local_row_atoms.size();
-    while (r_beg < n_r) {
+    const bool inplace = &X == &H_out;
+    if (inplace && (add_mode || ci_beg || ci_end != sc.col_clusters.size() ||
+                    base_c_fused || H_cols != sc.F_C))
+        throw std::logic_error("In-place right partner requires complete row replacement");
+
+    // Pack a complete row interval before writing H. Input and output are
+    // contiguous in row-atom order, but their byte boundaries can differ.
+    // When H ends at or before X, visit intervals in ascending order. Any
+    // skipped earlier interval ended H *after* X, so our write starts past
+    // its input. Visit the rest in reverse: each previous remaining input
+    // ends before the current write and all subsequent inputs are packed.
+    using Range = std::pair<size_t, size_t>;
+    std::vector<Range> forward, reverse;
+    size_t col_ao = 0, col_fused = 0;
+    for (size_t cpos : c_indices) {
+        col_ao += sc.col_atom_ao[cpos];
+        col_fused += size_t(sc.col_atom_aux[cpos]) * sc.col_atom_ao[cpos];
+    }
+    for (size_t first = 0; first < n_r;) {
+        size_t last = first, x_count = 0, h_count = 0;
+        while (last < n_r) {
+            const size_t p = sc.row_atom_ao[last];
+            const size_t x_next = x_count + p * sc.row_atom_aux[last] * col_ao;
+            const size_t h_next = h_count + p * col_fused;
+            if (last > first && std::max(x_next, h_next) > max_tile_bytes / sizeof(double))
+                break;
+            x_count = x_next;
+            h_count = h_next;
+            ++last;
+        }
+        const size_t x_end = sc.row_atom_fused_off[first] * sc.A_C + x_count;
+        const size_t h_end = sc.row_atom_ao_off[first] * H_cols + h_count;
+        (inplace && h_end > x_end ? reverse : forward).emplace_back(first, last);
+        first = last;
+    }
+    forward.insert(forward.end(), reverse.rbegin(), reverse.rend());
+    for (const auto &range : forward) {
+        const size_t r_beg = range.first, r_end = range.second;
         std::vector<TileDesc> x_descs, h_descs;
         size_t x_words = 0, tmp_words = 0;
-        size_t r_end = r_beg;
-        while (r_end < n_r) {
-            size_t add_x = 0, add_t = 0;
-            const size_t u_r = sc.row_atom_aux[r_end], p_r = sc.row_atom_ao[r_end];
+        for (size_t r = r_beg; r < r_end; ++r) {
             for (size_t cpos : c_indices) {
-                add_x += u_r * p_r * sc.col_atom_ao[cpos];
-                add_t += size_t(sc.col_atom_aux[cpos]) * p_r * sc.col_atom_ao[cpos];
-            }
-            if (r_end > r_beg && std::max(x_words + add_x, tmp_words + add_t) * sizeof(double) > max_tile_bytes)
-                break;
-            for (size_t cpos : c_indices) {
-                const int u = sc.row_atom_aux[r_end], p = sc.row_atom_ao[r_end];
+                const int u = sc.row_atom_aux[r], p = sc.row_atom_ao[r];
                 const int v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
-                x_descs.push_back({x_words, sc.row_atom_fused_off[r_end], sc.col_atom_ao_off[cpos], u, p, s});
-                h_descs.push_back({tmp_words, sc.row_atom_ao_off[r_end], sc.col_atom_fused_off[cpos] - base_c_fused, v, p, s});
+                x_descs.push_back({x_words, sc.row_atom_fused_off[r], sc.col_atom_ao_off[cpos], u, p, s});
+                h_descs.push_back({tmp_words, sc.row_atom_ao_off[r], sc.col_atom_fused_off[cpos] - base_c_fused, v, p, s});
                 x_words += size_t(u) * p * s;
                 tmp_words += size_t(v) * p * s;
             }
-            ++r_end;
         }
         ws.scratch1.reserve(x_words);
         ws.scratch2.reserve(tmp_words);
@@ -2667,7 +2705,6 @@ inline void run_cwcg_right_partner(const SuperAtomCoefficients &sc, const Buffer
         dim3 b2(grid1d(max_hw), static_cast<unsigned int>(std::min<size_t>(h_descs.size(), 65535u)));
         GPU_LAUNCH(sa_scatter_right_partner_h, b2, 256, 0, 0,
                    ws.scratch2.ptr(), ws.tile_descs.ptr(), h_descs.size(), H_out.ptr(), H_cols, int(add_mode));
-        r_beg = r_end;
     }
 }
 
@@ -3943,18 +3980,29 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
     const Buffer<double> *G_ptrs[2] = {&G_dev[0], &G_dev[1]};
     Buffer<double> *S_ptrs[2] = {&Sigma_dev[0], &Sigma_dev[1]};
 
-    const auto t_x0 = std::chrono::steady_clock::now();
-    compute_x_multi(sc, n_g, G_ptrs, X_mut_ptrs, ws);
-    const auto t_x1 = std::chrono::steady_clock::now();
-
-    run_cwcg_term22(sc, W_dev, n_g, X_ptrs, S_ptrs, ws);
-    const auto t_22 = std::chrono::steady_clock::now();
-
     // Decide collectively whether to split RightPartner+HC to keep peak VRAM low on large supercells.
     const size_t x_bytes = sc.F_R * sc.A_C * sizeof(double);
     int local_split = (x_bytes * size_t(n_g) >= 4500000000ULL) ? 1 : 0;
     int split_h_right = 0;
     MPI_Allreduce(&local_split, &split_h_right, 1, MPI_INT, MPI_MAX, grid.comm());
+
+    const size_t x_words = sc.F_R * sc.A_C;
+    const size_t h_words = sc.A_R * sc.F_C;
+    if (!split_h_right)
+        for (int gi = 0; gi < n_g; ++gi)
+            X_dev[gi].reserve(std::max(x_words, h_words));
+    if (experiment_flag("GDLA_SUPERATOM_AUDIT"))
+        std::fprintf(stderr, "GDLA_COMPACT_GW rank=%d signs=%d X=%zu H=%zu inplace=%d\n",
+                     grid.rank(), n_g, x_bytes, h_words * sizeof(double), !split_h_right);
+
+    const auto t_x0 = std::chrono::steady_clock::now();
+    compute_x_multi(sc, n_g, G_ptrs, X_mut_ptrs, ws);
+    // The large accumulation buffer is dead before term 22.
+    ws.gemm_out.release();
+    const auto t_x1 = std::chrono::steady_clock::now();
+
+    run_cwcg_term22(sc, W_dev, n_g, X_ptrs, S_ptrs, ws);
+    const auto t_22 = std::chrono::steady_clock::now();
 
     if (split_h_right) {
         run_cwcg_right_partner_hc_direct(sc, W_dev, n_g, X_ptrs, S_ptrs, ws);
@@ -3974,11 +4022,11 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         Buffer<double> H_dev[2];
         auto trp0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
         for (int gi = 0; gi < n_g; ++gi) {
-            H_dev[gi].reserve(sc.A_R * sc.F_C);
-            if (sc.A_R * sc.F_C > 0)
-                check(GPU_RUNTIME(Memset)(H_dev[gi].ptr(), 0, sc.A_R * sc.F_C * sizeof(double)));
-            run_cwcg_right_partner(sc, W_dev, X_dev[gi], H_dev[gi], sc.F_C, 0, sc.col_clusters.size(), 0, false, ws);
-            X_dev[gi].release();
+            // All X readers in term 22 have finished enqueueing on the
+            // compute stream. The communication stream joined at its exit.
+            H_dev[gi].swap(X_dev[gi]);
+            run_cwcg_right_partner(sc, W_dev, H_dev[gi], H_dev[gi], sc.F_C, 0,
+                                   sc.col_clusters.size(), 0, false, ws);
         }
         if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_rp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trp0).count(); }
         Buffer<double> *H_ptrs[2] = {&H_dev[0], &H_dev[1]};
@@ -3989,6 +4037,13 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_hc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - thc0).count(); }
         for (int gi = 0; gi < n_g; ++gi) H_dev[gi].release();
     }
+    // Do not carry the left-partner workspaces into the full Y build.
+    ws.scratch1.release();
+    ws.scratch2.release();
+    ws.scratch3.release();
+    ws.scratch4.release();
+    ws.panel_c.release();
+    for (auto &panel : ws.async.db_c) panel.release();
     const auto t_hc = std::chrono::steady_clock::now();
 
     // Y + weight_y + CT: fuse n_g when Y_dev[0..n_g-1] fits comfortably in VRAM (X & H already freed!)
@@ -4002,12 +4057,14 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         Buffer<double> *Y_mut[2] = {&Y_dev[0], &Y_dev[1]};
         const Buffer<double> *Y_const[2] = {&Y_dev[0], &Y_dev[1]};
         compute_y_chunk_multi(sc, n_g, G_ptrs, 0, M, sc.F_C, 0, Y_mut, ws);
+        ws.gemm_out.release();
         run_cwcg_weight_y_ct_multi(sc, W_dev, n_g, Y_const, S_ptrs, ws);
         for (int gi = 0; gi < n_g; ++gi) Y_dev[gi].release();
     } else {
         for (int gi = 0; gi < n_g; ++gi) {
             Buffer<double> Y_dev;
             compute_y_chunk(sc, G_dev[gi], 0, M, sc.F_C, 0, Y_dev, ws);
+            ws.gemm_out.release();
             run_cwcg_weight_y_ct(sc, W_dev, Y_dev, Sigma_dev[gi], ws);
             Y_dev.release();
         }
@@ -4086,6 +4143,7 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
 
             const auto p0 = std::chrono::steady_clock::now();
             superatom_gpu::compute_x_multi(sc, 2, G_x, X_mut, ws);
+            ws.gemm_out.release();
             const auto p1 = std::chrono::steady_clock::now();
             for (const auto &rg : y_ranges) {
                 size_t F_chunk = 0, base_fused = SIZE_MAX;
@@ -4114,6 +4172,7 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
             auto run_pass = [&](const Buffer<double> &gp, const Buffer<double> &gn) {
                 const auto p0 = std::chrono::steady_clock::now();
                 superatom_gpu::compute_x(sc, gn, X_dev, ws);
+                ws.gemm_out.release();
                 const auto p1 = std::chrono::steady_clock::now();
                 for (const auto &rg : y_ranges) {
                     size_t F_chunk = 0, base_fused = SIZE_MAX;
