@@ -1966,11 +1966,10 @@ inline size_t bcast_c_fwd_horiz(const SuperAtomCoefficients &sc, int kappa, Work
 
 // Broadcast C_rev[active_rows, kappa] (= C[kappa, active_rows]) packed horizontally as (F_kappa x A_active_R) along row (root = kappa % nc).
 inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Workspace &ws,
-                                std::vector<size_t> &active_ri,
+                                Buffer<double> &panel,
                                 std::vector<size_t> &src_row_offs,
                                 std::vector<size_t> &dst_row_offs,
                                 std::vector<size_t> &row_counts) {
-    active_ri.clear();
     src_row_offs.clear();
     dst_row_offs.clear();
     row_counts.clear();
@@ -1984,7 +1983,6 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
         const int ca = sc.row_clusters[ri];
         if (!sc.c_has(kappa, ca)) continue;
         const size_t A_a = sc.part.clusters[ca].ao_total;
-        active_ri.push_back(ri);
         src_row_offs.push_back(A_act);
         dst_row_offs.push_back(sc.row_cl_ao_off[ri]);
         row_counts.push_back(A_a);
@@ -1992,7 +1990,7 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
         A_act += A_a;
     }
     if (A_act == 0) return 0;
-    ws.panel_a.reserve(F_k * A_act);
+    panel.reserve(F_k * A_act);
     if (sc.mycol == root_col) {
         if (sc.c_on_device) {
             ws.u1.upload(pack_src);
@@ -2003,7 +2001,7 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
             dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(row_counts.size(), 65535u)));
             GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
                        sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
-                       row_counts.size(), F_k, A_act, ws.panel_a.ptr());
+                       row_counts.size(), F_k, A_act, panel.ptr());
         } else {
             std::vector<double> hbuf(F_k * A_act);
             for (size_t b = 0; b < row_counts.size(); ++b) {
@@ -2012,7 +2010,7 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
                 for (size_t r = 0; r < F_k; ++r)
                     std::copy_n(s + r * w, w, hbuf.data() + r * A_act + c0);
             }
-            ws.panel_a.upload(hbuf);
+            panel.upload(hbuf);
         }
     }
     if (auto stream = ws.async.comm_stream) {
@@ -2020,9 +2018,9 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
         // receivers too: panel_a may still be read by the previous GEMM.
         check(GPU_RUNTIME(EventRecord)(ws.async.slot_free[0], nullptr));
         check(GPU_RUNTIME(StreamWaitEvent)(stream, ws.async.slot_free[0], 0));
-        sa_bcast_stream(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true, stream);
+        sa_bcast_stream(sc, panel.ptr(), F_k * A_act, root_col, true, stream);
     } else {
-        sa_bcast(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true);
+        sa_bcast(sc, panel.ptr(), F_k * A_act, root_col, true);
     }
     return A_act;
 }
@@ -3474,25 +3472,69 @@ inline void run_cwcg_weight_y_ct_multi(const SuperAtomCoefficients &sc, const Bu
                                        int n_g, const Buffer<double> *const *Y_arr,
                                        Buffer<double> *const *Sigma_arr, Workspace &ws) {
     const int M = sc.num_clusters();
-    std::vector<size_t> active_ri, s_offs, d_offs, counts;
-    // C_rev is independent of T = W Y. Overlap its broadcast with the
-    // owner-row weighting kernels, without allocating a second panel.
     const bool overlap = sa_use_async_comm(sc) && sc.nc > 1;
     AsyncStreamGuard guard(ws.async, overlap);
     if (overlap) ws.async.ensure_init();
+
+    // Reuse the idle HC and Y slots with the panel roles reversed. An
+    // uneven grid may not have room. In that case keep the original
+    // single-panel schedule. The collective order is identical on all ranks.
+    bool pipeline = overlap;
+    for (int k = 0; pipeline && k < M; ++k) {
+        if (!sc.c_any_with_row[k]) continue;
+        const size_t f = sc.part.clusters[k].fused_total;
+        size_t rows = 0;
+        for (int ca : sc.row_clusters)
+            if (sc.c_has(k, ca)) rows += sc.part.clusters[ca].ao_total;
+        for (int i = 0; i < 2; ++i)
+            if (ws.async.db_a[i].capacity() < size_t(n_g) * f * sc.A_C ||
+                ws.async.db_b[i].capacity() < f * rows) pipeline = false;
+    }
+    if (experiment_flag("GDLA_SUPERATOM_AUDIT"))
+        std::fprintf(stderr, "GDLA_CT_PIPELINE row=%d col=%d signs=%d slots=%d\n",
+                     sc.myrow, sc.mycol, n_g, pipeline ? 2 : 1);
+
+    struct Panel {
+        Buffer<double> *c, *t;
+        size_t rows = 0, fused = 0;
+        std::vector<size_t> src, dst, counts;
+    };
+    Panel panels[2];
+    for (int i = 0; i < 2; ++i) {
+        panels[i].c = pipeline ? &ws.async.db_b[i] : &ws.panel_a;
+        panels[i].t = pipeline ? &ws.async.db_a[i] : &ws.panel_b;
+    }
+    auto consume = [&](int slot) {
+        const auto &p = panels[slot];
+        if (overlap) check(GPU_RUNTIME(StreamWaitEvent)(nullptr, ws.async.bcast_done[slot], 0));
+        if (!p.rows || !sc.A_C) return;
+        ws.gemm_out.reserve(p.rows * sc.A_C);
+        for (int gi = 0; gi < n_g; ++gi) {
+            rm_gemm(sc.blas_ctx.handle(), true, false, p.rows, sc.A_C, p.fused,
+                    1.0, p.c->ptr(), p.rows,
+                    p.t->ptr() + size_t(gi) * p.fused * sc.A_C, sc.A_C,
+                    0.0, ws.gemm_out.ptr(), sc.A_C);
+            launch_scatter_add_rows(ws.gemm_out.ptr(), Sigma_arr[gi]->ptr(),
+                                    p.src, p.dst, p.counts, sc.A_C, ws.u1, ws.u2, ws.u3);
+        }
+    };
+
+    int pending = -1;
     for (int kappa = 0; kappa < M; ++kappa) {
         if (!sc.c_any_with_row[kappa]) continue;
         const auto &cl_k = sc.part.clusters[kappa];
         const size_t F_k = cl_k.fused_total;
-
-        // Broadcast C_rev[active_rows, kappa] ONCE for all n_g!
-        const size_t A_act_R = bcast_c_rev_horiz(sc, kappa, ws, active_ri, s_offs, d_offs, counts);
+        const int slot = pending == 0 ? 1 : 0;
+        auto &p = panels[slot];
+        p.fused = F_k;
+        p.rows = bcast_c_rev_horiz(sc, kappa, ws, *p.c, p.src, p.dst, p.counts);
+        auto &t_panel = *p.t;
 
         // Compute T_panel[0..n_g-1](F_k x A_C) on owner row and broadcast all n_g in ONE bcast!
         if (sc.A_C > 0) {
             const int root_row = kappa % sc.nr;
             const size_t t_words = F_k * sc.A_C;
-            ws.panel_b.reserve(size_t(n_g) * t_words);
+            t_panel.reserve(size_t(n_g) * t_words);
             if (sc.myrow == root_row) {
                 const size_t ri_k = sc.row_cluster_pos[kappa];
                 const size_t base_r_fused = sc.row_cl_fused_off[ri_k];
@@ -3559,11 +3601,11 @@ inline void run_cwcg_weight_y_ct_multi(const SuperAtomCoefficients &sc, const Bu
                             dim3 planes(static_cast<unsigned int>(std::min<size_t>(max_tw / 484, 65535)), b2.y);
                             GPU_LAUNCH(sa_scatter_weight_y_22, planes, 256, 0, 0,
                                        ws.scratch2.ptr(), ws.tile_descs.ptr(), t_descs.size(),
-                                       ws.panel_b.ptr() + size_t(gi) * t_words, sc.A_C);
+                                       t_panel.ptr() + size_t(gi) * t_words, sc.A_C);
                         } else {
                             GPU_LAUNCH(sa_scatter_weight_y_t, b2, 256, 0, 0,
                                        ws.scratch2.ptr(), ws.tile_descs.ptr(), t_descs.size(),
-                                       ws.panel_b.ptr() + size_t(gi) * t_words, sc.A_C);
+                                       t_panel.ptr() + size_t(gi) * t_words, sc.A_C);
                         }
                     }
                     c_beg = c_end;
@@ -3572,32 +3614,26 @@ inline void run_cwcg_weight_y_ct_multi(const SuperAtomCoefficients &sc, const Bu
             if (overlap) {
                 check(GPU_RUNTIME(EventRecord)(ws.async.slot_free[1], nullptr));
                 check(GPU_RUNTIME(StreamWaitEvent)(ws.async.comm_stream, ws.async.slot_free[1], 0));
-                sa_bcast_stream(sc, ws.panel_b.ptr(), size_t(n_g) * t_words, root_row, false,
+                sa_bcast_stream(sc, t_panel.ptr(), size_t(n_g) * t_words, root_row, false,
                                 ws.async.comm_stream);
             } else {
-                sa_bcast(sc, ws.panel_b.ptr(), size_t(n_g) * t_words, root_row, false);
+                sa_bcast(sc, t_panel.ptr(), size_t(n_g) * t_words, root_row, false);
             }
         }
 
-        // Join both broadcasts before consuming or reusing either buffer.
-        // A rank with an empty row or column can still receive the other panel.
-        if (overlap) {
-            check(GPU_RUNTIME(EventRecord)(ws.async.bcast_done[0], ws.async.comm_stream));
-            check(GPU_RUNTIME(StreamWaitEvent)(nullptr, ws.async.bcast_done[0], 0));
-        }
-        if (A_act_R > 0 && sc.A_C > 0) {
-            ws.gemm_out.reserve(A_act_R * sc.A_C);
-            const size_t t_words = F_k * sc.A_C;
-            for (int gi = 0; gi < n_g; ++gi) {
-                rm_gemm(sc.blas_ctx.handle(), true, false, A_act_R, sc.A_C, F_k,
-                        1.0, ws.panel_a.ptr(), A_act_R,
-                        ws.panel_b.ptr() + size_t(gi) * t_words, sc.A_C,
-                        0.0, ws.gemm_out.ptr(), sc.A_C);
-                launch_scatter_add_rows(ws.gemm_out.ptr(), Sigma_arr[gi]->ptr(),
-                                        s_offs, d_offs, counts, sc.A_C, ws.u1, ws.u2, ws.u3);
-            }
+        // Both slot_free events are recorded on the compute stream
+        // after its previous reads of this slot and the new local packs.
+        // Queue both broadcasts before waiting for the previous panel.
+        if (overlap)
+            check(GPU_RUNTIME(EventRecord)(ws.async.bcast_done[slot], ws.async.comm_stream));
+        if (pipeline) {
+            if (pending >= 0) consume(pending);
+            pending = slot;
+        } else {
+            consume(slot);
         }
     }
+    if (pending >= 0) consume(pending);
 }
 
 inline void run_cwcg_weight_y_ct(const SuperAtomCoefficients &sc, const Buffer<double> &W,
