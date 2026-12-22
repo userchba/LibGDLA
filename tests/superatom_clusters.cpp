@@ -347,6 +347,10 @@ int main(int argc, char **argv) {
         Basis ao, aux;
         for (int i = 0; i < 7; ++i) { ao[i] = 22; aux[i] = 9 + i % 2; }
         run_case(MPI_COMM_WORLD, true, "full_panel_n7_c4", 7, ao, aux, 1000.0, 4);
+        // Sparse, non-identity q maps in an otherwise 88-column panel.
+        ao[7] = 22;
+        aux[7] = 10;
+        run_case(MPI_COMM_WORLD, true, "partial_panel_n8_c4", 8, ao, aux, 5.5, 4);
     }
 
     // Balanced cyclic AO totals on a 2x2 grid exercise both local-K
