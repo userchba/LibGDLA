@@ -307,6 +307,14 @@ int main(int argc, char **argv) {
 
     test_api_and_env(MPI_COMM_WORLD, use_gpu);
 
+    // Complete 88-wide panels, uneven auxiliary splits, and a tail
+    // cluster exercising the generic path in the same contraction.
+    if (use_gpu) {
+        Basis ao, aux;
+        for (int i = 0; i < 7; ++i) { ao[i] = 22; aux[i] = 9 + i % 2; }
+        run_case(MPI_COMM_WORLD, true, "full_panel_n7_c4", 7, ao, aux, 1000.0, 4);
+    }
+
     // Case 1: Uniform sparse system (N=14, non-divisible by cluster=4)
     {
         Basis ao, aux;
