@@ -2015,7 +2015,15 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
             ws.panel_a.upload(hbuf);
         }
     }
-    sa_bcast(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true);
+    if (auto stream = ws.async.comm_stream) {
+        // Pack and the preceding GEMM both use the default stream. Protect
+        // receivers too: panel_a may still be read by the previous GEMM.
+        check(GPU_RUNTIME(EventRecord)(ws.async.slot_free[0], nullptr));
+        check(GPU_RUNTIME(StreamWaitEvent)(stream, ws.async.slot_free[0], 0));
+        sa_bcast_stream(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true, stream);
+    } else {
+        sa_bcast(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true);
+    }
     return A_act;
 }
 
@@ -3467,6 +3475,11 @@ inline void run_cwcg_weight_y_ct_multi(const SuperAtomCoefficients &sc, const Bu
                                        Buffer<double> *const *Sigma_arr, Workspace &ws) {
     const int M = sc.num_clusters();
     std::vector<size_t> active_ri, s_offs, d_offs, counts;
+    // C_rev is independent of T = W Y. Overlap its broadcast with the
+    // owner-row weighting kernels, without allocating a second panel.
+    const bool overlap = sa_use_async_comm(sc) && sc.nc > 1;
+    AsyncStreamGuard guard(ws.async, overlap);
+    if (overlap) ws.async.ensure_init();
     for (int kappa = 0; kappa < M; ++kappa) {
         if (!sc.c_any_with_row[kappa]) continue;
         const auto &cl_k = sc.part.clusters[kappa];
@@ -3556,9 +3569,22 @@ inline void run_cwcg_weight_y_ct_multi(const SuperAtomCoefficients &sc, const Bu
                     c_beg = c_end;
                 }
             }
-            sa_bcast(sc, ws.panel_b.ptr(), size_t(n_g) * t_words, root_row, false);
+            if (overlap) {
+                check(GPU_RUNTIME(EventRecord)(ws.async.slot_free[1], nullptr));
+                check(GPU_RUNTIME(StreamWaitEvent)(ws.async.comm_stream, ws.async.slot_free[1], 0));
+                sa_bcast_stream(sc, ws.panel_b.ptr(), size_t(n_g) * t_words, root_row, false,
+                                ws.async.comm_stream);
+            } else {
+                sa_bcast(sc, ws.panel_b.ptr(), size_t(n_g) * t_words, root_row, false);
+            }
         }
 
+        // Join both broadcasts before consuming or reusing either buffer.
+        // A rank with an empty row or column can still receive the other panel.
+        if (overlap) {
+            check(GPU_RUNTIME(EventRecord)(ws.async.bcast_done[0], ws.async.comm_stream));
+            check(GPU_RUNTIME(StreamWaitEvent)(nullptr, ws.async.bcast_done[0], 0));
+        }
         if (A_act_R > 0 && sc.A_C > 0) {
             ws.gemm_out.reserve(A_act_R * sc.A_C);
             const size_t t_words = F_k * sc.A_C;
