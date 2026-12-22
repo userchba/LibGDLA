@@ -195,6 +195,25 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
         const double chi0_err2 = max_diff_native(comm, chi0_ref, rpa_sa.chi0s);
         require_true(comm, chi0_err2 < 1e-10, tag + " chi0 cached err=" + std::to_string(chi0_err2));
 
+        const bool direct = use_gpu && cluster_size >= 2;
+        require_true(comm, rpa_sa.try_cal_chi0s_local_upper() == direct, tag + " local chi0 dispatch");
+        if (direct) {
+            gdla::contractions::detail::Pair2D_Grid::Atoms atoms;
+            for (const auto &kv : ao) atoms.push_back(kv.first);
+            gdla::contractions::detail::Pair2D_Grid grid(comm, atoms);
+            bool upper = true;
+            for (const auto &[a, row] : rpa_sa.chi0s)
+                for (const auto &entry : row) upper = upper && a <= entry.first.first;
+            require_true(comm, upper, tag + " lower block in local upper result");
+            Native got, expected;
+            for (auto &kv : grid.distribute(rpa_sa.chi0s, 0.0))
+                got[kv.first.first][{kv.first.second, Cell{}}] = std::move(kv.second);
+            for (const auto &[a, row] : chi0_ref)
+                for (const auto &entry : row)
+                    if (a <= entry.first.first) expected[a].insert(entry);
+            require_true(comm, max_diff_native(comm, expected, got) < 1e-10, tag + " local upper values");
+        }
+
         // 2. GW single + paired
         GW gw_sa;
         gw_sa.use_atom_pairs(ao, aux);
@@ -214,6 +233,21 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
         const double gw1_err = max_diff_native(comm, sig1_ref, gw_sa.Sigmas);
         require_true(comm, gw1_err < 1e-10, tag + " GW single neg err=" + std::to_string(gw1_err));
 
+        auto axes = gw_sa.superatom_w_axes();
+        require_true(comm, !axes.empty() == direct, tag + " local W dispatch");
+        if (direct) {
+            Native local_w;
+            for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) {
+                if (axes.at(a)[0] + axes.at(b)[1] != rank || ((a * 7 + b * 11) % 10 == 0 && a != b)) continue;
+                Tensor<double> tile({aux.at(a), aux.at(b)});
+                for (size_t k = 0; k < tile.shape.get_shape_all(); ++k)
+                    tile.ptr()[k] = deterministic_val(2, a, b, k);
+                local_w[a][{b, Cell{}}] = std::move(tile);
+            }
+            gw_sa.set_local_superatom_Ws(local_w, 0.0);
+            gw_sa.cal_Sigmas({"", "", "pos"});
+            require_true(comm, max_diff_native(comm, sig0_ref, gw_sa.Sigmas) < 1e-10, tag + " local W values");
+        }
         if (gw_sa.can_try_Sigmas_pair()) {
             std::array<Native, 2> pair_out;
             const bool ran = gw_sa.try_cal_Sigmas_pair("", "", {"pos", "neg"}, pair_out);

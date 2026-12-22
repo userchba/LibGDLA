@@ -116,13 +116,15 @@ inline void check_basis(const Grid& grid, const Sizes& ao, const Sizes& aux) {
     if (lower != upper) throw std::invalid_argument("Ranks disagree on atom IDs or sizes");
 }
 
-inline void check_field(const Grid& grid, const Map& field, const Sizes& ao, const Sizes& aux, char kind) {
+template<class Owner>
+inline void check_field_owner(const Grid& grid, const Map& field, const Sizes& ao, const Sizes& aux,
+                              char kind, Owner owner) {
     bool invalid = false;
     for (const auto& item : field) {
         const int i = item.first.first, j = item.first.second;
         if (!ao.count(i) || !ao.count(j) || !aux.count(i) || !aux.count(j)) { invalid = true; continue; }
         const auto& dims = item.second.shape;
-        bool valid = grid.owner(i,j) == grid.rank() && item.second.data
+        bool valid = owner(i,j) == grid.rank() && item.second.data
             && dims.size() == (kind == 'C' ? 3u : 2u);
         if (valid && kind == 'C') valid = dims[0] == aux.at(i) && dims[1] == ao.at(i) && dims[2] == ao.at(j);
         if (valid && kind == 'G') valid = dims[0] == ao.at(i) && dims[1] == ao.at(j);
@@ -132,6 +134,10 @@ inline void check_field(const Grid& grid, const Map& field, const Sizes& ao, con
     int bad = invalid, any_bad = 0;
     MPI_Allreduce(&bad, &any_bad, 1, MPI_INT, MPI_MAX, grid.comm());
     if (any_bad) throw std::invalid_argument("Invalid owner or dimensions for 2D tensor");
+}
+
+inline void check_field(const Grid& grid, const Map& field, const Sizes& ao, const Sizes& aux, char kind) {
+    check_field_owner(grid, field, ao, aux, kind, [&](int i, int j) { return grid.owner(i,j); });
 }
 
 } // namespace detail

@@ -1516,12 +1516,12 @@ inline SuperAtomCoefficients &ensure_cache(const Grid &grid, const Sizes &ao, co
 }
 
 inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
-                             const Map &field, bool is_aux, Buffer<double> &dev_buf) {
+                             const Map &field, bool is_aux, Buffer<double> &dev_buf, bool already_local = false) {
     const size_t rows = is_aux ? sc.U_R : sc.A_R;
     const size_t cols = is_aux ? sc.U_C : sc.A_C;
     Map exchanged;
     const Map *local_ptr = &field;
-    if (grid.size() > 1) {
+    if (grid.size() > 1 && !already_local) {
         exchanged = exchange_map_by_owner(
             grid, field, [&](int a, int b) { return sc.atom_owner(a, b); });
         local_ptr = &exchanged;
@@ -1548,7 +1548,7 @@ inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
 
 inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
                               const Buffer<double> &dev_buf, bool is_aux,
-                              bool mirror_upper = false) {
+                              bool mirror_upper = false, bool local_upper = false) {
     const size_t rows = is_aux ? sc.U_R : sc.A_R;
     const size_t cols = is_aux ? sc.U_C : sc.A_C;
     Map cluster_out;
@@ -1595,8 +1595,11 @@ inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
                 if (mirror_upper && ca > cb) continue;
                 const int dc = c_dim[ci];
                 const size_t c0 = c_offs[ci];
-                items.push_back({a, b, dr, dc, r0, c0, dr, dc, 0});
-                if (mirror_upper && ca < cb) {
+                // Cluster order and atom order need not agree. If the lower
+                // cluster tile was omitted, retain its reflected atom block.
+                if (!local_upper || a <= b)
+                    items.push_back({a, b, dr, dc, r0, c0, dr, dc, 0});
+                if (mirror_upper && ca < cb && (!local_upper || b < a)) {
                     items.push_back({b, a, dc, dr, r0, c0, dr, dc, 1});
                 }
             }
@@ -1639,7 +1642,7 @@ inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
             }
         }
     }
-    if (grid.size() == 1) return cluster_out;
+    if (local_upper || grid.size() == 1) return cluster_out;
     return grid.to_owners(cluster_out);
 }
 
@@ -4160,7 +4163,23 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
 
     Buffer<double> W_dev;
     Buffer<double> G_dev[2], Sigma_dev[2], X_dev[2];
-    upload_matrix_2d(grid, sc, w, true, W_dev);
+    // All ranks must take the same route, including ranks without W tiles.
+    // A mixture of the two owner conventions can duplicate or lose a tile.
+    int local_w = 1;
+    for (const auto &entry : w) {
+        const int a = entry.first.first, b = entry.first.second;
+        if (!ao.count(a) || !ao.count(b) || sc.atom_owner(a, b) != grid.rank()) {
+            local_w = 0;
+            break;
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &local_w, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (local_w) {
+        detail::check_field_owner(grid, w, ao, aux, 'W', [&](int a, int b) { return sc.atom_owner(a, b); });
+    } else {
+        detail::check_field(grid, w, ao, aux, 'W');
+    }
+    upload_matrix_2d(grid, sc, w, true, W_dev, local_w != 0);
     for (int gi = 0; gi < n_g; ++gi) {
         upload_matrix_2d(grid, sc, *g_maps[gi], false, G_dev[gi]);
         Sigma_dev[gi].reserve(sc.A_R * sc.A_C);
@@ -4292,10 +4311,10 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
 
 } // namespace superatom_gpu
 
-Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const std::map<int, std::array<double, 3>> &positions,
                           const Map &c, const Map &positive, const Map &negative,
-                          int target_cluster_size, SuperAtomCache &cache) {
+                          int target_cluster_size, SuperAtomCache &cache, bool local_upper) {
     detail::check_basis(grid, ao, aux);
     detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, positive, ao, aux, 'G');
@@ -4395,7 +4414,7 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
         }
         check(GPU_RUNTIME(DeviceSynchronize)());
         const auto t_comp = std::chrono::steady_clock::now();
-        Map out = superatom_gpu::download_matrix_2d(grid, sc, chi0_dev, true, upper_only);
+        Map out = superatom_gpu::download_matrix_2d(grid, sc, chi0_dev, true, upper_only, local_upper);
         const auto t_end = std::chrono::steady_clock::now();
 
         if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
@@ -4416,6 +4435,20 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
         }
         return out;
     });
+}
+
+Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, const Map &positive, const Map &negative,
+                          int target_cluster_size, SuperAtomCache &cache) {
+    return chi0_superatom_impl(grid, ao, aux, positions, c, positive, negative, target_cluster_size, cache, false);
+}
+
+Map chi0_superatom_upper_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, const Map &positive, const Map &negative,
+                          int target_cluster_size, SuperAtomCache &cache) {
+    return chi0_superatom_impl(grid, ao, aux, positions, c, positive, negative, target_cluster_size, cache, true);
 }
 
 std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
@@ -4581,7 +4614,6 @@ void contract_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &a
                                int target_cluster_size, SuperAtomCache &cache) {
     detail::check_basis(grid, ao, aux);
     detail::check_field(grid, c, ao, aux, 'C');
-    detail::check_field(grid, w, ao, aux, 'W');
     detail::check_field(grid, g, ao, aux, 'G');
     DevicePanelScope collectives(grid);
     run_sweep(grid, "super-atom CWCG", [&] {
@@ -4598,7 +4630,6 @@ void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Siz
                                     SuperAtomCache &cache) {
     detail::check_basis(grid, ao, aux);
     detail::check_field(grid, c, ao, aux, 'C');
-    detail::check_field(grid, w, ao, aux, 'W');
     detail::check_field(grid, g0, ao, aux, 'G');
     detail::check_field(grid, g1, ao, aux, 'G');
     DevicePanelScope collectives(grid);

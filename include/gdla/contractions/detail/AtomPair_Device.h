@@ -50,6 +50,11 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const std::map<int, std::array<double, 3>> &positions,
                           const Map &c, const Map &positive, const Map &negative,
                           int target_cluster_size, SuperAtomCache &cache);
+// The caller routes the upper atom blocks directly from their producer ranks.
+Map chi0_superatom_upper_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, const Map &positive, const Map &negative,
+                          int target_cluster_size, SuperAtomCache &cache);
 std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                              const std::map<int, std::array<double, 3>> &positions,
                                              const Map &c,
