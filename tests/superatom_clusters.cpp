@@ -349,6 +349,14 @@ int main(int argc, char **argv) {
         run_case(MPI_COMM_WORLD, true, "full_panel_n7_c4", 7, ao, aux, 1000.0, 4);
     }
 
+    // Balanced cyclic AO totals on a 2x2 grid exercise both local-K
+    // contractions against the unclustered reference for both signs.
+    if (use_gpu) {
+        Basis ao, aux;
+        for (int i = 0; i < 16; ++i) { ao[i] = 4; aux[i] = 12; }
+        run_case(MPI_COMM_WORLD, true, "local_k_n16_c4", 16, ao, aux, 10.5, 4);
+    }
+
     // Case 1: Uniform sparse system (N=14, non-divisible by cluster=4)
     {
         Basis ao, aux;
