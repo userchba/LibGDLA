@@ -537,7 +537,7 @@ private:
         return out;
     }
 
-    bool check_spinor_=false, cpu_transpose_=false;
+    bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false;
     std::size_t restored_sigma_=0;
     static bool finite_real(const Store& store) {
         for (const auto& [k,t]:store.local)
@@ -553,10 +553,10 @@ private:
         const auto& store=input.store;
         if (store.owner.empty() || input.padded) return;
 #if DDLA_HAS_GPU
-        if (!cpu_transpose_ && (ranks_<2 || gw_layout_==GwLayout::Grid || left_[1].size()<2)) return;
+        if (!(cpu_transpose_ || cpu_hermitian_) && (ranks_<2 || gw_layout_==GwLayout::Grid || left_[1].size()<2)) return;
         // Budgeted row waves also benefit from checked W and real C, as
         // does the sliced grid when a low-memory vote rejects the waves.
-        if (!cpu_transpose_ && left_[1].size()>std::size_t(ranks_) &&
+        if (!(cpu_transpose_ || cpu_hermitian_) && left_[1].size()>std::size_t(ranks_) &&
             (gw_layout_!=GwLayout::Auto || ranks_<3)) return;
 #endif
         if (role==Link::a) {
@@ -606,7 +606,7 @@ private:
         }
         // W must be exactly Hermitian. Bound both the absolute and
         // relative residual of G independently for each time sign.
-        const bool exact=!cpu_transpose_ && role==Link::a0b0;
+        const bool exact=!cpu_transpose_ && !cpu_hermitian_ && role==Link::a0b0;
         std::array<double,2> residual{};
         verdict.run([&] {
             for (const auto& [k,t]:store.local) {
@@ -687,7 +687,7 @@ private:
 #endif
         });
         verdict.agree();
-        if (cpu_transpose_) check_mirror(role,*input,verdict);
+        if (cpu_transpose_ || cpu_hermitian_) check_mirror(role,*input,verdict);
         if (cache_gw_host_ && gw_model_pair_ && role==Link::a)
             classify_gw_coeff(input->direct,input->store,rank_,comm_->value,verdict);
 #if DDLA_HAS_GPU
@@ -885,6 +885,36 @@ private:
                gw.w->adjoint && gw.g->adjoint && partner->adjoint;
     }
 
+    // A CWCG call replaces its output with all four attachments of the same
+    // C, W and G. EXX derivatives and density increments use general Loop3,
+    // even when their input directories happen to match a cached CWCG plan.
+    enum class Operation { Replace, Accumulate, CWCG };
+
+    // Single-density Hermitian mirroring works for both unrestricted and active
+    // output sectors (and both real and complex tensors when C is real). Only
+    // full four-term CWCG contractions are Hermitian; partial derivative calls
+    // are excluded. Any missing reverse key or non-Hermitian W/G falls back.
+    bool can_mirror_single(const std::vector<ActivePattern>& patterns,
+                           Operation operation, bool accumulate) const {
+        if (!cpu_hermitian_ || accumulate || operation != Operation::CWCG || patterns.size() != 4)
+            return false;
+        const auto& first = patterns.front();
+        if (first.a != first.b || !first.a->real || !first.w->adjoint || !first.g->adjoint)
+            return false;
+        std::array<bool, 4> seen{};
+        for (const auto& p : patterns) {
+            if (p.a != first.a || p.b != first.b || p.w != first.w || p.g != first.g)
+                return false;
+            switch (p.cp.label) {
+            case Pattern::a0b0_a1b1: seen[0] = true; break;
+            case Pattern::a0b0_a1b2: seen[1] = true; break;
+            case Pattern::a0b0_a2b1: seen[2] = true; break;
+            case Pattern::a0b0_a2b2: seen[3] = true; break;
+            }
+        }
+        return seen[0] && seen[1] && seen[2] && seen[3];
+    }
+
     // The CPU produces sparse local tiles, a downloaded device arena
     // contains placeholders. Both restore to the original output owners.
     template<class Skipped,class Visit,class Accept>
@@ -975,11 +1005,6 @@ private:
         const auto fit = fields_.find(RoleKeyView{role, names[link_index(role)]});
         return fit == fields_.end() ? nullptr : fit->second.get();
     }
-
-    // A CWCG call replaces its output with all four attachments of the same
-    // C, W and G. EXX derivatives and density increments use general Loop3,
-    // even when their input directories happen to match a cached CWCG plan.
-    enum class Operation { Replace, Accumulate, CWCG };
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
                  double fac_add, Operation operation, bool download, Native* out_host,
@@ -1571,7 +1596,7 @@ private:
 #endif
         planned(out_owner.size());
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active());
+                    out_host, verdict, partner, other_out, sectors.active(), operation);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1676,7 +1701,7 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out, bool restricted) {
+                     const Input* partner, Native* other_out, bool restricted, Operation operation) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1895,9 +1920,13 @@ private:
         Store result_store{std::move(out_owner), {}};
         const auto& gw=patterns.front();
         std::set<Key> skipped;
-        if (cpu_transpose_ && can_mirror(gw,partner)) {
+        const bool single_mirror = !partner && out_host != nullptr &&
+                                   can_mirror_single(patterns, operation, accumulate_into_result);
+        if ((cpu_transpose_ && can_mirror(gw,partner)) || single_mirror) {
             verdict.run([&] {
-                plan_gw_mirrors(result_store.owner,period_,ranks_,MirrorOrder::Translation,skipped);
+                plan_gw_mirrors(result_store.owner,period_,ranks_,
+                                single_mirror ? MirrorOrder::Balance : MirrorOrder::Translation,
+                                skipped);
             });
             verdict.agree();
         }
@@ -2006,11 +2035,15 @@ private:
         if (!skipped.empty()) {
             // Return the transposes to the original owners, even if the
             // representative and its mirror live on different ranks.
-            for (Local* result:{&result_store.local,&other_result}) {
+            restore_mirrors(result_store.owner,out_shape,verdict,skipped.size(),
+                [&](const Key& k) { return skipped.count(k)!=0; },
+                [&](auto emit) { for (const auto& [k,t]:result_store.local) emit(k,t); },
+                [&](Local& tiles) { result_store.local.merge(tiles); });
+            if (partner) {
                 restore_mirrors(result_store.owner,out_shape,verdict,skipped.size(),
                     [&](const Key& k) { return skipped.count(k)!=0; },
-                    [&](auto emit) { for (const auto& [k,t]:*result) emit(k,t); },
-                    [&](Local& tiles) { result->merge(tiles); });
+                    [&](auto emit) { for (const auto& [k,t]:other_result) emit(k,t); },
+                    [&](Local& tiles) { other_result.merge(tiles); });
             }
             restored_sigma_=skipped.size();
         }
