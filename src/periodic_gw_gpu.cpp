@@ -1,5 +1,7 @@
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/exx_slice.hpp"
+#include <gdla/contractions/detail/periodic_chi_copy.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -67,6 +69,71 @@ void permute_gw_coeff(void* stream,void* scratch,void* block,int bytes,
     if (status!=gpu::success)
         throw std::runtime_error(std::string("Periodic GW coefficient permutation failed (")+
                                  GPU_RUNTIME(GetErrorString)(status)+")");
+}
+
+namespace {
+
+template<class Scalar>
+__device__ inline void add_reduce_scalar(Scalar& acc, Scalar v) { acc += v; }
+
+template<>
+__device__ inline void add_reduce_scalar<double2>(double2& acc, double2 v) {
+    acc.x += v.x;
+    acc.y += v.y;
+}
+
+template<class Scalar>
+__global__ void reduce_gw_partials_kernel(const GwReduceGroup* groups) {
+    const auto g = groups[blockIdx.y];
+    const auto* src = static_cast<const Scalar*>(g.partials);
+    auto* dst = static_cast<Scalar*>(g.target);
+    const std::size_t stride = static_cast<std::size_t>(g.elements);
+    for (int e = int(blockIdx.x * blockDim.x + threadIdx.x); e < g.elements;
+         e += int(gridDim.x * blockDim.x)) {
+        Scalar acc{};
+        for (int t = 0; t < g.count; ++t)
+            add_reduce_scalar(acc, src[std::size_t(t) * stride + std::size_t(e)]);
+        add_reduce_scalar(dst[e], acc);
+    }
+}
+
+} // namespace
+
+void reduce_gw_partials(void* stream,const GwReduceGroup* device_groups,
+                        std::size_t num_groups,std::size_t largest_elements,
+                        int scalar_bytes) {
+    if (!num_groups || !largest_elements) return;
+#if defined(__HIPCC__)
+    auto queue=static_cast<hipStream_t>(stream);
+#else
+    auto queue=static_cast<cudaStream_t>(stream);
+#endif
+    constexpr unsigned block=256;
+    constexpr unsigned blocks_per_group=16;
+    const auto blocks=unsigned(std::min<std::size_t>(blocks_per_group,(largest_elements-1)/block+1));
+    while (num_groups) {
+        const auto n=unsigned(std::min<std::size_t>(65535,num_groups));
+        const dim3 grid(blocks,n);
+        switch (scalar_bytes) {
+        case 4:
+            reduce_gw_partials_kernel<float><<<grid,block,0,queue>>>(device_groups);
+            break;
+        case 8:
+            reduce_gw_partials_kernel<double><<<grid,block,0,queue>>>(device_groups);
+            break;
+        case 16:
+            reduce_gw_partials_kernel<double2><<<grid,block,0,queue>>>(device_groups);
+            break;
+        default:
+            throw std::invalid_argument("Unsupported periodic GW reduction scalar size");
+        }
+        const auto status=GPU_RUNTIME(GetLastError)();
+        if (status!=gpu::success)
+            throw std::runtime_error(std::string("Periodic GW partial reduction failed (")+
+                                     GPU_RUNTIME(GetErrorString)(status)+")");
+        device_groups+=n;
+        num_groups-=n;
+    }
 }
 
 } // namespace gdla::contractions::periodic_detail

@@ -6,20 +6,52 @@
 
 namespace gdla::contractions::periodic_detail {
 
+// Check globally (from replicated directories, zero collectives) whether
+// every non-empty rank qualifies for packed_cg on the given output keys.
+template<class T>
+bool can_pack_cg_all_ranks(const Directory& outputs,const Directory& gs,
+                           const Basis& ao,const Basis& aux,Cell period,
+                           std::size_t limit,int ranks) {
+    if (outputs.empty()) return true;
+    if (limit<256) return false;
+    std::size_t full=1;
+    for (std::size_t dim:{ao.size(),ao.size(),std::size_t(period[0]),
+                          std::size_t(period[1]),std::size_t(period[2])}) {
+        if (!dim || full>std::numeric_limits<std::size_t>::max()/dim) return false;
+        full*=dim;
+    }
+    if (gs.size()<full-full/2) return false;
+    constexpr std::size_t words=(64u<<20)/sizeof(T);
+    std::size_t rows=0,max_ao=0;
+    for (const auto& [atom,n]:ao) {
+        max_ao=std::max(max_ao,n);
+        rows=std::max(rows,aux.at(atom)*n);
+    }
+    const std::size_t width=std::min<std::size_t>(512,words/rows);
+    if (width/max_ao<4) return false;
+    std::vector<std::size_t> counts(std::size_t(ranks),0);
+    for (const auto& [k,r]:outputs) ++counts[std::size_t(r)];
+    for (std::size_t c:counts) if (c && c<16) return false;
+    return true;
+}
+
 // Concatenate C neighbours along K and independent output cells along N.
 // Each output slice stays in the accumulator until every neighbour has
 // contributed. This avoids a full-size partial product for every (C,G) pair.
 // Real C multiplies the interleaved lanes of G in one real GEMM. With
-// swap_ao the output is stored as [aux,partner AO,local AO].
+// swap_ao the output is stored as [aux,partner AO,local AO]. With layout_pju
+// the output is scattered directly into [local AO,partner AO,aux] ([p,j,u]).
 template<class T,class Blocks,class Input,class Output>
 bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory& gs,
                const Blocks& blocks,T* base,const Basis& ao,const Basis& aux,Cell period,
                std::size_t limit,Input input,Output output,
-               const ChiXStars& stars,std::size_t& restored,bool real_c=false,bool swap_ao=false) {
+               const ChiXStars& stars,std::size_t& restored,bool real_c=false,
+               bool swap_ao=false,bool layout_pju=false) {
     if (stage!=Stage::LeftCG && stage!=Stage::RightCG) return false;
     if (blocks.empty()) return true;
     if (limit<256 || blocks.size()<16) return false;
-    if (swap_ao && !stars.empty()) throw std::logic_error("X stars need the original AO order");
+    if ((swap_ao || layout_pju) && !stars.empty()) throw std::logic_error("X stars need the original AO order");
+    if (swap_ao && layout_pju) throw std::logic_error("Conflicting packed_cg output layouts");
 
     // Use the same panel product for a moderately screened G. Fill holes
     // with a device zero tile, never with the original unscreened data.
@@ -47,7 +79,8 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     ddla::vector<T> a(queue),b(queue),x(queue);
     ddla::vector<double> real_a(queue);
     ddla::vector<ChiCopy> device(queue);
-    std::vector<ChiCopy> copies,coefficients;
+    PinnedHostBuffer<ChiCopy> host_copies(queue),host_coeffs(queue);
+    std::size_t n_copies=0,n_coeffs=0;
     const auto batch=std::min<std::size_t>(16,width/max_ao);
     if (real_c) real_a.resize(rows*width);
     else a.resize(rows*width);
@@ -57,14 +90,16 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
         zero.resize(std::max(rows,max_ao)*max_ao);
         ddla::DDLA_CHECK(ddla::ddlaMemset(queue,zero.data(),0,gpu::bytes<T>(zero.size())));
     }
-    device.resize(batch*(batch+1));
-    copies.reserve(device.size());
+    const std::size_t max_copies=batch*(batch+1);
+    device.resize(max_copies);
+    host_copies.resize(max_copies);
+    if (real_c) host_coeffs.resize(batch);
     auto pack=[&](const T* from,T* to,int m,int n,std::size_t ld,std::size_t stride,bool trans=false) {
-        copies.push_back({from,to,{trans?1:ld,ld,trans?ld:1},{stride,std::size_t(n),1},{m,1,n}});
+        host_copies[n_copies++]={from,to,{trans?1:ld,ld,trans?ld:1},{stride,std::size_t(n),1},{m,1,n}};
     };
     auto launch=[&] {
-        gpu::upload(copies.size(),copies.data(),device.data(),queue);
-        copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),copies.size(),
+        gpu::upload(n_copies,host_copies.data(),device.data(),queue);
+        copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),n_copies,
                        std::max(rows,max_ao)*max_ao,sizeof(T));
     };
     // Only omit a tile whose representative is resident in this slice.
@@ -100,7 +135,8 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
             int k=0;
             for (std::size_t t=0;t<batch && end!=cs.end() && end->first[0]==i;++t,++end)
                 k+=int(ao.at(end->first[1]));
-            copies.clear();
+            n_copies=0;
+            n_coeffs=0;
             int row=0;
             for (auto c=begin;c!=end;++c) {
                 const auto& ck=c->first;
@@ -117,15 +153,15 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                 }
                 // The halo plan need not have routed C if every G is absent.
                 if (real_c) {
-                    coefficients.push_back({needed ? input(C,ck).real : nullptr,real_a.data()+row,
-                        {std::size_t(nl),0,1},{std::size_t(k),0,1},{m,1,nl}});
+                    host_coeffs[n_coeffs++]={needed ? input(C,ck).real : nullptr,real_a.data()+row,
+                        {std::size_t(nl),0,1},{std::size_t(k),0,1},{m,1,nl}};
                 } else pack(needed ? input(C,ck).ptr : zero.data(),a.data()+row,m,nl,nl,k);
                 row+=nl;
             }
             launch();
             if (real_c) {
-                gpu::upload(coefficients.size(),coefficients.data(),device.data(),queue);
-                copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),coefficients.size(),
+                gpu::upload(n_coeffs,host_coeffs.data(),device.data(),queue);
+                copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),n_coeffs,
                                rows*max_ao,sizeof(double));
             }
             if (real_c)
@@ -133,21 +169,28 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                            real_a.data(),k,double(add),reinterpret_cast<double*>(x.data()),2*n);
             else ddla::gemm(queue,'N','N',n,m,k,T(1),b.data(),n,a.data(),k,T(add),x.data(),n);
             gpu::sync(queue);
-            coefficients.clear();
             add=true;
             begin=end;
         }
         if (!add) throw std::logic_error("Periodic CG output without a coefficient");
-        copies.clear();
+        n_copies=0;
         int col=0;
         for (auto out=first;out!=last;++out,col+=nj) {
+            if (layout_pju) {
+                const std::size_t u=aux.at(i),p=ao.at(i);
+                host_copies[n_copies++]={x.data()+col,output(*out).ptr,
+                                         {p*std::size_t(n),std::size_t(n),1},
+                                         {1,std::size_t(nj)*u,u},
+                                         {int(u),int(p),nj}};
+                continue;
+            }
             if (!swap_ao) {
                 pack(x.data()+col,output(*out).ptr,m,nj,n,nj);
                 continue;
             }
             const std::size_t p=ao.at(i);
-            copies.push_back({x.data()+col,output(*out).ptr,{p*n,std::size_t(n),1},
-                              {p*nj,1,p},{int(aux.at(i)),int(p),nj}});
+            host_copies[n_copies++]={x.data()+col,output(*out).ptr,{p*n,std::size_t(n),1},
+                                     {p*nj,1,p},{int(aux.at(i)),int(p),nj}};
         }
         launch();
         gpu::sync(queue);
