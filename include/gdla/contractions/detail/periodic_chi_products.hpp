@@ -22,30 +22,46 @@
 #endif
 #if DDLA_HAS_GPU
 #include "periodic_gpu.hpp"
+#include "periodic_ccl.hpp"
+#if GDLA_HAS_CHI0_KERNELS
+#include "periodic_chi_copy.hpp"
+#endif
 #include <ddla/ddla_vector.h>
 #endif
 
 namespace gdla::contractions::periodic_detail {
 template<class T> using ChiTiles = std::map<Key,RI::Tensor<T>>;
+using ChiCoeffKey = std::pair<int,std::uint64_t>;
 
 // The same queue and growable work buffers serve every atom, image and time point.
 template<class T> class ChiProducts {
 #if DDLA_HAS_GPU
     struct Device {
+        struct RightEntry {
+            ddla::vector<T> data;
+            std::size_t bytes=0;
+            std::uint64_t stamp=0;
+            explicit RightEntry(detail::GPU_Backend::Queue handle) : data(handle) {}
+        };
         detail::GPU_Backend::Queue queue;
+        std::unique_ptr<PeriodicCCL,decltype(&destroy_periodic_ccl)> ccl{nullptr,&destroy_periodic_ccl};
         ddla::vector<T> right,result;
-        // Packed C on the device: the left panel of every site, keyed by its
-        // host panel, and the right layout of one site at a time.
-        std::map<const T*,ddla::vector<T>> coefficients;
-        std::map<const T*,ddla::vector<double>> real_coefficients;
-        ddla::vector<T> site_right;
-        const T* site_right_key=nullptr;
+        PinnedHostBuffer<T> upload_stage;
+        PinnedHostBuffer<double> real_stage;
+        // Packed C on the device: the left panel of every site, keyed by
+        // (atom, version) so host copies can be released, and an LRU cache of
+        // right layouts up to 256 MiB.
+        std::map<ChiCoeffKey,ddla::vector<T>> coefficients;
+        std::map<ChiCoeffKey,ddla::vector<double>> real_coefficients;
+        std::map<ChiCoeffKey,RightEntry> site_rights;
         ChiCharge scratch_charge,coefficient_charge,right_charge;
-        std::size_t coefficient_bytes=0;
+        std::size_t coefficient_bytes=0,right_bytes=0;
+        std::uint64_t right_clock=0;
+        static constexpr std::size_t max_right_cache_bytes=256u<<20;
         explicit Device(detail::GPU_Backend::Queue handle)
-            : queue(handle),right(handle),result(handle),site_right(handle) {}
+            : queue(handle),right(handle),result(handle),upload_stage(handle),real_stage(handle) {}
     };
-    // Retire the device buffers before releasing the queue.
+    // Retire the device buffers and CCL communicator before releasing the queue.
     std::shared_ptr<detail::GPU_Backend::Context> context_;
     std::unique_ptr<Device> device_;
 #endif
@@ -54,6 +70,12 @@ public:
     explicit ChiProducts(std::shared_ptr<detail::GPU_Backend::Context> context)
         : context_(std::move(context)) {
         if (context_) device_=std::make_unique<Device>(context_->queue());
+    }
+    void init_ccl(MPI_Comm comm) {
+        if (device_) device_->ccl.reset(create_periodic_ccl(comm));
+    }
+    PeriodicCCL* periodic_ccl() const noexcept {
+        return device_ ? device_->ccl.get() : nullptr;
     }
 #else
     explicit ChiProducts(bool gpu) {
@@ -64,14 +86,40 @@ public:
     void invalidate_coefficients() {
 #if DDLA_HAS_GPU
         if (device_) {
+            gpu::sync(device_->queue);
             device_->coefficients.clear();
             device_->real_coefficients.clear();
             device_->coefficient_bytes=0;
             device_->coefficient_charge.release();
-            device_->site_right.reset();
-            device_->site_right_key=nullptr;
+            device_->site_rights.clear();
+            device_->right_bytes=0;
             device_->right_charge.release();
         }
+#endif
+    }
+    void erase_coefficient(ChiCoeffKey key) {
+#if DDLA_HAS_GPU
+        if (!device_) return;
+        auto& d=*device_;
+        const bool any=d.coefficients.count(key) || d.real_coefficients.count(key) || d.site_rights.count(key);
+        if (!any) return;
+        gpu::sync(d.queue);
+        if (auto it=d.coefficients.find(key); it!=d.coefficients.end()) {
+            d.coefficient_bytes-=it->second.size()*sizeof(T);
+            d.coefficients.erase(it);
+        }
+        if (auto it=d.real_coefficients.find(key); it!=d.real_coefficients.end()) {
+            d.coefficient_bytes-=it->second.size()*sizeof(double);
+            d.real_coefficients.erase(it);
+        }
+        if (auto it=d.site_rights.find(key); it!=d.site_rights.end()) {
+            d.right_bytes-=it->second.bytes;
+            d.site_rights.erase(it);
+        }
+        d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+        d.right_charge.set(ChiBuffer::DeviceC,d.right_bytes);
+#else
+        (void)key;
 #endif
     }
     // Agreed across the communicator after folding C. Separate from the G mirror test.
@@ -85,73 +133,198 @@ public:
     }
 #if DDLA_HAS_GPU
     gpu::Queue queue() const { return device_->queue; }
-    // Build the real cache entry once. Publish it only after the upload
-    // succeeds. Bound the host packing buffer independently of site size.
-    const double* real_left(const T* src,std::size_t n) {
+    // Upload the left panel of a site in bounded pinned chunks, keyed by (atom, version).
+    const T* upload_left(ChiCoeffKey key,const T* host,std::size_t size) {
         auto& d=*device_;
-        auto it=d.real_coefficients.find(src);
+        auto it=d.coefficients.find(key);
+        if (it!=d.coefficients.end()) return it->second.data();
+        ddla::vector<T> values(d.queue);
+        values.resize(size);
+        const std::size_t chunk=std::min<std::size_t>(size,std::max<std::size_t>(1,(64u<<20)/sizeof(T)));
+        if (size) d.upload_stage.resize(chunk);
+        for (std::size_t base=0;base<size;) {
+            const auto n=std::min(size-base,chunk);
+            std::copy_n(host+base,n,d.upload_stage.data());
+            gpu::upload(n,d.upload_stage.data(),values.data()+base,d.queue);
+            gpu::sync(d.queue);
+            base+=n;
+        }
+        it=d.coefficients.emplace(key,std::move(values)).first;
+        d.coefficient_bytes+=size*sizeof(T);
+        d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+        return it->second.data();
+    }
+    // Build the real cache entry once. Publish it only after the upload
+    // succeeds. Bound the pinned host packing buffer independently of site size.
+    const double* upload_real_left(ChiCoeffKey key,const T* src,std::size_t n) {
+        auto& d=*device_;
+        auto it=d.real_coefficients.find(key);
         if (it!=d.real_coefficients.end()) return it->second.data();
         ddla::vector<double> values(d.queue);
         values.resize(n);
-        std::vector<double> h(std::min<std::size_t>(n,1u<<20));
-        ChiCharge pack(ChiBuffer::Scratch,h.capacity()*sizeof(double));
+        const std::size_t chunk=std::min<std::size_t>(n,1u<<20);
+        if (n) d.real_stage.resize(chunk);
+        ChiCharge pack(ChiBuffer::Scratch,chunk*sizeof(double));
         for (std::size_t base=0;base<n;) {
-            const auto size=std::min(n-base,h.size());
-            for (std::size_t i=0;i<size;++i) h[i]=std::real(src[base+i]);
-            gpu::upload(size,h.data(),values.data()+base,d.queue);
+            const auto size=std::min(n-base,chunk);
+            for (std::size_t i=0;i<size;++i) d.real_stage[i]=std::real(src[base+i]);
+            gpu::upload(size,d.real_stage.data(),values.data()+base,d.queue);
             gpu::sync(d.queue);
             base+=size;
         }
-        it=d.real_coefficients.emplace(src,std::move(values)).first;
+        it=d.real_coefficients.emplace(key,std::move(values)).first;
         d.coefficient_bytes+=n*sizeof(double);
         d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
         return it->second.data();
     }
-    T* half_to_device(int m,int n,int k,const T* coefficient,const T* panel) {
+    const double* real_left(ChiCoeffKey key,const T* src,std::size_t n) {
+        auto& d=*device_;
+        if (auto it=d.real_coefficients.find(key); it!=d.real_coefficients.end())
+            return it->second.data();
+        if (src) return upload_real_left(key,src,n);
+#if GDLA_HAS_CHI0_KERNELS
+        if (auto cit=d.coefficients.find(key); cit!=d.coefficients.end()) {
+            ddla::vector<double> values(d.queue);
+            values.resize(n);
+            if (n) {
+                ChiCopy desc{cit->second.data(),values.data(),{0,0,2},{0,0,1},{1,1,int(n)}};
+                ddla::vector<ChiCopy> dev(d.queue);
+                dev.resize(1);
+                gpu::upload(1,&desc,dev.data(),d.queue);
+                copy_chi_tiles(ddla::ddlaGetStream(d.queue),dev.data(),1,n,sizeof(double));
+                gpu::sync(d.queue);
+            }
+            auto it=d.real_coefficients.emplace(key,std::move(values)).first;
+            d.coefficient_bytes+=n*sizeof(double);
+            d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+            return it->second.data();
+        }
+#endif
+        throw std::logic_error("Missing resident real C on device");
+    }
+    // The left panel of a site stays on the device while C is unchanged:
+    // every X and Y panel of every batch and time point reads it.
+    const T* resident_left(ChiCoeffKey key,const T* host,std::size_t size) {
+        auto& d=*device_;
+        if (auto it=d.coefficients.find(key); it!=d.coefficients.end())
+            return it->second.data();
+        if (host) return upload_left(key,host,size);
+#if GDLA_HAS_CHI0_KERNELS
+        if (auto rit=d.real_coefficients.find(key); rit!=d.real_coefficients.end()) {
+            ddla::vector<T> values(d.queue);
+            values.resize(size);
+            if (size) {
+                ddla::DDLA_CHECK(ddla::ddlaMemset(d.queue,values.data(),0,gpu::bytes<T>(size)));
+                ChiCopy desc{rit->second.data(),values.data(),{0,0,1},{0,0,2},{1,1,int(size)}};
+                ddla::vector<ChiCopy> dev(d.queue);
+                dev.resize(1);
+                gpu::upload(1,&desc,dev.data(),d.queue);
+                copy_chi_tiles(ddla::ddlaGetStream(d.queue),dev.data(),1,size,sizeof(double));
+                gpu::sync(d.queue);
+            }
+            auto it=d.coefficients.emplace(key,std::move(values)).first;
+            d.coefficient_bytes+=size*sizeof(T);
+            d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+            return it->second.data();
+        }
+#endif
+        throw std::logic_error("Missing resident C on device");
+    }
+    // Restore a site's left panel from device to host if a caller switches
+    // between multiple named C fields after local host storage was released.
+    void download_left(ChiCoeffKey key,std::size_t size,std::vector<T>& out) {
+        auto& d=*device_;
+        out.resize(size);
+        if (!size) return;
+        if (auto it=d.coefficients.find(key); it!=d.coefficients.end()) {
+            gpu::download(size,it->second.data(),out.data(),d.queue);
+            gpu::sync(d.queue);
+            return;
+        }
+        if (auto rit=d.real_coefficients.find(key); rit!=d.real_coefficients.end()) {
+            std::vector<double> tmp(size);
+            gpu::download(size,rit->second.data(),tmp.data(),d.queue);
+            gpu::sync(d.queue);
+            for (std::size_t i=0;i<size;++i) out[i]=T(tmp[i]);
+            return;
+        }
+        throw std::logic_error("Cannot restore C panel: missing on device");
+    }
+    void reserve_half_scratch(std::size_t max_nb,std::size_t max_nc) {
+        auto& d=*device_;
+        if (max_nb>d.right.capacity() || max_nc>d.result.capacity()) {
+            gpu::sync(d.queue);
+            if (max_nb>d.right.capacity() && d.right.capacity()) d.right.reset();
+            if (max_nc>d.result.capacity() && d.result.capacity()) d.result.reset();
+        }
+        d.right.resize(max_nb);
+        d.result.resize(max_nc);
+        d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.capacity()+d.result.capacity())*sizeof(T));
+    }
+    T* half_right_buffer(std::size_t nb) {
+        auto& d=*device_;
+        if (nb>d.right.capacity()) {
+            gpu::sync(d.queue);
+            if (d.right.capacity()) d.right.reset();
+        }
+        d.right.resize(nb);
+        d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.capacity()+d.result.capacity())*sizeof(T));
+        return d.right.data();
+    }
+    T* half_gemm_device(int m,int n,int k,ChiCoeffKey key,const T* host_coeff) {
         auto& d=*device_;
         const auto q=d.queue;
-        const auto nb=std::size_t(k)*n,nc=std::size_t(m)*n;
-        d.right.resize(nb); d.result.resize(nc);
+        const auto nc=std::size_t(m)*n;
+        if (nc>d.result.capacity()) {
+            gpu::sync(q);
+            if (d.result.capacity()) d.result.reset();
+        }
+        d.result.resize(nc);
         d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.capacity()+d.result.capacity())*sizeof(T));
         // In column-major storage the interleaved real and imaginary
         // parts of the G panel form 2*n rows with the same real C.
         if (real_c && n<=std::numeric_limits<int>::max()/2) {
-            const auto* lc=real_left(coefficient,std::size_t(m)*k);
-            gpu::upload(nb,panel,d.right.data(),q);
+            const auto* lc=real_left(key,host_coeff,std::size_t(m)*k);
             ddla::gemm(q,'N','N',2*n,m,k,1.,reinterpret_cast<const double*>(d.right.data()),
                        2*n,lc,k,0.,reinterpret_cast<double*>(d.result.data()),2*n);
             return d.result.data();
         }
-        const T* left=resident_left(coefficient,std::size_t(m)*k);
-        gpu::upload(nb,panel,d.right.data(),q);
+        const T* left=resident_left(key,host_coeff,std::size_t(m)*k);
         ddla::gemm(q,'N','N',n,m,k,T(1),d.right.data(),n,left,k,T(0),d.result.data(),n);
         return d.result.data();
     }
-    // The left panel of a site stays on the device while C is unchanged:
-    // every X and Y panel of every batch and time point reads it.
-    const T* resident_left(const T* host,std::size_t size) {
-        auto& d=*device_;
-        auto [it,inserted]=d.coefficients.try_emplace(host,d.queue);
-        if (inserted) {
-            it->second.resize(size);
-            d.coefficient_bytes+=size*sizeof(T);
-            d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
-            gpu::upload(size,host,it->second.data(),d.queue);
-        }
-        return it->second.data();
+    T* half_to_device(int m,int n,int k,ChiCoeffKey key,const T* coefficient,const T* panel) {
+        const auto nb=std::size_t(k)*n;
+        T* dst=half_right_buffer(nb);
+        gpu::upload(nb,panel,dst,device_->queue);
+        return half_gemm_device(m,n,k,key,coefficient);
     }
-    bool has_right(const T* key) const { return device_->site_right_key==key; }
-    // The right layout of one site, keyed by its host left panel. The second
-    // member is true when the caller must fill it for another site.
-    std::pair<T*,bool> right_slot(const T* key,std::size_t size) {
+    bool has_right(ChiCoeffKey key) const { return device_->site_rights.count(key)!=0; }
+    // Cached right layouts of sites on device up to 512 MiB (LRU eviction).
+    // The second member is true when the caller must fill it.
+    std::pair<T*,bool> right_slot(ChiCoeffKey key,std::size_t size) {
         auto& d=*device_;
-        const bool fill=d.site_right_key!=key;
-        if (fill) {
-            d.site_right.resize(size);
-            d.right_charge.set(ChiBuffer::DeviceC,d.site_right.capacity()*sizeof(T));
-            d.site_right_key=key;
+        if (auto it=d.site_rights.find(key); it!=d.site_rights.end()) {
+            it->second.stamp=++d.right_clock;
+            return {it->second.data.data(),false};
         }
-        return {d.site_right.data(),fill};
+        const std::size_t need=size*sizeof(T);
+        if (!d.site_rights.empty() && d.right_bytes+need>Device::max_right_cache_bytes) {
+            gpu::sync(d.queue);
+            while (!d.site_rights.empty() && d.right_bytes+need>Device::max_right_cache_bytes) {
+                auto victim=std::min_element(d.site_rights.begin(),d.site_rights.end(),
+                    [](const auto& a,const auto& b) { return a.second.stamp<b.second.stamp; });
+                d.right_bytes-=victim->second.bytes;
+                d.site_rights.erase(victim);
+            }
+        }
+        auto [it,inserted]=d.site_rights.try_emplace(key,d.queue);
+        it->second.data.resize(size);
+        it->second.bytes=it->second.data.capacity()*sizeof(T);
+        it->second.stamp=++d.right_clock;
+        d.right_bytes+=it->second.bytes;
+        d.right_charge.set(ChiBuffer::DeviceC,d.right_bytes);
+        return {it->second.data.data(),true};
     }
 #endif
 };
@@ -178,9 +351,14 @@ private:
 
 struct ChiNeighbor { Key key; int offset,width; };
 template<class T> struct ChiSite {
+    int atom=-1;
+    std::uint64_t version=0;
+    bool on_device=false;
     int ao=0,aux=0,width=0;
     std::vector<ChiNeighbor> neighbors;
     std::vector<T> left,right;
+    ChiCoeffKey coeff_key() const noexcept { return {atom,version}; }
+    std::size_t panel_size() const noexcept { return std::size_t(aux)*ao*width; }
 };
 
 // Packs the C tiles of one atom, given in key order, into its left panel
@@ -321,22 +499,22 @@ std::vector<int> chi_producers(const std::vector<ChiHalfPanel<T>>& panels,
     return owners;
 }
 
-// Appends the sorted keys (A,K,V) of site a as panels of up to 256 AO
+// Appends the sorted keys (A,K,V) of site a as panels of up to max_width AO
 // columns, which bounds the translation expansion of G. With one_partner a
 // panel holds a single partner atom K, so GPU X batches can end at K; the
 // other panels span partners, which keeps them wide when K has few images.
 template<class T,class It>
 void append_chi_panels(const ChiSite<T>& a,It it,It end,const Basis& ao,std::vector<ChiHalfPanel<T>>& panels,
-                       bool one_partner=false) {
+                       bool one_partner=false,int max_width=256) {
     while (it!=end) {
         ChiHalfPanel<T> panel{&a,0,{}};
         do {
             const int width=int(ao.at((*it)[1]));
-            if (panel.width && (width>256-panel.width || (one_partner && (*it)[1]!=panel.columns.back().key[1])))
+            if (panel.width && (width>max_width-panel.width || (one_partner && (*it)[1]!=panel.columns.back().key[1])))
                 break;
             panel.columns.push_back({*it++,panel.width,width});
             panel.width+=width;
-        } while (it!=end && panel.width<256);
+        } while (it!=end && panel.width<max_width);
         panels.push_back(std::move(panel));
     }
 }
@@ -345,7 +523,8 @@ void append_chi_panels(const ChiSite<T>& a,It it,It end,const Basis& ao,std::vec
 // be screened, outside the demand set or in a different arena window.
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_x_sources(const std::vector<ChiHalfPanel<T>>& panels,
-        std::size_t lo,std::size_t hi,const Basis& ao,const ChiXStars& stars,std::vector<Key>& images) {
+        std::size_t lo,std::size_t hi,const Basis& ao,const ChiXStars& stars,std::vector<Key>& images,
+        int max_width=256) {
     std::set<Key> available;
     for (auto i=lo;i<hi;++i)
         for (const auto& col:panels[i].columns) available.insert(col.key);
@@ -360,7 +539,7 @@ std::vector<ChiHalfPanel<T>> chi_x_sources(const std::vector<ChiHalfPanel<T>>& p
                 else direct.push_back(col.key);
             }
         } while (++i<hi && panels[i].site==a);
-        append_chi_panels(*a,direct.begin(),direct.end(),ao,result);
+        append_chi_panels(*a,direct.begin(),direct.end(),ao,result,false,max_width);
     }
     return result;
 }
@@ -419,10 +598,10 @@ void visit_chi_columns(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& 
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
         const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse,
-        const std::set<Key>* required=nullptr,bool one_partner=false) {
+        const std::set<Key>* required=nullptr,bool one_partner=false,int max_width=256) {
     std::vector<ChiHalfPanel<T>> panels;
     visit_chi_columns(sites,gs,active,period,reverse,required,[&](int,const auto& a,const auto& keys) {
-        append_chi_panels(a,keys.begin(),keys.end(),ao,panels,one_partner);
+        append_chi_panels(a,keys.begin(),keys.end(),ao,panels,one_partner,max_width);
     });
     return panels;
 }
@@ -906,7 +1085,111 @@ bool chi_close(const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,Cell period,
 }
 
 #if DDLA_HAS_GPU
-// Device-resident periodic chi0 closures.
+#if GDLA_HAS_CHI0_KERNELS
+// 2-slot async double-buffered ChiCopy launcher using pinned host staging.
+class ChiCopyBatch {
+    struct Slot {
+        gpu::Queue queue;
+        PinnedHostBuffer<ChiCopy> host;
+        ddla::vector<ChiCopy> device;
+        ddla::ddlaEvent_t done=nullptr;
+        bool in_flight=false;
+        explicit Slot(gpu::Queue q) : queue(q),host(q),device(q) {
+            ddla::DDLA_CHECK(ddla::ddlaEventCreate(queue,&done));
+        }
+        Slot(const Slot&)=delete;
+        Slot& operator=(const Slot&)=delete;
+        ~Slot() {
+            if (done) {
+                if (in_flight) ddla::ddlaEventSynchronize(queue,done);
+                ddla::ddlaEventDestroy(queue,done);
+            }
+        }
+        void wait() {
+            if (in_flight) {
+                ddla::DDLA_CHECK(ddla::ddlaEventSynchronize(queue,done));
+                in_flight=false;
+            }
+        }
+        void record() {
+            ddla::DDLA_CHECK(ddla::ddlaEventRecord(queue,done));
+            in_flight=true;
+        }
+    };
+    gpu::Queue queue_;
+    std::array<Slot,2> slots_;
+    std::size_t cur_=0;
+    std::vector<ChiCopy> stage_;
+    std::size_t largest_=0;
+public:
+    explicit ChiCopyBatch(gpu::Queue queue) : queue_(queue),slots_{Slot(queue),Slot(queue)} {}
+    void clear() { stage_.clear(); largest_=0; }
+    std::size_t size() const { return stage_.size(); }
+    void discard_from(std::size_t start) { stage_.resize(start); }
+    void add(ChiCopy copy) {
+        largest_=std::max(largest_,std::size_t(copy.extent[0])*copy.extent[1]*copy.extent[2]);
+        stage_.push_back(copy);
+    }
+    void launch(int scalar_bytes) {
+        if (stage_.empty()) return;
+        auto& s=slots_[cur_];
+        cur_^=1;
+        s.wait();
+        s.host.resize(stage_.size());
+        std::copy(stage_.begin(),stage_.end(),s.host.data());
+        if (stage_.size()>s.device.capacity() && s.device.capacity()) s.device.reset();
+        s.device.resize(stage_.size());
+        gpu::upload(stage_.size(),s.host.data(),s.device.data(),queue_);
+        copy_chi_tiles(ddla::ddlaGetStream(queue_),s.device.data(),stage_.size(),largest_,scalar_bytes);
+        s.record();
+    }
+    void mark_synced() noexcept {
+        for (auto& s:slots_) s.in_flight=false;
+        cur_=0;
+    }
+};
+#endif
+
+template<class T>
+class ChiResidentField {
+    ddla::vector<T> data_;
+    ChiCharge charge_;
+public:
+    struct Layout {
+        std::map<Key,std::size_t> offsets;
+        std::size_t words=0;
+
+        bool append(const std::vector<ChiHalfPanel<T>>& panels,std::size_t budget) {
+            for (const auto& panel:panels) {
+                const auto rows=count({std::size_t(panel.site->aux),std::size_t(panel.site->ao)});
+                for (const auto& col:panel.columns) {
+                    const auto size=std::size_t(rows)*col.width;
+                    if (!fits_words(budget,words,size)) return false;
+                    offsets.emplace(col.key,words);
+                    words+=size;
+                }
+            }
+            return true;
+        }
+    };
+
+    ChiResidentField(gpu::Queue queue,ChiBuffer kind) : data_(queue),charge_(kind,0) {}
+    void allocate(std::size_t words) {
+        if (words>data_.capacity() && data_.capacity()) data_.reset();
+        data_.resize(words);
+        charge_.set(words*sizeof(T));
+    }
+    void release_charge() noexcept { charge_.release(); }
+    T* data() { return data_.data(); }
+    T* find(const Layout& layout,const Key& key) {
+        const auto it=layout.offsets.find(key);
+        return it==layout.offsets.end() ? nullptr : data_.data()+it->second;
+    }
+    T* at(const Layout& layout,const Key& key) { return data_.data()+layout.offsets.at(key); }
+};
+
+// Device-resident periodic chi0 closures, persisted across time points so
+// arenas, pinned buffers and descriptor slots are reused without churn.
 template<class T>
 class ChiDeviceClosures {
     struct Output {
@@ -917,16 +1200,53 @@ class ChiDeviceClosures {
         bool present=false;
         std::size_t size() const { return std::size_t(a->aux)*b->aux; }
     };
+    struct GemmSlot {
+        gpu::Queue queue;
+        BatchGemm<T> gemm;
+        ddla::ddlaEvent_t done=nullptr;
+        bool in_flight=false;
+        explicit GemmSlot(gpu::Queue q) : queue(q),gemm(q) {
+            ddla::DDLA_CHECK(ddla::ddlaEventCreate(queue,&done));
+        }
+        GemmSlot(const GemmSlot&)=delete;
+        GemmSlot& operator=(const GemmSlot&)=delete;
+        ~GemmSlot() {
+            if (done) {
+                if (in_flight) ddla::ddlaEventSynchronize(queue,done);
+                ddla::ddlaEventDestroy(queue,done);
+            }
+        }
+        void wait() {
+            if (in_flight) {
+                ddla::DDLA_CHECK(ddla::ddlaEventSynchronize(queue,done));
+                in_flight=false;
+            }
+        }
+        void record() {
+            ddla::DDLA_CHECK(ddla::ddlaEventRecord(queue,done));
+            in_flight=true;
+        }
+    };
     using Sites=std::map<int,ChiSite<T>>;
-    static constexpr std::size_t scratch_limit=128*1024*1024/sizeof(T);
-    static constexpr std::size_t batch_limit=64;
+    static constexpr std::size_t scratch_limit=192*1024*1024/sizeof(T);
+    static constexpr std::size_t batch_limit=256;
 
     ChiProducts<T>& blas_;
     gpu::Queue queue_;
     ddla::vector<T> output_,left_,tmp_;
+    ChiResidentField<T> x_field_,y_field_;
+    ddla::vector<T> dev_pos_g_,dev_neg_g_;
+    PinnedHostBuffer<T> host_g_stage_,host_download_;
     ChiCharge output_charge_,scratch_charge_,host_charge_;
-    BatchGemm<T> first_,second_;
-    std::vector<T> host_left_;
+    std::array<GemmSlot,2> first_;
+    std::size_t first_cur_=0;
+#if GDLA_HAS_CHI0_KERNELS
+    ChiCopyBatch copies_,pack_copies_,transposes_,split_;
+    ddla::vector<ChiXJob> jobs_;
+    ddla::vector<ChiXRow> rows_;
+    ddla::vector<ChiXEntry> entries_;
+    const ChiXStars* uploaded_stars_=nullptr;
+#endif
     std::vector<Output> outputs_;
     const char* shared_x_transport_=nullptr;
     bool pending_=false;
@@ -934,26 +1254,77 @@ class ChiDeviceClosures {
     void sync() {
         gpu::sync(queue_);
         pending_=false;
+        for (auto& s:first_) s.in_flight=false;
+        first_cur_=0;
+#if GDLA_HAS_CHI0_KERNELS
+        copies_.mark_synced();
+        pack_copies_.mark_synced();
+        transposes_.mark_synced();
+        split_.mark_synced();
+#endif
+    }
+    GemmSlot& acquire_first() {
+        auto& s=first_[first_cur_];
+        first_cur_^=1;
+        s.wait();
+        return s;
     }
 public:
     explicit ChiDeviceClosures(ChiProducts<T>& blas)
         : blas_(blas),queue_(blas.queue()),output_(queue_),left_(queue_),tmp_(queue_),
-          first_(queue_),second_(queue_) {}
+          x_field_(queue_,ChiBuffer::DeviceX),y_field_(queue_,ChiBuffer::DeviceY),
+          dev_pos_g_(queue_),dev_neg_g_(queue_),
+          host_g_stage_(queue_),host_download_(queue_),
+          first_{GemmSlot(queue_),GemmSlot(queue_)}
+#if GDLA_HAS_CHI0_KERNELS
+          ,copies_(queue_),pack_copies_(queue_),transposes_(queue_),split_(queue_),
+          jobs_(queue_),rows_(queue_),entries_(queue_)
+#endif
+    {}
     const char* shared_x_transport() const noexcept { return shared_x_transport_; }
-    ~ChiDeviceClosures() {
-        // Host operands and metadata must outlive pending copies on error.
+    void invalidate_stars() noexcept {
+#if GDLA_HAS_CHI0_KERNELS
+        uploaded_stars_=nullptr;
+#endif
+    }
+    void end_call() noexcept {
         if (pending_) (void)ddla::ddlaSynchronize(queue_);
+        pending_=false;
+        for (auto& s:first_) s.in_flight=false;
+        first_cur_=0;
+#if GDLA_HAS_CHI0_KERNELS
+        copies_.mark_synced();
+        pack_copies_.mark_synced();
+        transposes_.mark_synced();
+        split_.mark_synced();
+#endif
+        outputs_.clear();
+        x_field_.release_charge();
+        y_field_.release_charge();
+        output_charge_.release();
+        scratch_charge_.release();
+        host_charge_.release();
+    }
+    ~ChiDeviceClosures() {
+        end_call();
     }
     // output_limit caps the device words of the outputs a rank owns
     // (LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB). Returns false if they do not fit.
     bool begin(const std::vector<Key>& local,const Sites& sites,std::size_t output_limit) {
+        outputs_.clear();
+        outputs_.reserve(local.size());
+        shared_x_transport_=nullptr;
         std::size_t size=0;
         for (const auto& k:local) {
             Output out{&k,&sites.at(k[0]),&sites.at(k[1]),size};
-            if (!fits_words(output_limit,size,out.size())) return false;
+            if (!fits_words(output_limit,size,out.size())) {
+                outputs_.clear();
+                return false;
+            }
             outputs_.push_back(out);
             size+=out.size();
         }
+        if (size>output_.capacity() && output_.capacity()) output_.reset();
         output_.resize(size);
         output_charge_.set(ChiBuffer::DeviceOut,size*sizeof(T));
         if (size) {
@@ -970,17 +1341,18 @@ public:
                            const std::map<int,std::vector<int>>* producers=nullptr);
 #endif
     void finish(Native<T>& result) {
-        host_left_.resize(output_.size());
-        host_charge_.set(ChiBuffer::Output,host_left_.capacity()*sizeof(T));
-        if (!host_left_.empty()) {
+        const std::size_t n=output_.size();
+        host_download_.resize(n);
+        host_charge_.set(ChiBuffer::Output,n*sizeof(T));
+        if (n) {
             pending_=true;
-            gpu::download(host_left_.size(),output_.data(),host_left_.data(),queue_);
+            gpu::download(n,output_.data(),host_download_.data(),queue_);
             sync();
         }
         for (const auto& out:outputs_) {
             if (!out.present) continue;
             RI::Tensor<T> tile({std::size_t(out.a->aux),std::size_t(out.b->aux)});
-            std::copy_n(host_left_.data()+out.offset,out.size(),tile.ptr());
+            std::copy_n(host_download_.data()+out.offset,out.size(),tile.ptr());
             const auto& k=*out.key;
             result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(tile));
         }
