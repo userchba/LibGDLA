@@ -146,15 +146,14 @@ public:
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>&, Cell period) {
-        setup(comm, positions, period, false, false, 0);
+        setup(comm, positions, period, false, false);
     }
 
 private:
     // Only PeriodicCWCG can select the compact executor. All solvers share
     // typed fields, distribution, scratch planning and Matrix import/export.
     void setup(MPI_Comm comm, const std::map<int, Position>& positions,
-               Cell period, [[maybe_unused]] bool compact, [[maybe_unused]] bool paired,
-               std::size_t halo_words) {
+               Cell period, [[maybe_unused]] bool compact, [[maybe_unused]] bool paired) {
         using namespace periodic_detail;
         int rank, ranks;
         MPI_Comm_rank(comm, &rank);
@@ -165,14 +164,8 @@ private:
             for (const auto& b : *dims)
                 ok = ok && b.size() == positions.size();
         Verdict verdict(comm);
-        std::shared_ptr<typename Halo::Budget> budget;
         std::vector<int> spec, reference;
         verdict.run([&] {
-            if (ranks > 1 && halo_words) {
-                const auto share = halo_words / (ranks - 1);
-                const typename Halo::Credit link{share, share};
-                budget = std::make_shared<typename Halo::Budget>(ranks, link);
-            }
             for (const auto& [atom, pos] : positions) {
                 spec.push_back(atom);
                 for (const auto* dims : {&left_, &right_}) {
@@ -263,7 +256,9 @@ private:
         gw_stars_ = {};
         plan_stats_ = {};
         cache_gw_host_ = false;
-        cpu_halo_budget_ = std::move(budget);
+        cpu_halo_budget_.reset();
+        cpu_halo_words_ = 0;
+        cpu_halo_fields_.clear();
         gw_model_pair_ = paired;
         gw_host_plan_.reset();
         gw_weights_.reset();
@@ -683,11 +678,6 @@ private:
             input = std::make_shared<Input>();
             input->id = id;
             input->store = std::move(next_store);
-            // The C and W fields (including their named derivatives) live
-            // across G updates. A setter replaces their halo together with
-            // the Input, even if support and the execution plan still match.
-            if (cpu_halo_budget_ && (role == Link::a || role == Link::a0b0))
-                input->halo = std::make_unique<Halo>(cpu_halo_budget_);
             input->padded = padded;
             input->shape_fn = std::move(shape_fn);
 #if DDLA_HAS_GPU
@@ -878,6 +868,46 @@ private:
         require(comm_->value, ok, "Shared periodic Loop3 roles must have identical tensor rank and bases");
     }
 
+    // The caller has agreed on the budget and field selection collectively.
+    // A role and suffix select an input, including all its aliases. Preserve
+    // existing tiles when a new consumer adds fields at the same limit.
+    template<class Select>
+    void set_cpu_halos(std::size_t words, Select select) {
+        if (ranks_ == 1 || using_gpu()) return;
+        periodic_detail::Verdict verdict(comm_->value);
+        decltype(cpu_halo_fields_) keys;
+        std::shared_ptr<typename Halo::Budget> budget;
+        std::map<Input*, std::unique_ptr<Halo>> selected;
+        verdict.run([&] {
+            if (!words) return;
+            select([&](Link role, const std::string& name) { keys.emplace(role, name); });
+            if (keys.empty()) return;
+            if (cpu_halo_budget_ && words == cpu_halo_words_) {
+                budget = cpu_halo_budget_;
+            } else {
+                const auto share = words / (ranks_ - 1);
+                const typename Halo::Credit link{share, share};
+                budget = std::make_shared<typename Halo::Budget>(ranks_, link);
+            }
+            for (const auto& key : keys) {
+                auto it = fields_.find(key);
+                if (it == fields_.end()) continue;
+                auto* input = it->second.get();
+                auto [slot, fresh] = selected.try_emplace(input);
+                if (fresh && (!input->halo || budget != cpu_halo_budget_))
+                    slot->second = std::make_unique<Halo>(budget);
+            }
+        });
+        verdict.agree();
+        for (auto& [key, input] : fields_)
+            if (!selected.count(input.get())) input->halo.reset();
+        for (auto& [input, halo] : selected)
+            if (halo) input->halo = std::move(halo);
+        cpu_halo_budget_ = std::move(budget);
+        cpu_halo_words_ = words;
+        cpu_halo_fields_.swap(keys);
+    }
+
     // Prepare map nodes off to the side so a failed allocation on one rank
     // leaves the previous input and its cached device halo valid everywhere.
     void commit_fields(std::initializer_list<Link> roles, const std::string& name,
@@ -885,7 +915,11 @@ private:
         periodic_detail::Verdict verdict(comm_->value);
         decltype(fields_) staged;
         verdict.run([&] {
-            for (Link r : roles) staged.try_emplace(RoleKey{r, name}, shared);
+            for (Link r : roles) {
+                if (!shared->halo && cpu_halo_fields_.count(RoleKeyView{r, name}))
+                    shared->halo = std::make_unique<Halo>(cpu_halo_budget_);
+                staged.try_emplace(RoleKey{r, name}, shared);
+            }
         });
         verdict.agree();
         for (Link r : roles) erase_field(RoleKeyView{r, name});
@@ -1894,6 +1928,11 @@ private:
             if (cpu_halo_budget_) {
                 int resident = 0;
                 for (int i = 0; i < nop; ++i) {
+                    // A paired varying slot has two values per key. Likewise,
+                    // two slots must never post receives into the same tile.
+                    if (partner && i == varying) op_shapes[i].halo = nullptr;
+                    for (int j = 0; j < i; ++j)
+                        if (op_shapes[i].halo == op_shapes[j].halo) op_shapes[i].halo = nullptr;
                     const auto* halo = op_shapes[i].halo;
                     if (halo && halo->size() + ops[i]->local.size() == ops[i]->owner.size())
                         resident |= 1 << i;
@@ -2026,7 +2065,7 @@ private:
                 op_shapes[1] = spec.m_in->operand();
                 if (spec.stage == Stage::Pair11) {
                     ops[2] = &spec.g_in->store;
-                    op_shapes[2] = {&spec.g_in->shape_fn, false};
+                    op_shapes[2] = spec.g_in->operand();
                 }
                 const OpShape out_sf{&spec.shape_fn, false};
                 const Local* other_g = partner ? &partner->store.local : nullptr;
@@ -2849,6 +2888,8 @@ private:
     bool retain_screened_ = false;
     bool cache_gw_host_ = false, gw_model_pair_ = false;
     std::shared_ptr<typename Halo::Budget> cpu_halo_budget_;
+    std::size_t cpu_halo_words_ = 0;
+    std::set<RoleKey, RoleKeyLess> cpu_halo_fields_;
     std::size_t gw_cache_words_ = 0;
     std::optional<periodic_detail::GwCostWeights> gw_weights_;
     std::optional<periodic_detail::GwCost> gw_cost_;

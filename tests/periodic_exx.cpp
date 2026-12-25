@@ -247,7 +247,7 @@ void check_cpu_halos(int rank, int ranks) {
             for (const auto& axis : s.force) for (const auto& [i, v] : axis) values.push_back(v);
             return panel_sends;
         };
-        std::array<int, 9> sends{};
+        std::array<int, 11> sends{};
         setup();
         sends[0] = apply(1.);
         sends[1] = apply(-.5);
@@ -258,6 +258,15 @@ void check_cpu_halos(int rank, int ranks) {
         s.set_Ds(input(G, 5, 1.));
         s.set_dCs(gradient(C, 7, 1.));
         s.set_dVs(gradient(W, 10, 1.));
+        force();
+        sends[9] = force();
+        // An LR consumer joins an already prepared KS geometry.
+        auto policy = s.cpu_cache();
+        if (!policy.C || !policy.V || policy.dC || policy.dV || policy.dCR || policy.dVR)
+            throw std::runtime_error("Unexpected CPU EXX cache defaults");
+        policy.dC = policy.dV = true;
+        s.set_cpu_cache(policy);
+        sends[10] = apply(1.);
         sends[4] = force();
         sends[5] = force();
         s.set_dCs(gradient(C, 7, -.5));
@@ -279,12 +288,85 @@ void check_cpu_halos(int rank, int ranks) {
         for (int i = 4; i < 8; ++i) std::cout << ' ' << on[i];
         std::cout << " reset " << on[8] << std::endl;
     }
-    if (ref != got || on[8] != on[0]) throw std::runtime_error("EXX halo lifetime or value mismatch");
+    if (ref != got || on[8] != on[0] || on[10] != on[1] || on[9] <= on[5])
+        throw std::runtime_error("EXX halo lifetime or value mismatch");
     for (int i : {0, 4}) {
         if (off[i] != off[i+1] || on[i] > off[i] || on[i+1] >= on[i+2] || on[i+1] >= on[i+3] ||
             on[i+2] >= on[i] || on[i+3] >= on[i] || on[i+2] + on[i+3] > on[i] + on[i+1])
             throw std::runtime_error("EXX halo did not reuse both fields independently");
     }
+}
+
+// Exercise policy changes without reinstalling or redistributing the inputs.
+void check_cpu_policy(int rank, int ranks) {
+    if (ranks < 2) return;
+    Setting limit("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    limit.set("0");
+    PeriodicEXX<> s(ao, aux);
+    PeriodicEXX<>::CpuCache policy;
+    policy.mib = 4; // The explicit setting takes precedence.
+    s.set_cpu_cache(policy);
+    s.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+    s.set_Cs(field<double>(C, 2, rank, ranks));
+    s.set_Vs(field<double>(W, 4, rank, ranks));
+    const auto d = field<double>(G, 5, rank, ranks);
+    s.set_Ds(d);
+    PeriodicEXX<>::Strain dc, dv;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        dc[i][j] = field<double>(C, 14+3*i+j, rank, ranks);
+        dv[i][j] = field<double>(W, 25+3*i+j, rank, ranks);
+    }
+    s.set_dCRs(dc);
+    s.set_dVRs(dv);
+    auto traffic = [&](bool strain) {
+        s.set_cpu_cache(policy);
+        panel_sends = 0;
+        if (strain) s.cal_stress();
+        else s.apply(d);
+        int n = panel_sends;
+        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return n;
+    };
+    const int cold = traffic(false);
+    const int hot = traffic(false);
+    policy.C = false;
+    const int only_v = traffic(false);
+    policy.C = true;
+    policy.V = false;
+    traffic(false);
+    const int only_c = traffic(false);
+    if (!(hot < only_v && hot < only_c && hot < cold))
+        throw std::runtime_error("Individual EXX input selection ignored");
+    policy.V = true;
+    traffic(true);
+    const int neither = traffic(true);
+    const auto expected = s.stress;
+    policy.dCR = true;
+    traffic(true);
+    const int only_dc = traffic(true);
+    policy.dVR = true;
+    traffic(true);
+    const int both = traffic(true);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+        if (s.stress(i,j) != expected(i,j)) throw std::runtime_error("Stress changed with CPU cache policy");
+    for (int invalid : {-1, 4}) {
+        auto bad = policy;
+        bad.mib = invalid;
+        bad.dCR = rank != 0;
+        bool rejected = false;
+        try { s.set_cpu_cache(bad); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Invalid CPU EXX cache update accepted");
+    }
+    if (traffic(true) != both) throw std::runtime_error("Failed policy change discarded warm tiles");
+    policy.dCR = false;
+    const int only_dv = traffic(true);
+    policy.mib = 0;
+    const int off = traffic(true);
+    if (!(both < only_dc && both < only_dv && only_dc < neither && only_dv < neither && neither < off))
+        throw std::runtime_error("Stress derivative selection or CPU cache resize ignored");
+    if (!rank) std::cout << "EXX stress sends (off/CV/+dCR/+dVR/+both) "
+                         << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
 }
 
 // Seven translations fit a single 32-term panel on two or more ranks.
@@ -482,6 +564,7 @@ int main(int argc, char** argv) {
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
             check_cpu_halos(rank, ranks);
+            check_cpu_policy(rank, ranks);
             check_cpu_closures<double>(rank, ranks);
             check_cpu_closures<std::complex<double>>(rank, ranks);
         }
