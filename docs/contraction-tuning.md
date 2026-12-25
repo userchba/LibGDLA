@@ -802,22 +802,28 @@ to other nodes. The split adds no device events or barriers. On MnF2 with
 8 DCUs, one paired call kept its wall time within 0.2% and its outputs
 bitwise identical (Slurm 23909337).
 
-Compact GPU GW also balances the atom grid by estimated work. The grid
+Paired compact GPU GW also balances the atom grid by estimated work. The grid
 gives each column of a row group whole right atoms of equal bytes. With
 atoms of unequal size one column can then hold one large atom and another
 two small ones, which have twice the keys and terms. Each term also has a
 fixed cost beyond its FLOPs, so the second column takes longer. After the
 grid placement, the planner estimates each key of X, H and Sigma as the
-`gw_cost` FLOPs of its terms plus `GDLA_GW_TERM_FLOP` (default 1.2e7) per
+`gw_cost` FLOPs of its terms plus `GDLA_GW_TERM_FLOP` (default 1.2e7, set
+when LibGDLA is compiled) per
 term. It then moves an evenly spread part of one right atom's keys from the
 costliest rank to the cheapest rank with the same left atoms, until every
 rank is within 2% of the mean. A receiver gains at most one right atom and
 no new left row. The executor cuts slices by translation and agrees after
 each stage, so the moved keys are spread over all translations.
-Row layouts, calibrated GW weights and accumulating calls keep the plain grid.
+Row layouts, calibrated GW weights, accumulating calls and single-density
+calls keep the plain grid; the gain was only measured for pairs. The code is
+compiled into LibGDLA (`src/periodic_gw_balance.cpp`). As a header template it
+changed GCC's inlining in the ABACUS build and slowed the NiO HSE exchange,
+which never calls it, by about 1% (Slurm 23995885, 23996837).
 On MnF2 (6x6x9 k, 8 DCUs, one paired call) the even placement took 57.5 s
 instead of 59.4 s, Sigma differed by at most 1.6e-12, and the largest device
-peak rose from 8.5 to 8.9 GiB (Slurm 23909983).
+peak rose from 8.5 to 8.9 GiB (Slurm 23909983; 59.7 to 57.7 s again in
+23997130 and 23997131).
 
 #### Automatic compact GW placement
 

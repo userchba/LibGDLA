@@ -1540,9 +1540,10 @@ private:
                 policy = gw_cost_->placement;
             }
 #if DDLA_HAS_GPU
-            // Compact GPU GW: even out the work of the atom-grid columns.
-            if (cwcg && compact_gw_ && policy == Placement::AtomGrid && !gw_weights_ && !sectors.active() && !accumulate_into_result)
-                balance_gw_placement<T>(ranks_, left_[1], left_[0], period_, partner != nullptr,
+            // Paired compact GPU GW: even out the work of the atom-grid columns.
+            // The gain was only measured for pairs, so a single density keeps the grid.
+            if (cwcg && partner && compact_gw_ && policy == Placement::AtomGrid && !gw_weights_ && !accumulate_into_result)
+                balance_gw_placement<T>(ranks_, left_[1], left_[0], period_,
                     first.a->store.owner, first.w->store.owner, first.g->store.owner, interms, out_owner);
 #endif
             // set_symmetry invalidates this plan. Cache the pruned directories
