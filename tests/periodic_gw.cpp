@@ -525,13 +525,13 @@ void check_stage_cache(int rank,int ranks) {
 // short panels, several bounded exchanges and one exchange per stage to an
 // explicit panel width.
 template<class T>
-void check_single_density_panels(int rank,int ranks,bool real_c) {
+void check_staged_panels(int rank,int ranks,bool real_c,bool paired) {
     constexpr const char* var="LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB";
     const bool had=std::getenv(var)!=nullptr;
     const std::string previous=had ? std::getenv(var) : "";
     // Large enough to exceed 1 MiB of remote blocks per rank on two ranks.
     const Cell period{12,6,1};
-    auto run=[&](bool automatic,const char* setting,int& sends) {
+    auto run=[&](bool automatic,const char* setting,int& sends,int& agreements) {
         setenv(var,setting,1);
         auto gw=automatic ? PeriodicGW<T>(ao,aux) : PeriodicGW<T>(ao,aux,32);
         gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
@@ -539,24 +539,39 @@ void check_single_density_panels(int rank,int ranks,bool real_c) {
         if (real_c) for (auto& [a,row]:c) for (auto& [br,t]:row) for (auto& z:*t.data) z=std::real(z);
         gw.set_Cs(c,0.);
         gw.set_Ws(fixture<T>(1,rank,ranks,period,true),0.);
-        gw.set_Gs(fixture<T>(2,rank,ranks,period,true),0.);
+        auto g=fixture<T>(2,rank,ranks,period,true);
+        gw.set_Gs(g,0.);
+        std::array<Input<T>,2> result;
+        if (paired) {
+            for (auto& [a,row]:g) for (auto& [br,t]:row) for (auto& z:*t.data) z*=T(-.5);
+            gw.set_Gs(g,0.,"m");
+        }
         panel_sends=0;
-        gw.cal_Sigmas();
+        panel_agreements=0;
+        if (!paired) {
+            gw.cal_Sigmas();
+            result[0]=std::move(gw.Sigmas);
+        } else if (!gw.try_cal_Sigmas_pair("","",{"","m"},result))
+            throw std::runtime_error("CPU pair declined");
         sends=*panel_sends;
+        agreements=*panel_agreements;
         panel_sends.reset();
+        panel_agreements.reset();
         MPI_Allreduce(MPI_IN_PLACE,&sends,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
-        return std::move(gw.Sigmas);
+        return result;
     };
-    int explicit_sends;
-    std::array<int,3> sends;
-    const auto reference=run(false,"0",explicit_sends);
+    int explicit_sends,explicit_agreements;
+    std::array<int,3> sends,agreements;
+    const auto reference=run(false,"0",explicit_sends,explicit_agreements);
     double error=0;
     int bad=0;
     const std::array<const char*,3> budgets{"0","1","64"};
     for (int i=0;i<3;++i) {
-        const auto result=run(true,budgets[i],sends[i]);
-        if (result.size()!=reference.size()) bad=1;
-        for (const auto& [a,row]:reference) {
+        const auto results=run(true,budgets[i],sends[i],agreements[i]);
+        for (int sign=0;sign<2;++sign) {
+        const auto& result=results[sign];
+        if (result.size()!=reference[sign].size()) bad=1;
+        for (const auto& [a,row]:reference[sign]) {
             if (!result.count(a) || result.at(a).size()!=row.size()) { bad=1; continue; }
             for (const auto& [br,t]:row) {
                 if (!result.at(a).count(br)) { bad=1; continue; }
@@ -568,16 +583,19 @@ void check_single_density_panels(int rank,int ranks,bool real_c) {
                 }
             }
         }
+        }
     }
     if (had) setenv(var,previous.c_str(),1);
     else unsetenv(var);
+    // Wide panels agree once per exchange, short panels once per panel.
+    if (ranks>1 && (agreements[1]>=agreements[0] || agreements[2]>agreements[1])) bad=1;
     if (ranks>1 ? sends[0]!=explicit_sends || sends[1]>=sends[0] || sends[2]>=sends[1] || sends[2]<=0
                 : sends[2]!=0) bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
-    if (!rank) std::cout<<"CPU single density scalar_bytes="<<sizeof(T)<<" real_c="<<real_c<<" sends "<<sends[0]
+    if (!rank) std::cout<<"CPU staged panels paired="<<paired<<" scalar_bytes="<<sizeof(T)<<" real_c="<<real_c<<" sends "<<sends[0]
                         <<" -> "<<sends[1]<<" -> "<<sends[2]<<" max_abs="<<error<<" bad="<<bad<<std::endl;
-    if (bad || !(error<=1.e-11)) throw std::runtime_error("Incorrect CPU panels for a single density");
+    if (bad || !(error<=1.e-11)) throw std::runtime_error("Incorrect staged CPU panels");
 }
 
 // One term per panel forces many exchanges when the cache is disabled.
@@ -747,6 +765,50 @@ void schedule_invariance(int rank,int ranks,Cell period) {
     if (!rank) std::cout<<"schedule ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
                         <<sizeof(T)<<" threads="<<team<<" runs="<<runs<<" schedule_ok="<<!bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,6);
+}
+
+// Every exchange must respect the budget on both ranks and keep all terms.
+void exchange_plan() {
+    using namespace periodic_detail;
+    const Cell period{8,2,1};
+    Directory all;
+    for (int a:{0,1}) for (int b:{0,1}) for (int x=0;x<8;++x) for (int y=0;y<2;++y)
+        all.emplace(key(a,b,displacement({x,y,0},{},{},period)),(x+y)%2);
+    std::vector<std::vector<Term>> walk(2);
+    visit_loop3(Loop3Stage::Close22,all,all,all,all,all,{},period,
+                [&](const Term& t) { walk[all.at(t.out)].push_back(t); });
+    auto owner=[&](int,const Key& k) { return all.at(k); };
+    const std::array<std::size_t,3> words{4,3,1}; // X (both signs), W, C
+    auto cost=[&](int i,const Key&) { return std::make_pair(words[i],std::size_t(i==0 ? 2 : 1)); };
+    std::size_t last=0;
+    for (std::size_t budget:{1000,130,60,1}) {
+        auto streams=walk;
+        const auto rounds=plan_exchanges(Loop3Stage::Close22,streams,64,budget,owner,cost);
+        if (budget==1 ? rounds!=0 : rounds<=last) throw std::runtime_error("Wrong number of CPU exchanges");
+        last=rounds;
+        for (int r:{0,1}) {
+            if (rounds<2 && streams[r].front().input!=walk[r].front().input)
+                throw std::runtime_error("CPU exchange plan changed the walk");
+            auto sorted=[](const std::vector<Term>& s) {
+                std::multiset<std::array<Key,3>> terms;
+                for (const auto& t:s) terms.insert(t.input);
+                return terms;
+            };
+            if (sorted(streams[r])!=sorted(walk[r])) throw std::runtime_error("CPU exchange plan lost terms");
+            if (!rounds) continue;
+            EvenSplit split(streams[r].size(),rounds);
+            for (std::size_t b=0,pos=0;b<rounds;++b) {
+                std::set<std::pair<int,Key>> seen;
+                std::size_t received=0;
+                for (const auto end=split.advance();pos<end;++pos)
+                    for (int i=0;i<3;++i) {
+                        const auto& k=streams[r][pos].input[i];
+                        if (all.at(k)!=r && seen.insert({i,k}).second) received+=words[i];
+                    }
+                if (received>budget) throw std::runtime_error("CPU exchange exceeds its budget");
+            }
+        }
+    }
 }
 
 // EvenSplit must reproduce floor(n*(b+1)/parts) even where n*(b+1) or the
@@ -1902,11 +1964,13 @@ void check_wx_panels() {
     auto get=[&](int slot,const Key&) -> const auto& { return slot ? w : x; };
     std::vector<Term> terms(6);
     for (int i=0;i<6;++i) terms[i].input[1][0]=i/2;
-    if (wx_panel_end<double>(Stage::Close21,terms,0,6,get)!=4 ||
-        wx_panel_end<double>(Stage::Close21,terms,1,6,get)!=4 ||
-        wx_panel_end<double>(Stage::Close21,terms,4,6,get)!=6 ||
-        wx_panel_end<double>(Stage::Close12,terms,0,6,get)!=2 ||
-        wx_panel_end<double>(Stage::Close12,terms,3,6,get)!=4)
+    if (wx_panel_end<double>(Stage::Close21,terms,0,6,2,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,1,6,2,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,4,6,2,get)!=6 ||
+        wx_panel_end<double>(Stage::Close12,terms,0,6,2,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,2,get)!=4 ||
+        // One density packs half as much, so all three W fit.
+        wx_panel_end<double>(Stage::Close21,terms,0,6,1,get)!=6)
         throw std::runtime_error("Incorrect paired W*X panel boundary");
 }
 
@@ -2079,7 +2143,7 @@ int main(int argc,char** argv) {
                 setenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB",budget,1);
                 verify<double>(rank,ranks,{2,3,1},false,5,{1,2});
                 verify<double>(rank,ranks,{2,3,1},false,2,{periodic_detail::close22_walk_order,periodic_detail::close22_walk_order});
-                verify<double>(rank,ranks,{2,3,1},false,11,{4,4});
+                verify<double>(rank,ranks,{2,3,1},false,11,{2,2});
             }
             MPI_Finalize();
             return 0;
@@ -2094,7 +2158,7 @@ int main(int argc,char** argv) {
         check_wx_panels();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);
-        if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
+        if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); exchange_plan(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         verify<double>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
@@ -2104,9 +2168,13 @@ int main(int argc,char** argv) {
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             check_stage_cache(rank,ranks);
-            check_single_density_panels<double>(rank,ranks,true);
-            check_single_density_panels<std::complex<double>>(rank,ranks,false);
-            check_single_density_panels<std::complex<double>>(rank,ranks,true);
+            const char* pairing=std::getenv("LIBGDLA_PERIODIC_GW_PAIR");
+            for (bool paired:{false,true}) {
+                if (paired && pairing && std::string_view(pairing)=="0") continue;
+                check_staged_panels<double>(rank,ranks,true,paired);
+                check_staged_panels<std::complex<double>>(rank,ranks,false,paired);
+                check_staged_panels<std::complex<double>>(rank,ranks,true,paired);
+            }
             check_single_density_hermitian<double>(rank,ranks,false);
             check_single_density_hermitian<double>(rank,ranks,true);
             check_single_density_hermitian<std::complex<double>>(rank,ranks,false);
