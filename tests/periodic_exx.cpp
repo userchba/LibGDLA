@@ -179,7 +179,11 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
 // On-site C = identity and V(R) = 1 give K[D](R) = 4 D(R). A reflection
 // reverses the off-diagonal elements. The unrelated SCF density need not
 // have this symmetry, even when it has exactly the same support.
+// Compact GPU EXX restores X only from 16 blocks and a density without holes.
 void response_stars(int rank, int ranks, bool gpu) {
+    const Cell period{16, 1, 1};
+    std::set<Cell> cells;
+    for (int r = -8; r < 8; ++r) cells.insert({r, 0, 0});
     PeriodicEXX<> solver({{0, 2}}, {{0, 1}});
     solver.use_gpu(gpu);
     solver.set_parallel(MPI_COMM_WORLD, {{0, {}}}, lattice, period);
@@ -188,10 +192,12 @@ void response_stars(int rank, int ranks, bool gpu) {
         RI::Tensor<double> identity({1, 2, 2});
         identity.ptr()[0] = identity.ptr()[3] = 1;
         c[0][{0, {}}] = identity;
-        for (int r : {-1, 1}) {
-            const auto jr = std::make_pair(0, Cell{r, 0, 0});
+        for (const auto& cell : cells) {
+            const int r = cell[0];
+            const auto jr = std::make_pair(0, cell);
             RI::Tensor<double> w({1, 1}), d({2, 2}), other({2, 2});
             w.ptr()[0] = 1;
+            d(0, 0) = other(0, 0) = 1;
             d(0, 1) = r;
             other(0, 1) = 2 + r;
             v[0][jr] = w;
@@ -207,21 +213,21 @@ void response_stars(int rank, int ranks, bool gpu) {
     if (!missing_v || solver.local_input_bytes() != bytes)
         throw std::runtime_error("failed response retained trial density");
     solver.set_Vs(v);
-    solver.set_symmetry(true, {{{0, 0}, {{-1, 0, 0}, {1, 0, 0}}}});
+    solver.set_symmetry(true, {{{0, 0}, cells}});
     PeriodicEXX<>::XStars stars;
     const auto a = stars.add_axis(1, [](int, int) { return 1.; });
     const auto b = stars.add_axis(2, [](int i, int j) { return i != j ? 0. : (i ? -1. : 1.); });
-    stars.add_image({0, 0, 1, 0, 0}, {0, 0, -1, 0, 0}, a, b, b, false);
+    for (int r = 1; r < 8; ++r) stars.add_image({0, 0, r, 0, 0}, {0, 0, -r, 0, 0}, a, b, b, false);
     solver.set_x_stars(std::move(stars));
     auto check = [&](const Native<double>& out, int shift) {
         int blocks = 0;
         for (const auto& [i, row] : out) for (const auto& [jr, t] : row) {
             ++blocks;
-            if (t(0, 1) != 4 * (shift + jr.second[0]) || t(0, 0) || t(1, 0) || t(1, 1))
+            if (t(0, 1) != 4 * (shift + jr.second[0]) || t(0, 0) != 4 || t(1, 0) || t(1, 1))
                 throw std::runtime_error("wrong EXX image");
         }
         MPI_Allreduce(MPI_IN_PLACE, &blocks, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if (blocks != 2) throw std::runtime_error("missing EXX image");
+        if (blocks != int(cells.size())) throw std::runtime_error("missing EXX image");
     };
     check(solver.apply(trial), 0);
     if (ranks == 1 && (!gpu || solver.uses_compact_gpu()) && !solver.restored_x_blocks())
