@@ -646,19 +646,40 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         std::map<Key,Tile> folded;
         std::map<Key,const Tile*> source;
         verdict.run([&] {
-            keys.clear();
-            for (const auto& [k,parts]:aliases) {
+            std::vector<std::pair<const Key*,const std::vector<const Tile*>*>> entries;
+            entries.reserve(aliases.size());
+            for (const auto& entry : aliases) entries.emplace_back(&entry.first,&entry.second);
+            std::vector<Tile> folded_vec(entries.size());
+            std::vector<const Tile*> src_vec(entries.size(),nullptr);
+            std::vector<char> kept_flag(entries.size(),0);
+            parallel_tiles(entries.size(),[&](std::size_t i) {
+                const auto& k=*entries[i].first;
+                const auto& parts=*entries[i].second;
                 const Tile* t=parts.front();
                 if (parts.size()>1) {
-                    auto& sum=folded.try_emplace(k,shape_fn(k)).first->second;
+                    Tile sum(shape_fn(k));
                     for (auto p:parts) sum+=*p;
-                    t=&sum;
+                    folded_vec[i]=std::move(sum);
+                    t=&folded_vec[i];
                 }
                 // LibRI's infinity norm is max(0, abs(t_i)...).
                 if (threshold<0 || std::any_of(std::begin(*t->data),std::end(*t->data),
                         [threshold](const T& x){return std::abs(x)>threshold;})) {
-                    keys.push_back(k);
-                    source.emplace(k,t);
+                    kept_flag[i]=1;
+                    src_vec[i]=t;
+                }
+            });
+            keys.clear();
+            keys.reserve(entries.size());
+            for (std::size_t i=0;i<entries.size();++i) {
+                if (!kept_flag[i]) continue;
+                const auto& k=*entries[i].first;
+                keys.push_back(k);
+                if (entries[i].second->size()>1) {
+                    auto it=folded.emplace_hint(folded.end(),k,std::move(folded_vec[i]));
+                    source.emplace_hint(source.end(),k,&it->second);
+                } else {
+                    source.emplace_hint(source.end(),k,src_vec[i]);
                 }
             }
         });
@@ -670,7 +691,9 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         verdict.agree();
         Store<T> result;
         struct Transfer { const T* src; T* dst; int n,peer; };
+        struct SelfCopy { const T* src; T* dst; int n; };
         std::vector<Transfer> moves;
+        std::vector<SelfCopy> self_copies;
         std::vector<MPI_Request> requests;
         verdict.run([&] {
             result.owner=place(retained,ranks,weight);
@@ -681,9 +704,12 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
                 const int n=count(shape);
                 auto* dst=to==rank ? result.local.try_emplace(k,shape).first->second.ptr() : nullptr;
                 const auto* src=from==rank ? source.at(k)->ptr() : nullptr;
-                if (from==to) std::copy_n(src,n,dst);
+                if (from==to) self_copies.push_back({src,dst,n});
                 else moves.push_back({src,dst,n,to==rank ? from : to});
             }
+            parallel_tiles(self_copies.size(),[&](std::size_t i) {
+                std::copy_n(self_copies[i].src,self_copies[i].n,self_copies[i].dst);
+            });
             requests.resize(moves.size());
         });
         verdict.agree();
@@ -842,6 +868,9 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
             }
         } else result.owner = place(retained,ranks,weight);
         send_bufs.clear(); recv_bufs.clear();
+        struct SendPack { Tile tile; int to; std::size_t off; int n; };
+        std::vector<SendPack> send_packs;
+        std::map<int,std::size_t> send_sizes;
         for (const auto& [k,to] : result.owner) {
             int from = first.at(k);
             if (rank!=from && rank!=to) continue;
@@ -850,14 +879,20 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
             } else if (rank==from) {
                 auto node = combined.extract(k);
                 const int n = count(node.mapped().shape);
-                auto& buf = send_bufs[to];
-                const auto off = buf.size();
-                buf.resize(off+static_cast<std::size_t>(n));
-                std::copy_n(node.mapped().ptr(),n,buf.data()+off);
+                auto& off = send_sizes[to];
+                send_packs.push_back({std::move(node.mapped()),to,off,n});
+                off += static_cast<std::size_t>(n);
             } else {
                 recv_items[from].emplace_back(k,count(shape_fn(k)));
             }
         }
+        for (const auto& [peer,tot] : send_sizes) send_bufs[peer].resize(tot);
+        std::vector<T*> send_dsts(send_packs.size());
+        for (std::size_t i=0; i<send_packs.size(); ++i)
+            send_dsts[i] = send_bufs.at(send_packs[i].to).data()+send_packs[i].off;
+        parallel_tiles(send_packs.size(),[&](std::size_t i) {
+            std::copy_n(send_packs[i].tile.ptr(),send_packs[i].n,send_dsts[i]);
+        });
         for (const auto& [peer,items] : recv_items) {
             std::size_t tot=0;
             for (const auto& [k,n] : items) tot+=static_cast<std::size_t>(n);
@@ -866,16 +901,20 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     });
     post_coalesced(send_bufs,recv_bufs,1);
     verdict.run([&] {
+        struct UnpackCopy { const T* src; T* dst; int n; };
+        std::vector<UnpackCopy> copies;
         for (const auto& [peer,items] : recv_items) {
             const auto& buf = recv_bufs.at(peer);
             std::size_t off=0;
             for (const auto& [k,n] : items) {
-                Tile tile(shape_fn(k));
-                std::copy_n(buf.data()+off,n,tile.ptr());
-                result.local.emplace(k,std::move(tile));
+                auto [it,fresh] = result.local.emplace(k,Tile(shape_fn(k)));
+                copies.push_back({buf.data()+off,it->second.ptr(),n});
                 off += static_cast<std::size_t>(n);
             }
         }
+        parallel_tiles(copies.size(),[&](std::size_t i) {
+            std::copy_n(copies[i].src,copies[i].n,copies[i].dst);
+        });
     });
     verdict.agree();
     return result;

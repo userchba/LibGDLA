@@ -235,24 +235,26 @@ class PeriodicLoop3Device {
 
     std::shared_ptr<gpu::Context> context_;
     gpu::Queue queue_;
-    std::array<PanelSlot, 2> slots_;
+    std::array<std::unique_ptr<PanelSlot>, 2> slots_;
     std::size_t slot_idx_ = 0;
     ddla::vector<T> ones_;
     PinnedHostBuffer<T> ones_host_;
+    PinnedHostBuffer<T> upload_stage_;
     ddla::vector<ChiCopy> layout_copy_buf_;
     std::unordered_map<Key, std::size_t, KeyHash> wx_offsets_;
 
     PanelSlot& acquire_slot() {
         auto& slot = slots_[slot_idx_];
         slot_idx_ ^= 1;
-        slot.wait();
-        return slot;
+        if (!slot) slot = std::make_unique<PanelSlot>(queue_);
+        slot->wait();
+        return *slot;
     }
 
     void ensure_ones(std::size_t longest) {
         if (ones_.size() >= longest) return;
         // Wait for all in-flight slots before reallocating shared ones_ device buffer.
-        for (auto& s : slots_) s.wait();
+        for (auto& s : slots_) if (s) s->wait();
         ones_host_.assign(longest, T(1));
         ones_.resize(longest);
         gpu::upload(longest, ones_host_.data(), ones_.data(), queue_);
@@ -386,17 +388,16 @@ public:
 
     explicit PeriodicLoop3Device(std::shared_ptr<gpu::Context> context)
         : context_(std::move(context)), queue_(context_->queue()),
-          slots_{PanelSlot(queue_), PanelSlot(queue_)},
-          ones_(queue_), ones_host_(queue_), layout_copy_buf_(queue_) {}
+          ones_(queue_), ones_host_(queue_), upload_stage_(queue_), layout_copy_buf_(queue_) {}
 
     void sync() {
-        for (auto& s : slots_) s.wait();
+        for (auto& s : slots_) if (s) s->wait();
         slot_idx_ = 0;
         gpu::sync(queue_);
     }
 
     void sync_nothrow() noexcept {
-        for (auto& s : slots_) s.wait_nothrow();
+        for (auto& s : slots_) if (s) s->wait_nothrow();
         slot_idx_ = 0;
         try { gpu::sync(queue_); } catch (...) {}
     }
@@ -404,6 +405,48 @@ public:
     void upload(const std::vector<T>& host, ddla::vector<T>& device) {
         device.resize(host.size());
         if (!host.empty()) gpu::upload(host.size(), host.data(), device.data(), queue_);
+    }
+
+    // Upload a local tile map into arena->values in bounded 64 MiB pinned chunks,
+    // avoiding a full zero-initialized pageable host mirror and enabling async DMA.
+    void upload_arena(Loop3Arena<T>& arena, const std::map<Key, RI::Tensor<T>>& local) {
+        if (arena.length > arena.values.capacity() && arena.values.capacity())
+            arena.values.reset();
+        arena.values.resize(arena.length);
+        if (!arena.length) return;
+        struct Item { const T* src; std::size_t offset; int size; };
+        std::vector<Item> items;
+        items.reserve(arena.blocks.size());
+        std::size_t largest = 0;
+        for (const auto& [k, b] : arena.blocks) {
+            items.push_back({local.at(k).ptr(), b.offset, b.size});
+            largest = std::max(largest, std::size_t(b.size));
+        }
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+            return a.offset < b.offset;
+        });
+        const std::size_t chunk_cap = std::min(arena.length,
+            std::max<std::size_t>((64u << 20) / sizeof(T), largest));
+        upload_stage_.resize(chunk_cap);
+        for (std::size_t pos = 0; pos < items.size();) {
+            const std::size_t base_off = items[pos].offset;
+            std::size_t end = pos;
+            std::size_t words = 0;
+            while (end < items.size() &&
+                   (end == pos || (items[end].offset == base_off + words &&
+                                   words + std::size_t(items[end].size) <= chunk_cap))) {
+                words += std::size_t(items[end].size);
+                ++end;
+            }
+            const std::size_t count_items = end - pos;
+            parallel_tiles(count_items, [&](std::size_t i) {
+                const auto& it = items[pos + i];
+                std::copy_n(it.src, it.size, upload_stage_.data() + (it.offset - base_off));
+            });
+            gpu::upload(words, upload_stage_.data(), arena.values.data() + base_off, queue_);
+            gpu::sync(queue_);
+            pos = end;
+        }
     }
 
     // Fast path for pre-grouped FlatPanel (zero per-panel std::map allocation).
@@ -520,8 +563,8 @@ public:
         : queue_(q), comm_(comm), rank_(rank), ranks_(ranks) {}
 
     PeriodicCCL* ccl() const noexcept { return ccl_.get(); }
-    void initialize() {
-        if (ddla::ddlaGetCommunication(queue_) == ddla::DdlaCommunication::CCL)
+    void initialize(bool force_ccl = false) {
+        if (force_ccl || ddla::ddlaGetCommunication(queue_) == ddla::DdlaCommunication::CCL)
             ccl_.reset(create_periodic_ccl(comm_));
     }
 

@@ -36,60 +36,6 @@ bool chi_whole_atom_batches(const std::vector<ChiHalfPanel<T>>& panels,
     return groups==producers.size();
 }
 
-class ChiCopyBatch {
-    gpu::Queue queue_;
-    std::vector<ChiCopy> host_;
-    ddla::vector<ChiCopy> device_;
-    std::size_t largest_=0;
-public:
-    explicit ChiCopyBatch(gpu::Queue queue) : queue_(queue),device_(queue) {}
-    void clear() { host_.clear(); largest_=0; }
-    std::size_t size() const { return host_.size(); }
-    void discard_from(std::size_t start) { host_.resize(start); }
-    void add(ChiCopy copy) {
-        largest_=std::max(largest_,std::size_t(copy.extent[0])*copy.extent[1]*copy.extent[2]);
-        host_.push_back(copy);
-    }
-    void launch(int scalar_bytes) {
-        device_.resize(host_.size());
-        gpu::upload(host_.size(),host_.data(),device_.data(),queue_);
-        copy_chi_tiles(ddla::ddlaGetStream(queue_),device_.data(),host_.size(),largest_,scalar_bytes);
-    }
-};
-
-template<class T>
-class ChiResidentField {
-    ddla::vector<T> data_;
-    ChiCharge charge_;
-public:
-    struct Layout {
-        std::map<Key,std::size_t> offsets;
-        std::size_t words=0;
-
-        bool append(const std::vector<ChiHalfPanel<T>>& panels,std::size_t budget) {
-            for (const auto& panel:panels) {
-                const auto rows=count({std::size_t(panel.site->aux),std::size_t(panel.site->ao)});
-                for (const auto& col:panel.columns) {
-                    const auto size=std::size_t(rows)*col.width;
-                    if (!fits_words(budget,words,size)) return false;
-                    offsets.emplace(col.key,words);
-                    words+=size;
-                }
-            }
-            return true;
-        }
-    };
-
-    ChiResidentField(gpu::Queue queue,ChiBuffer kind) : data_(queue),charge_(kind,0) {}
-    void allocate(std::size_t words) { data_.resize(words); charge_.set(words*sizeof(T)); }
-    T* data() { return data_.data(); }
-    T* find(const Layout& layout,const Key& key) {
-        const auto it=layout.offsets.find(key);
-        return it==layout.offsets.end() ? nullptr : data_.data()+it->second;
-    }
-    T* at(const Layout& layout,const Key& key) { return data_.data()+layout.offsets.at(key); }
-};
-
 template<class T>
 bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiSignGroup<T>& signs,
@@ -148,8 +94,29 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
     auto crossed_key=[&](const Key& k) {
         return reversed_key(k,period);
     };
-    ChiResidentField<T> x(queue_,ChiBuffer::DeviceX),y(queue_,ChiBuffer::DeviceY);
+    auto& x=x_field_;
+    auto& y=y_field_;
+    struct FieldChargeGuard {
+        ChiResidentField<T>& xf;
+        ChiResidentField<T>& yf;
+        ~FieldChargeGuard() {
+            xf.release_charge();
+            yf.release_charge();
+        }
+    } field_guard{x,y};
     std::size_t x_peak=0,y_peak=0;
+    // Scale GPU half-product panel width up to 1024 when the arena allows at
+    // least four panels per window; stay at 256 for small-arena tests.
+    auto max_rows_of=[&](const std::set<int>& atoms) {
+        std::size_t rows=1;
+        for (int atom:atoms) {
+            const auto& s=sites.at(atom);
+            rows=std::max(rows,std::size_t(s.aux)*s.ao);
+        }
+        return rows;
+    };
+    const std::size_t max_y_rows=max_rows_of(right);
+    const int gpu_y_width=int(std::clamp<std::size_t>(budget/(4*max_y_rows),256,1024));
     // With streamed Y a batch builds Y only for the outputs whose X_A,B(R)
     // it holds, so each crossed term is formed once.
     auto plan_crossed=[&](XBatch& batch) {
@@ -164,7 +131,8 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
             for (auto& [atom,owned]:by_site) {
                 std::set<Key> required;
                 for (const auto* out:owned) required.insert(crossed_key(*out->key));
-                batch.crossed.push_back({chi_half_panels(sites,signs.first_outer,{atom},ao,period,true,&required),
+                batch.crossed.push_back({chi_half_panels(sites,signs.first_outer,{atom},ao,period,true,
+                                                         &required,false,gpu_y_width),
                                          {},std::move(owned)});
             }
         }
@@ -194,7 +162,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
     // produce in every batch. A batch holds at most the X of the largest
     // atom, as one atom per batch would, so the arena does not grow. Each
     // atom of a batch becomes a segment of the outputs this rank closes.
-    auto plan_held=[&](Panels& panels,auto&& panel_words,std::size_t x_budget) {
+    auto plan_held=[&](Panels& panels,auto&& panel_words,std::size_t x_budget,int gpu_x_width) {
         const auto n=std::size_t(ranks);
         std::vector<std::vector<std::size_t>> queue(n);
         std::vector<std::size_t> load(n,0);
@@ -280,7 +248,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 Panels full;
                 for (const auto& ids:taken)
                     for (const auto i:ids) full.push_back(std::move(panels[i]));
-                auto direct=chi_x_sources(full,0,full.size(),ao,*stars,images);
+                auto direct=chi_x_sources(full,0,full.size(),ao,*stars,images,gpu_x_width);
                 sources.resize(n);
                 std::fill(mine.begin(),mine.end(),0);
                 for (auto& panel:direct) {
@@ -302,15 +270,19 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         }
     };
     auto plan_half=[&] {
-        auto panels=chi_half_panels(sites,signs.first_inner,left,ao,period,false,required_x,true);
         // Without streamed Y every X batch leaves room for the whole Y.
         if (!stream_y) {
-            whole_y.panels=chi_half_panels(sites,signs.first_outer,right,ao,period,true);
+            whole_y.panels=chi_half_panels(sites,signs.first_outer,right,ao,period,true,
+                                           nullptr,false,gpu_y_width);
             if (!whole_y.layout.append(whole_y.panels,budget)) return false;
             y_peak=whole_y.layout.words;
         }
         const std::size_t reserve=stream_y ? std::size_t(y_reserve) : y_peak;
         const std::size_t x_budget=budget>reserve ? budget-reserve : 0;
+        const std::size_t max_x_rows=max_rows_of(left);
+        const int gpu_x_width=int(std::clamp<std::size_t>(x_budget/(4*max_x_rows),256,1024));
+        auto panels=chi_half_panels(sites,signs.first_inner,left,ao,period,false,
+                                    required_x,true,gpu_x_width);
         // Both closures only read X for their output's left atom, so the
         // arena is recycled by atom. With shared X each batch plans its
         // producers before exchange; without it this rank produces
@@ -327,7 +299,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         };
         if (producers && (stars || required_x ||
             !chi_whole_atom_batches(panels,*producers,ranks,x_budget))) {
-            if (!plan_held(panels,panel_words,x_budget)) return false;
+            if (!plan_held(panels,panel_words,x_budget,gpu_x_width)) return false;
         } else for (int atom:left) {
             const std::size_t first=output;
             while (output<outputs_.size() && (*outputs_[output].key)[0]==atom) ++output;
@@ -349,7 +321,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                                       [&](auto i,auto r) { owned[r].push_back(std::move(src[i])); });
                 };
                 if (stars) {
-                    auto direct=chi_x_sources(panels,lo,hi,ao,*stars,images);
+                    auto direct=chi_x_sources(panels,lo,hi,ao,*stars,images,gpu_x_width);
                     assign(direct,0,direct.size());
                 } else assign(panels,lo,hi);
                 batch.offsets.push_back(0);
@@ -389,85 +361,192 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         allocate_half();
     }
 
-    ChiCopyBatch copies(queue_),transposes(queue_),split(queue_);
-    BatchGemm<double> close_real(queue_);
     // The right layout (partner AO, AO, aux) makes each slice contiguous.
-    // Transpose the resident left panel only when the closing site changes.
+    // Cached per (atom, version) up to 512 MiB; transpose only on a cache miss.
     auto right_of=[&](const ChiSite<T>& b) {
         const std::size_t row=std::size_t(b.ao)*b.width;
         const auto words=std::size_t(b.aux)*row;
+        const auto key=b.coeff_key();
+        const T* host_left=b.left.empty() ? nullptr : b.left.data();
         // The buffer counts complex words even when the payload is real.
-        auto [target,fill]=blas_.right_slot(b.left.data(),blas_.real_c ? (words+1)/2 : words);
+        auto [target,fill]=blas_.right_slot(key,blas_.real_c ? (words+1)/2 : words);
         if (!fill) return target;
         // The right C of a real site uses one scalar per coefficient.
         if (blas_.real_c) {
             const auto aux=std::size_t(b.aux);
-            const double* r=blas_.real_left(b.left.data(),aux*row);
+            const double* r=blas_.real_left(key,host_left,aux*row);
             pending_=true;
             auto* packed=reinterpret_cast<double*>(target);
-            transposes.clear();
+            transposes_.clear();
             for (std::size_t u=0;u<aux;++u)
-                transposes.add({r+u*row,packed+u,{std::size_t(b.width),1,1},
-                                {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
-            transposes.launch(sizeof(double));
-            sync();
+                transposes_.add({r+u*row,packed+u,{std::size_t(b.width),1,1},
+                                 {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
+            transposes_.launch(sizeof(double));
             return target;
         }
-        const T* left=blas_.resident_left(b.left.data(),std::size_t(b.aux)*row);
+        const T* left=blas_.resident_left(key,host_left,std::size_t(b.aux)*row);
         pending_=true;
-        transposes.clear();
+        transposes_.clear();
         const auto aux=std::size_t(b.aux);
         for (std::size_t u=0;u<aux;++u)
-            transposes.add({left+u*row,target+u,{std::size_t(b.width),1,1},
-                            {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
-        transposes.launch(sizeof(T));
-        sync();
+            transposes_.add({left+u*row,target+u,{std::size_t(b.width),1,1},
+                             {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
+        transposes_.launch(sizeof(T));
         return target;
     };
-    ddla::vector<T> direct_g(queue_);
-    std::vector<T> host_panel;
-    std::vector<T> host_g;
-    std::vector<std::size_t> g_offsets;
+
+    // Upload each sign's G tiles once via pinned DMA; both half-product
+    // packing and direct closures read straight from device G.
+    std::map<Key,std::size_t> pos_g_offsets,neg_g_offsets;
+    auto upload_g_tiles=[&](const ChiTiles<T>& g,ddla::vector<T>& dev_buf,
+                            std::map<Key,std::size_t>& offsets) {
+        offsets.clear();
+        struct Item { const T* src; std::size_t off; int n; };
+        std::vector<Item> items;
+        items.reserve(g.size());
+        std::size_t total=0,largest=0;
+        for (const auto& [k,t]:g) {
+            const int n=count(t.shape);
+            offsets.emplace(k,total);
+            items.push_back({t.ptr(),total,n});
+            total+=std::size_t(n);
+            largest=std::max(largest,std::size_t(n));
+        }
+        if (total>dev_buf.capacity()) {
+            if (pending_) sync();
+            if (dev_buf.capacity()) dev_buf.reset();
+        }
+        dev_buf.resize(total);
+        if (!total) return;
+        const std::size_t chunk_cap=std::min(total,std::max<std::size_t>((64u<<20)/sizeof(T),largest));
+        host_g_stage_.resize(chunk_cap);
+        for (std::size_t pos=0;pos<items.size();) {
+            const std::size_t base_off=items[pos].off;
+            std::size_t end=pos,words=0;
+            while (end<items.size() && (end==pos || words+std::size_t(items[end].n)<=chunk_cap)) {
+                words+=std::size_t(items[end].n);
+                ++end;
+            }
+            const std::size_t cnt=end-pos;
+            parallel_tiles(cnt,[&](std::size_t i) {
+                const auto& it=items[pos+i];
+                std::copy_n(it.src,it.n,host_g_stage_.data()+(it.off-base_off));
+            });
+            pending_=true;
+            gpu::upload(words,host_g_stage_.data(),dev_buf.data()+base_off,queue_);
+            sync();
+            pos=end;
+        }
+    };
+    auto upload_both_g=[&] {
+        upload_g_tiles(signs.first_inner,dev_pos_g_,pos_g_offsets);
+        upload_g_tiles(signs.first_outer,dev_neg_g_,neg_g_offsets);
+    };
+    if (share_x) {
+        exchange.run(upload_both_g);
+        exchange.agree();
+    } else {
+        upload_both_g();
+    }
+
+    std::vector<T*> g_ptrs;
     std::vector<std::size_t> active;
     struct Crossed { Output* out; T* left; T* right; };
     std::vector<Crossed> crossed;
 
+    // Pack each half-product G panel on the device from resident G tiles and
+    // scatter the GEMM output into X or Y asynchronously without per-panel sync.
     auto build_half=[&](ChiResidentField<T>& field,const Layout& layout,const Panels& panels,
-                        const ChiTiles<T>& g,bool reverse) {
+                        const ddla::vector<T>& dev_g,const std::map<Key,std::size_t>& g_offsets,
+                        bool reverse) {
+        if (panels.empty()) return;
+        std::size_t max_nb=0,max_nc=0;
+        for (const auto& task:panels) {
+            const auto& a=*task.site;
+            const auto rows=std::size_t(count({std::size_t(a.aux),std::size_t(a.ao)}));
+            max_nb=std::max(max_nb,std::size_t(a.width)*task.width);
+            max_nc=std::max(max_nc,rows*task.width);
+        }
+        blas_.reserve_half_scratch(max_nb,max_nc);
         for (const auto& task:panels) {
             const auto& a=*task.site;
             const std::size_t p=a.ao,n=task.width;
             const auto rows=count({std::size_t(a.aux),p});
-            pack_chi_half(task,g,period,reverse,host_panel);
+            const std::size_t nb=std::size_t(a.width)*n;
+            T* panel_dev=blas_.half_right_buffer(nb);
+            pack_copies_.clear();
+            bool any_missing=false;
+            for (const auto& e:a.neighbors) {
+                for (const auto& col:task.columns) {
+                    const auto delta=reverse ? displacement(cell(e.key),{},cell(col.key),period)
+                                             : displacement(cell(col.key),{},cell(e.key),period);
+                    const auto k=reverse ? key(col.key[1],e.key[1],delta)
+                                         : key(e.key[1],col.key[1],delta);
+                    const auto g_it=g_offsets.find(k);
+                    if (g_it==g_offsets.end()) {
+                        any_missing=true;
+                        continue;
+                    }
+                    const T* src=dev_g.data()+g_it->second;
+                    T* dst=panel_dev+std::size_t(e.offset)*n+col.offset;
+                    if (reverse)
+                        pack_copies_.add({src,dst,{0,1,std::size_t(e.width)},{0,n,1},{1,e.width,col.width}});
+                    else
+                        pack_copies_.add({src,dst,{0,std::size_t(col.width),1},{0,n,1},{1,e.width,col.width}});
+                }
+            }
             pending_=true;
-            const T* raw=blas_.half_to_device(rows,task.width,a.width,a.left.data(),host_panel.data());
-            copies.clear();
+            if (any_missing && nb)
+                ddla::DDLA_CHECK(ddla::ddlaMemset(queue_,panel_dev,0,gpu::bytes<T>(nb)));
+            pack_copies_.launch(sizeof(T));
+            const T* raw=blas_.half_gemm_device(rows,task.width,a.width,a.coeff_key(),
+                                                a.left.empty() ? nullptr : a.left.data());
+            copies_.clear();
             for (const auto& col:task.columns) {
                 const std::size_t j=col.width;
                 // X tiles are (u,j,p) and Y tiles are (u,p,j).
-                copies.add({raw+col.offset,field.at(layout,col.key),{p*n,1,n},
-                            {p*j,reverse?1:p,reverse?j:1},{a.aux,col.width,a.ao}});
+                copies_.add({raw+col.offset,field.at(layout,col.key),{p*n,1,n},
+                             {p*j,reverse?1:p,reverse?j:1},{a.aux,col.width,a.ao}});
             }
-            copies.launch(sizeof(T));
-            sync();
+            copies_.launch(sizeof(T));
         }
     };
 
+    PeriodicCCL* const pccl=blas_.periodic_ccl();
 #if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
-    const bool ccl=ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL;
+    const bool ddla_ccl=!pccl && ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL;
 #else
-    constexpr bool ccl=false;
+    constexpr bool ddla_ccl=false;
 #endif
+    const bool ccl=(pccl!=nullptr) || ddla_ccl;
+    std::vector<PeriodicCCLBroadcast> ccl_bcasts;
     auto exchange_batch=[&](const XBatch& batch) {
+        if (pccl) {
+            ccl_bcasts.clear();
+            for (int producer=0; producer<ranks; ++producer) {
+                const int offset=batch.offsets[producer];
+                const int count=batch.offsets[producer+1]-offset;
+                if (count) ccl_bcasts.push_back({x.data()+offset,gpu::bytes<T>(count),producer});
+            }
+            if (!ccl_bcasts.empty()) {
+                pending_=true;
+                broadcast_periodic_ccl(pccl,ddla::ddlaGetStream(queue_),
+                                       ccl_bcasts.data(),ccl_bcasts.size());
+            }
+            shared_x_transport_="ccl";
+            return;
+        }
 #if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
-        if (ccl) {
+        if (ddla_ccl) {
             // Each producer already owns a contiguous segment with agreed offsets.
             for (int producer=0; producer<ranks; ++producer) {
                 const int offset=batch.offsets[producer];
                 const int count=batch.offsets[producer+1]-offset;
-                if (count)
+                if (count) {
+                    pending_=true;
                     ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue_,ddla::DdlaCommScope::Grid,
                         x.data()+offset,gpu::bytes<T>(count),producer));
+                }
             }
             shared_x_transport_="ccl";
             return;
@@ -489,42 +568,33 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         require(shared_x,exchanged,"Periodic chi0 X exchange failed");
         shared_x_transport_="gpu-aware-mpi";
     };
-    const auto missing=std::numeric_limits<std::size_t>::max();
-    auto upload_direct=[&](const ChiTiles<T>& outer) {
-        host_g.clear();
-        g_offsets.clear();
-        // G for the direct closures is small and reused by every reduction slice.
-        for (const auto& out:outputs_) {
-            const auto g=outer.find(*out.key);
-            if (g==outer.end()) {
-                g_offsets.push_back(missing);
-                continue;
-            }
-            const auto* p=g->second.ptr();
-            g_offsets.push_back(host_g.size());
-            host_g.insert(host_g.end(),p,p+std::size_t(out.a->ao)*out.b->ao);
+    auto bind_direct=[&](ddla::vector<T>& dev_outer_g,const std::map<Key,std::size_t>& outer_offsets) {
+        g_ptrs.resize(outputs_.size());
+        for (std::size_t i=0;i<outputs_.size();++i) {
+            const auto g=outer_offsets.find(*outputs_[i].key);
+            g_ptrs[i]=g==outer_offsets.end() ? nullptr : dev_outer_g.data()+g->second;
         }
-        direct_g.resize(host_g.size());
-        pending_=true;
-        gpu::upload(host_g.size(),host_g.data(),direct_g.data(),queue_);
     };
-    ddla::vector<ChiXJob> jobs(queue_);
-    ddla::vector<ChiXRow> rows(queue_);
-    ddla::vector<ChiXEntry> entries(queue_);
-    auto close_batch=[&](const XBatch& batch,const ChiTiles<T>& outer) {
+    auto close_batch=[&](const XBatch& batch,ddla::vector<T>& dev_outer_g,
+                         const std::map<Key,std::size_t>& outer_offsets) {
         if (!batch.rotations.empty()) {
             auto upload=[&](const auto& host,auto& device) {
+                if (host.size()>device.capacity()) {
+                    if (pending_) sync();
+                    if (device.capacity()) device.reset();
+                }
                 device.resize(host.size());
                 pending_=true;
                 gpu::upload(host.size(),host.data(),device.data(),queue_);
             };
-            if (!rows.size()) {
-                upload(stars->rows(),rows);
-                upload(stars->entries(),entries);
+            if (uploaded_stars_!=stars) {
+                upload(stars->rows(),rows_);
+                upload(stars->entries(),entries_);
+                uploaded_stars_=stars;
             }
-            upload(batch.rotations,jobs);
-            restore_chi_x(ddla::ddlaGetStream(queue_),x.data(),jobs.data(),batch.rotations.size(),
-                          rows.data(),entries.data(),!std::is_same_v<T,double>);
+            upload(batch.rotations,jobs_);
+            restore_chi_x(ddla::ddlaGetStream(queue_),x.data(),jobs_.data(),batch.rotations.size(),
+                          rows_.data(),entries_.data(),!std::is_same_v<T,double>);
             sync();
             restored+=batch.rotations.size();
         }
@@ -543,14 +613,14 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 runs.push_back({first,last,&segment});
                 first=last;
             }
-        // Start with the right panel left by the previous sign or batch.
+        // Start with right panels already resident in the multi-atom cache.
         // Runs write disjoint outputs. Keep every output's slice order.
         auto order=[&](const PairRun& run) {
             const auto& out=outputs_[run.first];
-            return std::make_tuple(!blas_.has_right(out.b->left.data()),(*out.key)[1],run.first);
+            return std::make_tuple(!blas_.has_right(out.b->coeff_key()),(*out.key)[1],run.first);
         };
-        std::sort(runs.begin(),runs.end(),[&](const PairRun& x,const PairRun& y) {
-            return order(x)<order(y);
+        std::sort(runs.begin(),runs.end(),[&](const PairRun& a,const PairRun& b) {
+            return order(a)<order(b);
         });
         for (const auto& run:runs) {
             const std::size_t first=run.first,last=run.last;
@@ -558,7 +628,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
             const auto& a=*outputs_[first].a;
             const auto& b=*outputs_[first].b;
             const std::size_t scratch_per_column=std::size_t(a.aux)*(std::size_t(a.ao)+b.ao);
-            const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(128)));
+            const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(512)));
             // Neighbours (J,T') of B read X_{A,J}. Both are ordered by J, so
             // the partners of this batch own one column range of B; slicing
             // from its start keeps every slice within the batch.
@@ -583,20 +653,23 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 const auto step=std::clamp((scratch_limit/2)/words,std::size_t(1),batch_limit);
                 for (std::size_t pos=first;pos<last;) {
                     const auto len=std::min(step,last-pos);
+                    if (len*words>tmp_.capacity()) {
+                        if (pending_) sync();
+                        if (tmp_.capacity()) tmp_.reset();
+                    }
                     tmp_.resize(len*words);
                     scratch_charge_.set(ChiBuffer::DeviceScratch,(left_.capacity()+tmp_.capacity())*sizeof(T));
-                    split.clear();
+                    split_.clear();
                     for (std::size_t i=0;i<len;++i) {
                         auto* from=output_.data()+outputs_[pos+i].offset;
                         auto* to=tmp_.data()+i*words;
-                        split.add({from,to,{2*n,unpack?n:1,unpack?1u:2u},
-                                   {2*n,unpack?1:n,unpack?2u:1u},{a.aux,2,b.aux}});
+                        split_.add({from,to,{2*n,unpack?n:1,unpack?1u:2u},
+                                    {2*n,unpack?1:n,unpack?2u:1u},{a.aux,2,b.aux}});
                     }
                     pending_=true;
-                    split.launch(sizeof(double));
+                    split_.launch(sizeof(double));
                     ddla::DDLA_CHECK(ddla::ddlaMemcpy(queue_,output_.data()+outputs_[pos].offset,
                                                        tmp_.data(),gpu::bytes<T>(len*words)));
-                    sync();
                     pos+=len;
                 }
             };
@@ -616,17 +689,22 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                                                std::size_t(1),batch_limit);
                 for (std::size_t begin=first;begin<last;) {
                     const auto n=std::min(capacity,last-begin);
+                    if (n*work_words>left_.capacity() || n*tmp_words>tmp_.capacity()) {
+                        if (pending_) sync();
+                        if (n*work_words>left_.capacity() && left_.capacity()) left_.reset();
+                        if (n*tmp_words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
+                    }
                     left_.resize(n*work_words);
                     tmp_.resize(n*tmp_words);
                     scratch_charge_.set(ChiBuffer::DeviceScratch,(left_.capacity()+tmp_.capacity())*sizeof(T));
-                    copies.clear();
+                    copies_.clear();
                     active.clear();
                     for (std::size_t i=begin;i<begin+n;++i) {
                         auto& out=outputs_[i];
-                        if (g_offsets[i]==missing) continue;
+                        if (!g_ptrs[i]) continue;
                         const auto& key_out=*out.key;
                         T* target=left_.data()+active.size()*left_words;
-                        const auto start=copies.size();
+                        const auto start=copies_.size();
                         bool present=false;
                         for (auto it=neighbor;it!=end;++it) {
                             const auto& e=*it;
@@ -638,45 +716,58 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                                 p+=std::size_t(from-e.offset)*a.ao;
                             }
                             const std::size_t ao_a=a.ao;
-                            copies.add({p,target+std::size_t(from-lo)*ao_a,{e.width*ao_a,ao_a,1},
-                                        {width*ao_a,ao_a,1},{a.aux,to-from,a.ao}});
+                            copies_.add({p,target+std::size_t(from-lo)*ao_a,{e.width*ao_a,ao_a,1},
+                                         {width*ao_a,ao_a,1},{a.aux,to-from,a.ao}});
                         }
                         if (present) active.push_back(i);
-                        else copies.discard_from(start);
+                        else copies_.discard_from(start);
                     }
                     if (!active.empty()) {
                         pending_=true;
-                        copies.launch(sizeof(T));
-                        first_.prepare(active.size());
-                        if (blas_.real_c) {
-                            split.clear();
-                            close_real.prepare(active.size());
-                        } else second_.prepare(active.size());
-                        const auto offset=std::size_t(lo)*b.ao*b.aux;
+                        copies_.launch(sizeof(T));
+                        auto& fslot=acquire_first();
+                        fslot.gemm.prepare(active.size());
+                        if (blas_.real_c) split_.clear();
                         for (std::size_t j=0;j<active.size();++j) {
                             const auto i=active[j];
                             auto& out=outputs_[i];
                             auto* tmp=tmp_.data()+j*tmp_words;
-                            first_.add(rows,b.ao,a.ao,left_.data()+j*left_words,direct_g.data()+g_offsets[i],tmp);
-                            auto* dst=output_.data()+out.offset;
+                            fslot.gemm.add(rows,b.ao,a.ao,left_.data()+j*left_words,g_ptrs[i],tmp);
                             if (blas_.real_c) {
                                 // Reuse the X staging area once the ordered
                                 // stream has finished all reads by first_.
                                 auto* packed=reinterpret_cast<double*>(left_.data()+j*tmp_words);
                                 const auto row=std::size_t(k);
-                                split.add({tmp,packed,{2*row,1,2},{2*row,row,1},{a.aux,2,k}});
-                                auto* c=reinterpret_cast<double*>(coefficients)+offset;
-                                close_real.add(count({2,std::size_t(a.aux)}),b.aux,k,packed,c,
-                                               reinterpret_cast<double*>(dst));
-                            } else second_.add(a.aux,b.aux,k,tmp,coefficients+offset,dst);
+                                split_.add({tmp,packed,{2*row,1,2},{2*row,row,1},{a.aux,2,k}});
+                            }
                             out.present=true;
                         }
-                        first_.launch();
-                        if (blas_.real_c) {
-                            split.launch(sizeof(double));
-                            close_real.launch(1.);
-                        } else second_.launch(T(1));
-                        sync();
+                        fslot.gemm.launch();
+                        fslot.record();
+                        if (blas_.real_c) split_.launch(sizeof(double));
+                        // Fuse the second contraction across contiguous runs of
+                        // active outputs into one large GEMM reading C_right once.
+                        const auto offset=std::size_t(lo)*b.ao*b.aux;
+                        const int row_mult=blas_.real_c ? count({2,std::size_t(a.aux)}) : a.aux;
+                        const std::size_t max_run=std::max<std::size_t>(1,std::size_t(INT_MAX/row_mult));
+                        for (std::size_t r0=0;r0<active.size();) {
+                            std::size_t r1=r0+1;
+                            while (r1<active.size() && r1-r0<max_run &&
+                                   active[r1]==active[r1-1]+1) ++r1;
+                            const int m_fused=int(r1-r0)*row_mult;
+                            if (blas_.real_c) {
+                                const double* c=reinterpret_cast<const double*>(coefficients)+offset;
+                                const double* a_mat=reinterpret_cast<const double*>(left_.data()+r0*tmp_words);
+                                double* dst=reinterpret_cast<double*>(output_.data()+outputs_[active[r0]].offset);
+                                ddla::gemm(queue_,'N','N',b.aux,m_fused,k,1.,c,b.aux,a_mat,k,1.,dst,b.aux);
+                            } else {
+                                const T* c=coefficients+offset;
+                                const T* a_mat=tmp_.data()+r0*tmp_words;
+                                T* dst=output_.data()+outputs_[active[r0]].offset;
+                                ddla::gemm(queue_,'N','N',b.aux,m_fused,k,T(1),c,b.aux,a_mat,k,T(1),dst,b.aux);
+                            }
+                            r0=r1;
+                        }
                     }
                     begin+=n;
                 }
@@ -697,24 +788,25 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
             }
             for (std::size_t begin=0;begin<crossed.size();) {
                 const auto n=std::min(batch_limit,crossed.size()-begin);
-                first_.prepare(n,false,true);
+                auto& fslot=acquire_first();
+                fslot.gemm.prepare(n,false,true);
                 for (std::size_t i=begin;i<begin+n;++i) {
                     const auto& c=crossed[i];
                     auto& out=*c.out;
                     const int k=count({std::size_t(out.a->ao),std::size_t(out.b->ao)});
-                    first_.add(out.a->aux,out.b->aux,k,c.left,c.right,output_.data()+out.offset);
+                    fslot.gemm.add(out.a->aux,out.b->aux,k,c.left,c.right,output_.data()+out.offset);
                     out.present=true;
                 }
                 pending_=true;
-                first_.launch(T(1));
-                sync();
+                fslot.gemm.launch(T(1));
+                fslot.record();
                 begin+=n;
             }
         };
         for (const auto& group:batch.crossed) {
             {
                 ChiTimer build(ChiPhase::YBuild);
-                build_half(y,group.layout,group.panels,outer,true);
+                build_half(y,group.layout,group.panels,dev_outer_g,outer_offsets,true);
             }
             close_crossed(group.layout,group.outputs);
         }
@@ -725,56 +817,63 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
             close_crossed(whole_y.layout,owned);
         }
     };
-    auto execute_sign=[&](const ChiTiles<T>& inner,const ChiTiles<T>& outer) {
+    auto execute_sign=[&](ddla::vector<T>& dev_inner_g,const std::map<Key,std::size_t>& inner_offsets,
+                          ddla::vector<T>& dev_outer_g,const std::map<Key,std::size_t>& outer_offsets) {
         if (share_x) {
-            exchange.run([&] { upload_direct(outer); });
+            exchange.run([&] { bind_direct(dev_outer_g,outer_offsets); });
             for (const auto& batch:batches) {
                 if (batch.layout.words==0) continue;
-                // Synchronize producers before MPI reads X. Agree on a failure
-                // in the preceding closure before peers post the next exchange.
+                // Synchronize producers before GPU-aware MPI reads X. For CCL
+                // on the same stream, the stream orders X production before
+                // broadcast; only sync for accurate ledger timing if recording.
                 exchange.run([&] {
                     ChiTimer timer(ChiPhase::XProduce);
-                    build_half(x,batch.layout,batch.panels,inner,false);
+                    build_half(x,batch.layout,batch.panels,dev_inner_g,inner_offsets,false);
+                    if (!ccl || ChiMemoryLedger::instance().recording()) sync();
                 });
                 exchange.agree();
                 {
                     ChiTimer timer(ChiPhase::XExchange);
                     exchange_batch(batch);
-                    // NCCL and RCCL broadcasts complete later on the queue. Only
-                    // the memory report waits for them here, so the exchange is
-                    // not charged to the closures; a failure there is agreed on
-                    // like one in the closures.
                     if (ccl && ChiMemoryLedger::instance().recording()) exchange.run([&] { sync(); });
                 }
-                exchange.run([&] { close_batch(batch,outer); });
+                exchange.run([&] { close_batch(batch,dev_outer_g,outer_offsets); });
             }
-            // Finish before reusing host staging buffers. Agree on any
-            // asynchronous error before starting the next sign's exchange.
+            // Agree on any asynchronous error before starting the next sign's exchange.
             exchange.run([&] { if (pending_) sync(); });
             exchange.agree();
         } else {
-            upload_direct(outer);
+            bind_direct(dev_outer_g,outer_offsets);
             if (!stream_y) {
                 ChiTimer timer(ChiPhase::YBuild);
-                build_half(y,whole_y.layout,whole_y.panels,outer,true);
+                build_half(y,whole_y.layout,whole_y.panels,dev_outer_g,outer_offsets,true);
             }
             for (const auto& batch:batches) {
                 if (batch.layout.words==0) continue;
                 {
                     ChiTimer timer(ChiPhase::XProduce);
-                    build_half(x,batch.layout,batch.panels,inner,false);
+                    build_half(x,batch.layout,batch.panels,dev_inner_g,inner_offsets,false);
                 }
-                close_batch(batch,outer);
+                close_batch(batch,dev_outer_g,outer_offsets);
             }
             if (pending_) sync();
         }
     };
     try {
-        for (int i=0;i<signs.size();++i) execute_sign(signs.inner(i),signs.outer(i));
+        for (int i=0;i<signs.size();++i) {
+            if (i==0) execute_sign(dev_pos_g_,pos_g_offsets,dev_neg_g_,neg_g_offsets);
+            else execute_sign(dev_neg_g_,neg_g_offsets,dev_pos_g_,pos_g_offsets);
+        }
     } catch (...) {
         // Both the host inputs and temporary device views are local here.
         if (pending_) (void)ddla::ddlaSynchronize(queue_);
         pending_=false;
+        for (auto& s:first_) s.in_flight=false;
+        first_cur_=0;
+        copies_.mark_synced();
+        pack_copies_.mark_synced();
+        transposes_.mark_synced();
+        split_.mark_synced();
         throw;
     }
     return true;

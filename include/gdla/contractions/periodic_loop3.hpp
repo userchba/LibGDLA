@@ -206,8 +206,10 @@ private:
         require(comm, root == config && reference == spec, "Inconsistent periodic Loop3 setup across ranks");
         auto next = duplicate_comm(comm, verdict);
 #if DDLA_HAS_GPU
-        auto context = gpu_requested_ ? make_gpu_context(next->value, false) : nullptr;
-        if (context) require(comm, ranks == 1 || ddla::ddlaGetCommunication(context->queue()) == ddla::DdlaCommunication::CCL,
+        const bool direct_ccl = compact && GDLA_HAS_PERIODIC_CCL != 0;
+        auto context = gpu_requested_ ? make_gpu_context(next->value, direct_ccl) : nullptr;
+        if (context) require(comm, ranks == 1 || direct_ccl ||
+                             ddla::ddlaGetCommunication(context->queue()) == ddla::DdlaCommunication::CCL,
                              "Multi-rank periodic GPU Loop3 requires a CCL-enabled LibDDLA");
         std::unique_ptr<PeriodicLoop3Device<T>> next_device;
         std::unique_ptr<ResidentGW<T>> next_compact;
@@ -224,7 +226,7 @@ private:
             }
         });
         verdict.agree();
-        if (next_transport) next_transport->initialize();
+        if (next_transport) next_transport->initialize(direct_ccl);
 #else
         if (gpu_requested_) throw std::invalid_argument("Periodic GPU contractions require a GPU-enabled LibDDLA");
 #endif
@@ -258,7 +260,7 @@ private:
 
 public:
     void set_tensor(Link role, const Native& values, double threshold, const std::string& name = "") {
-        auto shared = make_input(role, values, threshold);
+        auto shared = make_input(role, values, threshold, nullptr, {role}, name);
         commit_fields({role}, name, std::move(shared));
     }
     void set_tensor(Link role, const Matrix<T>& matrix, double threshold = 0.0,
@@ -279,7 +281,7 @@ public:
             const auto fit = fields_.find(RoleKeyView{*roles.begin(), name});
             if (fit != fields_.end()) keep = &fit->second->store.owner;
         }
-        auto shared = make_input(*roles.begin(), values, threshold, keep);
+        auto shared = make_input(*roles.begin(), values, threshold, keep, roles, name);
         commit_fields(roles, name, std::move(shared));
     }
     // Keep every block of a replaced shared input (set_tensors) even when it is now below
@@ -303,7 +305,7 @@ public:
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
         periodic_detail::require(comm_->value, left_ == right_,
                                  "set_AB requires identical left and right bases");
-        auto shared = make_input(Link::a, values, threshold);
+        auto shared = make_input(Link::a, values, threshold, nullptr, {Link::a, Link::b}, name);
         commit_fields({Link::a, Link::b}, name, std::move(shared));
     }
     // Discard only the remote copies. Aliased roles share one arena.
@@ -553,11 +555,12 @@ private:
         const auto& store=input.store;
         if (store.owner.empty() || input.padded) return;
 #if DDLA_HAS_GPU
-        if (!cpu_transpose_ && (ranks_<2 || gw_layout_==GwLayout::Grid || left_[1].size()<2)) return;
+        const bool real_w_fold = std::is_same_v<T, double> && role == Link::a0b0;
+        if (!cpu_transpose_ && !real_w_fold && (ranks_<2 || gw_layout_==GwLayout::Grid || left_[1].size()<2)) return;
+        if (!cpu_transpose_ && real_w_fold && ranks_<2) return;
         // Budgeted row waves also benefit from checked W and real C, as
         // does the sliced grid when a low-memory vote rejects the waves.
-        if (!cpu_transpose_ && left_[1].size()>std::size_t(ranks_) &&
-            (gw_layout_!=GwLayout::Auto || ranks_<3)) return;
+        if (!cpu_transpose_ && !real_w_fold && left_[1].size()>std::size_t(ranks_) && ranks_<3) return;
 #endif
         if (role==Link::a) {
             int real=finite_real(store);
@@ -609,25 +612,44 @@ private:
         const bool exact=!cpu_transpose_ && role==Link::a0b0;
         std::array<double,2> residual{};
         verdict.run([&] {
+            struct Pair { const Tile* t; const Tile* u; };
+            std::vector<Pair> pairs;
+            pairs.reserve(store.local.size());
             for (const auto& [k,t]:store.local) {
                 const auto rev=reversed_key(k,period_);
                 if (rev<k) continue;
                 const auto& u=store.owner.at(rev)==rank_ ? store.local.at(rev) : remote.at(rev);
+                pairs.push_back({&t,&u});
+            }
+            std::vector<std::array<double,2>> partial(pairs.size(),{0.,0.});
+            parallel_tiles(pairs.size(),[&](std::size_t idx) {
+                const auto& t=*pairs[idx].t;
+                const auto& u=*pairs[idx].u;
                 const auto m=t.shape[0],n=t.shape[1];
+                double r0=0.,r1=0.;
                 for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
                     const std::complex<double> x=t.ptr()[i*n+j],y=u.ptr()[j*m+i];
                     if (exact) {
                         if (x!=std::conj(y) || !std::isfinite(x.real()) || !std::isfinite(x.imag())) {
-                            residual[0]=std::numeric_limits<double>::infinity();return;
+                            partial[idx][0]=std::numeric_limits<double>::infinity();
+                            return;
                         }
                     } else {
                         const auto error=std::abs(x-std::conj(y));
                         const auto scale=std::max(std::abs(x),std::abs(y));
-                        if (!std::isfinite(error) || !std::isfinite(scale)) { residual[0]=std::numeric_limits<double>::infinity();return; }
-                        residual[0]=std::max(residual[0],error);
-                        residual[1]=std::max(residual[1],scale);
+                        if (!std::isfinite(error) || !std::isfinite(scale)) {
+                            partial[idx][0]=std::numeric_limits<double>::infinity();
+                            return;
+                        }
+                        r0=std::max(r0,error);
+                        r1=std::max(r1,scale);
                     }
                 }
+                partial[idx]={r0,r1};
+            });
+            for (const auto& p:partial) {
+                residual[0]=std::max(residual[0],p[0]);
+                residual[1]=std::max(residual[1],p[1]);
             }
         });
         verdict.agree();
@@ -636,8 +658,36 @@ private:
                                               : std::min(1.e-11,1.e-8*residual[1]);
         input.adjoint=residual[0]<=(exact ? 0. : tolerance);
     }
+#if DDLA_HAS_GPU
+    // Release or reclaim the old GPU arena values buffer for an overwritten
+    // field before allocating the replacement, avoiding a transient 2x VRAM spike.
+    std::optional<ddla::vector<T>> reclaim_gpu_values(std::initializer_list<Link> roles,
+                                                      const std::string& name) {
+        if (!device_ || roles.size() == 0) return std::nullopt;
+        std::shared_ptr<Input> target;
+        std::vector<Link> unique_roles;
+        unique_roles.reserve(roles.size());
+        for (Link r : roles) {
+            if (std::find(unique_roles.begin(), unique_roles.end(), r) != unique_roles.end()) continue;
+            const auto it = fields_.find(RoleKeyView{r, name});
+            if (it == fields_.end() || !it->second) return std::nullopt;
+            if (!target) target = it->second;
+            else if (target != it->second) return std::nullopt;
+            unique_roles.push_back(r);
+        }
+        // Only steal when no other role/name aliases this Input.
+        if (!target || !target->device || std::size_t(target.use_count()) != unique_roles.size() + 1)
+            return std::nullopt;
+        invalidate_arena(target->device.get());
+        ddla::vector<T> recycled = std::move(target->device->values);
+        for (Link r : unique_roles) fields_.erase(fields_.find(RoleKeyView{r, name}));
+        return recycled;
+    }
+#endif
     std::shared_ptr<Input> make_input(Link role, const Native& values, double threshold,
-                                      const periodic_detail::Directory* keep = nullptr) {
+                                      const periodic_detail::Directory* keep = nullptr,
+                                      std::initializer_list<Link> replace_roles = {},
+                                      const std::string& replace_name = "") {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
         double root_threshold = threshold;
@@ -652,10 +702,21 @@ private:
 #endif
         auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values,
                                             threshold, nullptr, keep, direct_w);
+#if DDLA_HAS_GPU
+        auto recycled = reclaim_gpu_values(replace_roles, replace_name);
+        return finish_input(role, std::move(next_store), false, std::move(recycled));
+#else
+        (void)replace_roles;
+        (void)replace_name;
         return finish_input(role, std::move(next_store), false);
+#endif
     }
 
-    std::shared_ptr<Input> finish_input(Link role, Store next_store, bool padded) {
+    std::shared_ptr<Input> finish_input(Link role, Store next_store, bool padded
+#if DDLA_HAS_GPU
+                                        , std::optional<ddla::vector<T>> recycled = std::nullopt
+#endif
+    ) {
         using namespace periodic_detail;
         auto shape_fn = [this, role](const Key& k) {
             return loop3_tensor_shape(role, k, left_, right_);
@@ -672,16 +733,9 @@ private:
 #if DDLA_HAS_GPU
             if (device_) {
                 auto arena = std::make_unique<Loop3Arena<T>>(device_->queue());
+                if (recycled) arena->values = std::move(*recycled);
                 for (const auto& [k, tile] : input->store.local) arena->add(k, tile.shape);
-                std::vector<T> host(arena->length);
-                std::vector<std::pair<const T*, const typename Loop3Arena<T>::Block*>> copies;
-                copies.reserve(arena->blocks.size());
-                for (const auto& [k, b] : arena->blocks) copies.emplace_back(input->store.local.at(k).ptr(), &b);
-                parallel_tiles(copies.size(), [&](std::size_t i) {
-                    std::copy_n(copies[i].first, copies[i].second->size, host.data() + copies[i].second->offset);
-                });
-                device_->upload(host, arena->values);
-                gpu::sync(device_->queue());
+                device_->upload_arena(*arena, input->store.local);
                 input->device = std::move(arena);
             }
 #endif
@@ -692,7 +746,8 @@ private:
             classify_gw_coeff(input->direct,input->store,rank_,comm_->value,verdict);
 #if DDLA_HAS_GPU
         if (device_) {
-            if (classify_gw_c_ && check_spinor_ && !sectors_.active())
+            if ((classify_gw_c_ && check_spinor_ && !sectors_.active()) ||
+                (compact_gw_ && std::is_same_v<T,double> && role==Link::a0b0))
                 check_mirror(role,*input,verdict);
             if (classify_gw_c_ && role == Link::a) {
                 // Fold first. Probe C independently of the ordering
@@ -779,8 +834,15 @@ private:
                 verdict.agree();
             }
         }
+#if DDLA_HAS_GPU
+        auto recycled0 = reclaim_gpu_values(roles, names[0]);
+        auto recycled1 = reclaim_gpu_values(roles, names[1]);
+        auto first = finish_input(Link::a1b1, std::move(a), padded, std::move(recycled0));
+        auto second = finish_input(Link::a1b1, std::move(b), padded, std::move(recycled1));
+#else
         auto first = finish_input(Link::a1b1, std::move(a), padded);
         auto second = finish_input(Link::a1b1, std::move(b), padded);
+#endif
         decltype(fields_) staged;
         verdict.run([&] {
             for (Link r : roles) {
@@ -1166,7 +1228,7 @@ private:
                                           partner ? partner->device.get() : nullptr,mirrors,
                                           partner && gw.a==gw.b &&
                                               (gw.a->real || (sectors.active() && gw.a->sector_real)),
-                                          partner && check_spinor_ && gw.w->adjoint,
+                                          gw.w->adjoint && (std::is_same_v<T,double> || (partner && check_spinor_)),
                                           gw.a==gw.b && gw.a->exact_real && gw.w->exact_real);
             auto first = compact->take_result();
             if (download) {
@@ -1433,17 +1495,25 @@ private:
                 if (sectors.active() && (!accumulate_into_result || existing_owner.empty()))
                     sector_groups = gw_sector_groups(sectors.placement_keys(outputs), ranks_, output_bytes);
             }
-            if (compact && !sectors.active()) {
-                if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
+            if (compact && !sectors.active() && !accumulate_into_result) {
+                const bool full_dense = std::all_of(interms.begin(),interms.end(),
+                    [&](const auto& field) {
+                        return field.dir.size()==outputs.size() &&
+                            std::all_of(field.dir.begin(),field.dir.end(),[&](const auto& entry) {
+                                return entry.second==0 && outputs.count(entry.first);
+                            });
+                    });
+                if (gw_layout_ == GwLayout::Row && full_dense && ranks_ >= 3) {
+                    auto rows = place_gw_rows(outputs, ranks_, output_bytes, /*allow_remainder=*/true);
+                    if (gw_wave_count(rows) > 1 || rows != place_3d(outputs, ranks_, output_bytes)) {
+                        out_owner = std::move(rows);
+                        common_rows = true;
+                        shared_row = gw_wave_count(out_owner) > 1;
+                    }
+                } else if (gw_layout_ == GwLayout::Auto) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
                     const GwRowBudget budget{std::size_t(free_min),panel_terms_,stores[C]->owner};
-                    const bool full = budget_rows && std::all_of(interms.begin(),interms.end(),
-                        [&](const auto& field) {
-                            return field.dir.size()==outputs.size() &&
-                                std::all_of(field.dir.begin(),field.dir.end(),[&](const auto& entry) {
-                                    return entry.second==0 && outputs.count(entry.first);
-                                });
-                        });
+                    const bool full = budget_rows && full_dense;
                     if (select_gw_rows<T>(outputs, out_owner, ranks_, period_, left_[1], left_[0],
                                           stores[G]->owner.size(), stores[W]->owner.size(),
                                           full ? &budget : nullptr)) {

@@ -1035,6 +1035,56 @@ void row_placement() {
         place_gw_rows(full,32,skew,false,groups) != place_3d(full,32,skew) ||
         place_gw_rows(keys,32,uniform,false,groups) != place_gw_rows(keys,32,uniform))
         throw std::runtime_error("Unexpected sector fallback or changed unrelated support");
+
+    // 3-atom / 4-rank MoS2-like non-uniform basis (Mo=27/183, S=25/179):
+    // allow_remainder=true must select balanced 2-wave placement instead of
+    // skewed (2,1,1) or 3D fallback.
+    {
+        const Basis mos2_ao{{0,27},{1,25},{2,25}}, mos2_aux{{0,183},{1,179},{2,179}};
+        const Cell mos2_period{6,6,1};
+        std::set<Key> mos2_keys;
+        Directory mos2_c;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-3;x<3;++x) for (int y=-3;y<3;++y) {
+                const Key k{a,b,x,y,0};
+                mos2_keys.insert(k);
+                mos2_c.emplace(k,0);
+            }
+        auto mos2_bytes=[&](const Key& k) {
+            return sizeof(double)*mos2_ao.at(k[0])*mos2_ao.at(k[1]);
+        };
+        const auto waves=place_gw_rows(mos2_keys,4,mos2_bytes,true);
+        const auto grid3d=place_3d(mos2_keys,4,mos2_bytes);
+        if (waves==grid3d || gw_wave_count(waves)!=2)
+            throw std::runtime_error("3-atom/4-rank MoS2 did not select 2-wave row placement");
+        std::array<double,4> rbytes{};
+        double tot_bytes=0;
+        for (const auto& [k,r]:waves) {
+            if (k[0]==0 && (r<0 || r>1)) throw std::runtime_error("Mo row not on ranks 0..1");
+            if (k[0]==1 && (r<2 || r>3)) throw std::runtime_error("S1 row not on ranks 2..3");
+            const double w=double(mos2_bytes(k));
+            rbytes[std::size_t(r)]+=w;
+            tot_bytes+=w;
+        }
+        if (*std::max_element(rbytes.begin(),rbytes.end())*4. > 1.05*tot_bytes)
+            throw std::runtime_error("3-atom/4-rank MoS2 wave placement is unbalanced");
+        // Budgeted auto selection for 3-atom MoS2 on 4 ranks (12x12x1 exceeds 2 GiB total X).
+        const Cell dense_period{12,12,1};
+        std::set<Key> dense_keys;
+        Directory dense_c;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-6;x<6;++x) for (int y=-6;y<6;++y) {
+                const Key k{a,b,x,y,0};
+                dense_keys.insert(k);
+                if (x>=-2 && x<=2 && y>=-2 && y<=2) dense_c.emplace(k,0);
+            }
+        auto dense_grid=place_3d(dense_keys,4,mos2_bytes);
+        const GwRowBudget budget{std::size_t(16)<<30,256,dense_c};
+        if (!select_gw_rows<double>(dense_keys,dense_grid,4,dense_period,mos2_ao,mos2_aux,
+                                    dense_keys.size(),dense_keys.size(),&budget) ||
+            gw_wave_count(dense_grid)!=2)
+            throw std::runtime_error("Budgeted 3-atom/4-rank MoS2 auto selection missed row waves");
+    }
 }
 
 void close22_schedule() {
@@ -1849,6 +1899,203 @@ void streaming_panel(int rank,int ranks) {
     if (!rank) std::cout<<"streaming outputs="<<blocks<<" max_abs="<<error<<std::endl;
 }
 
+// 3-atom non-uniform paired GW (Mo-like + 2 S-like atoms) with exact symmetric
+// real W(A,B,R) == W(B,A,-R)^T. Exercises 3-atom/4-rank row waves, paired
+// non-uniform shape-bucketing across species, and real W halo transpose folding.
+void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
+    using namespace periodic_detail;
+    const Basis three_ao{{0,5},{1,3},{2,3}}, three_aux{{0,7},{1,5},{2,5}};
+    const std::map<int,Point> three_pos{{0,{0,0,0}},{1,{.33,.67,.2}},{2,{.33,.67,-.2}}};
+    const Cell period{4,2,1};
+    auto build_c=[&](int owner_rank,int owner_ranks) {
+        Input<double> out;
+        int id=0;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-2;x<2;++x) for (int y=-1;y<1;++y,++id) {
+                if (owner_ranks>1 && id%owner_ranks!=owner_rank) continue;
+                RI::Tensor<double> t({three_aux.at(a),three_ao.at(a),three_ao.at(b)});
+                for (std::size_t i=0;i<t.data->size();++i) {
+                    double v=double((id*5+i*3)%13+1)/23.;
+                    if (a==0 && b==0 && !x && !y && i==0) v=16.; // Exercise mixed direct + shared Close22
+                    if ((id+i)%3==0) v=-v;
+                    t.ptr()[i]=v;
+                }
+                out[a][{b,Cell{x,y,0}}]=std::move(t);
+            }
+        return out;
+    };
+    auto build_sym_w=[&](int owner_rank,int owner_ranks,double scale) {
+        Input<double> out;
+        int id=0;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-2;x<2;++x) for (int y=-1;y<1;++y,++id) {
+                if (owner_ranks>1 && id%owner_ranks!=owner_rank) continue;
+                const Key k=key(a,b,{x,y,0}), rev=reversed_key(k,period);
+                const bool flip=rev<k;
+                const Key canon=flip ? rev : k;
+                const auto m=three_aux.at(a), n=three_aux.at(b);
+                RI::Tensor<double> t({m,n});
+                for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
+                    const std::size_t ci=(rev==k) ? std::min(i,j) : (flip ? j : i);
+                    const std::size_t cj=(rev==k) ? std::max(i,j) : (flip ? i : j);
+                    const int seed=(canon[0]*7+canon[1]*13+(canon[2]+4)*5+(canon[3]+4)*11+int(ci*17+cj*19))%29;
+                    t.ptr()[i*n+j]=scale*double(seed-14)/31.;
+                }
+                out[a][{b,Cell{x,y,0}}]=std::move(t);
+            }
+        return out;
+    };
+    auto build_g=[&](int owner_rank,int owner_ranks,int salt) {
+        Input<double> out;
+        int id=0;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-2;x<2;++x) for (int y=-1;y<1;++y,++id) {
+                if (owner_ranks>1 && id%owner_ranks!=owner_rank) continue;
+                const auto m=three_ao.at(a), n=three_ao.at(b);
+                RI::Tensor<double> t({m,n});
+                for (std::size_t i=0;i<m*n;++i) {
+                    double v=double((id*3+i*7+salt*11)%19+1)/29.;
+                    if ((id+i+salt)%2) v=-v;
+                    t.ptr()[i]=v;
+                }
+                out[a][{b,Cell{x,y,0}}]=std::move(t);
+            }
+        return out;
+    };
+
+    PeriodicGW<double> gw(three_ao,three_aux);
+    gw.use_gpu(gpu);
+    gw.prefer_compact_gpu();
+    gw.set_parallel(MPI_COMM_WORLD,three_pos,lattice,period);
+    gw.set_Cs(build_c(rank,ranks),0.);
+    gw.set_Ws(build_sym_w(rank,ranks,1.),0.);
+    gw.set_Gs_pair(build_g(rank,ranks,1),build_g(rank,ranks,2),0.,{"p","m"});
+    std::array<Input<double>,2> paired;
+    const bool did_pair=gw.try_cal_Sigmas_pair("","",{"p","m"},paired);
+    if (gw.can_try_Sigmas_pair() && !did_pair)
+        throw std::runtime_error("3-atom non-uniform paired GW was declined");
+    if (!did_pair) {
+        gw.cal_Sigmas({"","","p"}); paired[0]=gw.Sigmas;
+        gw.cal_Sigmas({"","","m"}); paired[1]=gw.Sigmas;
+    }
+    std::array<Input<double>,2> ref;
+    if (!rank) {
+        for (int s:{0,1}) {
+            RI::GW<int,int,3,double> orig;
+            orig.set_parallel(MPI_COMM_SELF,three_pos,lattice,period);
+            orig.set_symmetry(false,{});
+            orig.set_Cs(build_c(0,1),0.);
+            orig.set_Ws(build_sym_w(0,1,1.),0.);
+            orig.set_Gs(build_g(0,1,s+1),0.);
+            orig.cal_Sigmas();
+            ref[s]=std::move(orig.Sigmas);
+        }
+    }
+    double err=0;
+    int bad=0;
+    for (int s:{0,1}) {
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-2;x<2;++x) for (int y=-1;y<1;++y) {
+                const auto k=std::make_pair(b,Cell{x,y,0});
+                const auto p=three_ao.at(a), q=three_ao.at(b);
+                int present=paired[s].count(a) && paired[s].at(a).count(k);
+                std::vector<double> vals(p*q);
+                if (present) std::copy_n(paired[s].at(a).at(k).ptr(),p*q,vals.data());
+                MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE,vals.data(),int(p*q),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+                if (present!=1) bad=1;
+                if (!rank) {
+                    const auto& expected=ref[s].at(a).at(k);
+                    for (std::size_t i=0;i<p*q;++i) {
+                        const double d=std::abs(vals[i]-expected.ptr()[i]);
+                        if (!std::isfinite(d)) bad=1;
+                        err=std::max(err,d);
+                    }
+                }
+            }
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&err,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"three-atom non-uniform real W folding ranks="<<ranks<<" gpu="<<gpu
+                        <<" max_abs="<<err<<" bad="<<bad<<std::endl;
+    if (bad || !(err<=1.e-10)) throw std::runtime_error("3-atom non-uniform GW mismatch");
+
+    // Localized (home-cell) C with dense symmetric W exercises real W halo
+    // transpose folding on multi-rank row GPU (partners cover all atom pairs).
+    auto build_local_c=[&](int owner_rank,int owner_ranks) {
+        Input<double> out;
+        int id=0;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b,++id) {
+            if (owner_ranks>1 && id%owner_ranks!=owner_rank) continue;
+            RI::Tensor<double> t({three_aux.at(a),three_ao.at(a),three_ao.at(b)});
+            for (std::size_t i=0;i<t.data->size();++i)
+                t.ptr()[i]=double(int((id*7+i*3)%13)-6)/19.;
+            out[a][{b,Cell{0,0,0}}]=std::move(t);
+        }
+        return out;
+    };
+    PeriodicGW<double> gw_fold(three_ao,three_aux);
+    gw_fold.use_gpu(gpu);
+    gw_fold.prefer_compact_gpu();
+    gw_fold.set_parallel(MPI_COMM_WORLD,three_pos,lattice,period);
+    gw_fold.set_Cs(build_local_c(rank,ranks),0.);
+    gw_fold.set_Ws(build_sym_w(rank,ranks,1.),0.);
+    gw_fold.set_Gs_pair(build_g(rank,ranks,3),build_g(rank,ranks,4),0.,{"p","m"});
+    std::array<Input<double>,2> folded_out;
+    if (!gw_fold.try_cal_Sigmas_pair("","",{"p","m"},folded_out)) {
+        gw_fold.cal_Sigmas({"","","p"}); folded_out[0]=gw_fold.Sigmas;
+        gw_fold.cal_Sigmas({"","","m"}); folded_out[1]=gw_fold.Sigmas;
+    }
+    unsigned long long folded_total=0;
+#if DDLA_HAS_GPU
+    if (gpu && gw_fold.uses_compact_gpu()) {
+        folded_total=gw_fold.compact_profile().folded_w;
+        MPI_Allreduce(MPI_IN_PLACE,&folded_total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    }
+#endif
+    std::array<Input<double>,2> fold_ref;
+    if (!rank) {
+        for (int s:{0,1}) {
+            RI::GW<int,int,3,double> orig;
+            orig.set_parallel(MPI_COMM_SELF,three_pos,lattice,period);
+            orig.set_symmetry(false,{});
+            orig.set_Cs(build_local_c(0,1),0.);
+            orig.set_Ws(build_sym_w(0,1,1.),0.);
+            orig.set_Gs(build_g(0,1,s+3),0.);
+            orig.cal_Sigmas();
+            fold_ref[s]=std::move(orig.Sigmas);
+        }
+    }
+    double fold_err=0;
+    int fold_bad=0;
+    for (int s:{0,1}) {
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+            for (int x=-2;x<2;++x) for (int y=-1;y<1;++y) {
+                const auto k=std::make_pair(b,Cell{x,y,0});
+                const auto p=three_ao.at(a), q=three_ao.at(b);
+                int present=folded_out[s].count(a) && folded_out[s].at(a).count(k);
+                std::vector<double> vals(p*q);
+                if (present) std::copy_n(folded_out[s].at(a).at(k).ptr(),p*q,vals.data());
+                MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE,vals.data(),int(p*q),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+                if (present!=1) fold_bad=1;
+                if (!rank) {
+                    const auto& expected=fold_ref[s].at(a).at(k);
+                    for (std::size_t i=0;i<p*q;++i) {
+                        const double d=std::abs(vals[i]-expected.ptr()[i]);
+                        if (!std::isfinite(d)) fold_bad=1;
+                        fold_err=std::max(fold_err,d);
+                    }
+                }
+            }
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&fold_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&fold_err,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"localized-C real W folding ranks="<<ranks<<" gpu="<<gpu
+                        <<" folded_w="<<folded_total<<" max_abs="<<fold_err<<" bad="<<fold_bad<<std::endl;
+    if (fold_bad || !(fold_err<=1.e-10)) throw std::runtime_error("localized-C real W folding mismatch");
+}
+
 }
 void check_real_coefficients() {
     using namespace periodic_detail;
@@ -1981,6 +2228,7 @@ int main(int argc,char** argv) {
         verify<std::complex<double>>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
         gw_stars<double>(rank,ranks,gpu);
         gw_stars<std::complex<double>>(rank,ranks,gpu);
+        check_three_atom_real_folding(rank,ranks,gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             check_stage_cache(rank,ranks);

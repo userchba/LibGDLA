@@ -96,4 +96,28 @@ void exchange_periodic_ccl(PeriodicCCL* ccl, void* stream,
 #endif
 }
 
+void broadcast_periodic_ccl(PeriodicCCL* ccl, void* stream,
+                            const PeriodicCCLBroadcast* ops, std::size_t count) {
+    if (!count) return;
+#if defined(GDLA_HAS_PANEL_CCL)
+    if (!ccl || !ccl->comm)
+        throw std::logic_error("Periodic GPU broadcast requires an active CCL communicator");
+    auto gpu_stream = static_cast<gpuStream_t>(stream);
+    check_ccl(ncclGroupStart(), "periodic CCL broadcast ncclGroupStart");
+    ncclResult_t op_status = ncclSuccess;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!ops[i].bytes) continue;
+        ncclResult_t r = ncclBroadcast(ops[i].ptr, ops[i].ptr, ops[i].bytes,
+                                       ncclChar, ops[i].root, ccl->comm, gpu_stream);
+        if (op_status == ncclSuccess && r != ncclSuccess) op_status = r;
+    }
+    ncclResult_t end_status = ncclGroupEnd();
+    check_ccl(op_status, "periodic CCL broadcast");
+    check_ccl(end_status, "periodic CCL broadcast ncclGroupEnd");
+#else
+    (void)ccl; (void)stream; (void)ops;
+    throw std::runtime_error("Periodic GPU broadcast requires GDLA_ENABLE_CCL=ON");
+#endif
+}
+
 } // namespace gdla::contractions::periodic_detail

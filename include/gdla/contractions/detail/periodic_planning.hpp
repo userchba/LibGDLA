@@ -258,8 +258,9 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
         }
         first += group;
     }
-    // Waves of equal rows remove the unequal group sizes below.
-    if (!waves.empty() && gw_row_load(waves,ranks,width) < gw_row_load(owners,ranks,width))
+    // Waves of equal rows remove the unequal group sizes below (and break
+    // exact ties, e.g. 3 rows on 4 ranks, in favor of balanced waves).
+    if (!waves.empty() && gw_row_load(waves,ranks,width) <= gw_row_load(owners,ranks,width))
         return waves;
     // Uneven atom sizes or sparse rows can defeat the locality gain.
     if (peak * ranks > 1.25 * total) {

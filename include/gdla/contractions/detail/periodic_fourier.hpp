@@ -92,7 +92,15 @@ public:
         return std::polar(1., 2*std::acos(-1.)*(p[0]*r[0]+p[1]*r[1]+p[2]*r[2]));
     }
     void sum(Tile& t) const {
-        MPI_Allreduce(MPI_IN_PLACE, t.ptr(), count(t.shape), datatype<Z>(), MPI_SUM, comm);
+        sum_contiguous(t.ptr(), static_cast<std::size_t>(count(t.shape)));
+    }
+    void sum_contiguous(Z* ptr, std::size_t n) const {
+        while (n) {
+            const int chunk = static_cast<int>(std::min<std::size_t>(n, INT_MAX));
+            MPI_Allreduce(MPI_IN_PLACE, ptr, chunk, datatype<Z>(), MPI_SUM, comm);
+            ptr += chunk;
+            n -= static_cast<std::size_t>(chunk);
+        }
     }
     void product(bool ta, bool tb, int m, int n, int inner, const Z* left,
                  const Z* right, Z* out, bool add=false) {

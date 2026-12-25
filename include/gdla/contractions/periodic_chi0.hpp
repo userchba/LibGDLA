@@ -225,7 +225,14 @@ public:
         std::unique_ptr<ChiProducts<T>> blas;
 #if DDLA_HAS_GPU
         bool use_mpi=true;
-#if GDLA_HAS_PERIODIC_CCL && GDLA_HAS_DDLA_BUFFER_COMMUNICATION && !GDLA_HAS_PERIODIC_MPI
+        bool use_periodic_ccl=false;
+#if GDLA_HAS_PERIODIC_CCL && !GDLA_HAS_PERIODIC_MPI
+        if (gpu_ && shared_x) {
+            // Use grouped PeriodicCCL broadcasts without duplicating a DDLA RCCL comm.
+            use_periodic_ccl=true;
+            use_mpi=true;
+        }
+#elif GDLA_HAS_PERIODIC_CCL && GDLA_HAS_DDLA_BUFFER_COMMUNICATION && !GDLA_HAS_PERIODIC_MPI
         // Opt-in CCL-only builds can share X through their existing DDLA queue.
         use_mpi=!shared_x;
 #endif
@@ -235,6 +242,10 @@ public:
         verdict.run([&] { blas=std::make_unique<ChiProducts<T>>(gpu_); });
 #endif
         verdict.agree();
+#if DDLA_HAS_GPU
+        if (use_periodic_ccl && blas) blas->init_ccl(next->value);
+        device_closures_.reset();
+#endif
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         mirror_=mirror; dispatch_={}; path_={};
@@ -257,6 +268,9 @@ public:
         if (!comm_) throw std::logic_error("Set up periodic parallelism before X stars");
         stars.validate(comm_->value,period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
         stars_=std::move(stars);
+#if DDLA_HAS_GPU
+        if (device_closures_) device_closures_->invalidate_stars();
+#endif
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
         auto store=inputs(periodic_detail::C,input,threshold);
@@ -273,7 +287,8 @@ public:
         // the new C or none does.
         std::map<std::string,CInput> next;
         periodic_detail::Verdict verdict(comm_->value);
-        verdict.run([&] { next.emplace(name,CInput{std::move(store),real!=0}); });
+        const std::uint64_t version=++next_c_version_;
+        verdict.run([&] { next.emplace(name,CInput{std::move(store),real!=0,version,false}); });
         verdict.agree();
         invalidate_sites(name);
         cs_.erase(name);
@@ -356,7 +371,7 @@ private:
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
-        const auto& c_input=cs_.at(names[0]);
+        auto& c_input=cs_.at(names[0]);
         blas_->real_c=std::is_same_v<T,std::complex<double>> && c_input.real;
         const auto& cs_store=c_input.store;
         const auto& pos_store=positive_.at(names[1]);
@@ -382,6 +397,9 @@ private:
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             plan_.reset();
             plan_stats_={};
+#if DDLA_HAS_GPU
+            device_closures_.reset();
+#endif
             chi0s.swap(result);
             dispatch_=route;
             path_=path;
@@ -392,6 +410,7 @@ private:
         ledger.reset_peaks(memory_report_);
         ledger.mark("begin");
         Verdict verdict(comm_->value);
+        bool modifying_sites=false;
         try {
             // Identical signed directories have identical dependency sets.
             // Their numerical tiles and transfers remain independent.
@@ -425,8 +444,10 @@ private:
             const auto& right_set=plan.right_all[rank_];
             auto ready=[&](int a) {
                 const auto it=cached_sites_.find(a);
-                if (it==cached_sites_.end()) return false;
-                if (held.count(a) && it->second.left.empty()) return false;
+                if (it==cached_sites_.end() || it->second.version!=c_input.version) return false;
+                if (held.count(a)) {
+                    if (blas_->uses_gpu() ? !it->second.on_device : it->second.left.empty()) return false;
+                }
                 return !(right_c && right_set.count(a) && it->second.right.empty());
             };
             bool cache_hit=cached_c_store_==&cs_store;
@@ -434,7 +455,29 @@ private:
             int all_cached=cache_hit ? 1 : 0;
             MPI_Allreduce(MPI_IN_PLACE,&all_cached,1,MPI_INT,MPI_MIN,comm_->value);
             if (!all_cached) {
-                if (cached_c_store_!=&cs_store) clear_site_cache();
+                if (cached_c_store_!=&cs_store) {
+#if DDLA_HAS_GPU
+                    if (cached_c_store_ && blas_->uses_gpu()) {
+                        for (auto& entry : cs_) {
+                            auto& cin = entry.second;
+                            if (&cin.store==cached_c_store_ && cin.dropped_local) {
+                                verdict.run([&] { restore_local_from_device(cin); });
+                                verdict.agree();
+                                break;
+                            }
+                        }
+                    }
+#endif
+                    clear_site_cache();
+                } else {
+#if DDLA_HAS_GPU
+                    if (c_input.dropped_local && blas_->uses_gpu()) {
+                        verdict.run([&] { restore_local_from_device(c_input); });
+                        verdict.agree();
+                    }
+#endif
+                }
+                modifying_sites=true;
                 // Fetch only the C keys of the atoms each rank holds. First drop the
                 // packed C of atoms this rank no longer holds, so that the cache stays
                 // bounded when the held atoms change between calls; one agreement
@@ -442,11 +485,12 @@ private:
                 std::vector<std::set<Key>> want_c;
                 verdict.run([&] {
                     for (auto& [atom,site]:cached_sites_) {
-                        if (held.count(atom) || (site.left.empty() && site.right.empty())) continue;
+                        if (held.count(atom) || (site.left.empty() && site.right.empty() && !site.on_device)) continue;
                         auto shape=chi_site_shape<T>(site.aux,site.ao,plan.c_by_atom.at(atom),ao_);
-                        // Device copies are keyed by the host panels freed below.
-                        blas_->invalidate_coefficients();
-                        cached_left_bytes_-=site.left.size()*sizeof(T);
+                        shape.atom=atom;
+                        shape.version=c_input.version;
+                        blas_->erase_coefficient(site.coeff_key());
+                        cached_left_bytes_-=site_left_bytes(site);
                         cached_right_bytes_-=site.right.size()*sizeof(T);
                         site=std::move(shape);
                         left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
@@ -464,9 +508,7 @@ private:
                 verdict.run([&] {
                     ChiTimer timer(ChiPhase::Pack);
                     // Pack one atom at a time and drop its fetched tiles at once, so the
-                    // fetched copy and the packed panels never coexist in full. A packed
-                    // site stays as it is, so GPU coefficient pointers stay valid; a
-                    // shape-only site, or one now lacking its right layout, is replaced.
+                    // fetched copy and the packed panels never coexist in full.
                     for (auto it=fetched_c.begin();it!=fetched_c.end();) {
                         const int atom=it->first[0];
                         auto end=it;
@@ -474,14 +516,16 @@ private:
                         for (;end!=fetched_c.end() && end->first[0]==atom;++end) tiles.push_back(&*end);
                         if (!ready(atom)) {
                             auto site=pack_chi_site(tiles,right_c && right_set.count(atom));
+                            site.atom=atom;
+                            site.version=c_input.version;
                             const auto old=cached_sites_.find(atom);
                             if (old!=cached_sites_.end()) {
-                                // A replaced left panel may have a device copy keyed by its address.
-                                if (!old->second.left.empty()) blas_->invalidate_coefficients();
-                                cached_left_bytes_-=old->second.left.size()*sizeof(T);
+                                if (!old->second.left.empty() || old->second.on_device)
+                                    blas_->erase_coefficient(old->second.coeff_key());
+                                cached_left_bytes_-=site_left_bytes(old->second);
                                 cached_right_bytes_-=old->second.right.size()*sizeof(T);
                             }
-                            cached_left_bytes_+=site.left.size()*sizeof(T);
+                            cached_left_bytes_+=site_left_bytes(site);
                             cached_right_bytes_+=site.right.size()*sizeof(T);
                             cached_sites_.insert_or_assign(atom,std::move(site));
                             left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
@@ -491,12 +535,34 @@ private:
                         fetched_charge.set(tile_bytes(fetched_c));
                     }
                     for (int a:plan.needed_c_all[rank_])
-                        if (!cached_sites_.count(a))
-                            cached_sites_.emplace(a,chi_site_shape<T>(int(aux_.at(a)),int(ao_.at(a)),plan.c_by_atom.at(a),ao_));
+                        if (!cached_sites_.count(a)) {
+                            auto shape=chi_site_shape<T>(int(aux_.at(a)),int(ao_.at(a)),plan.c_by_atom.at(a),ao_);
+                            shape.atom=a;
+                            shape.version=c_input.version;
+                            cached_sites_.emplace(a,std::move(shape));
+                        }
+#if DDLA_HAS_GPU
+                    // Upload held sites to device once (keyed by (atom, version)) and
+                    // release the redundant host panels while retaining their logical
+                    // CLeft ledger charge until the site is evicted.
+                    if (blas_->uses_gpu()) {
+                        for (int a:held) {
+                            auto& site=cached_sites_.at(a);
+                            if (site.on_device) continue;
+                            if (blas_->real_c)
+                                blas_->upload_real_left(site.coeff_key(),site.left.data(),site.left.size());
+                            else
+                                blas_->upload_left(site.coeff_key(),site.left.data(),site.left.size());
+                            site.on_device=true;
+                            std::vector<T>().swap(site.left);
+                        }
+                    }
+#endif
                     cached_c_store_=&cs_store;
                     ledger.mark("c_packed");
                 });
                 verdict.agree();
+                modifying_sites=false;
             }
 
             // Fetch only the G+ and G- tiles needed by each rank's half-contractions and direct closures.
@@ -510,14 +576,20 @@ private:
             const auto& right=plan.right_all[rank_];
             MPI_Comm x_comm=MPI_COMM_NULL;
 #if DDLA_HAS_GPU
-            std::unique_ptr<ChiDeviceClosures<T>> device_closures;
+            bool use_device_closures=false;
+            struct ClosuresGuard {
+                ChiDeviceClosures<T>* ptr=nullptr;
+                ~ClosuresGuard() { if (ptr) ptr->end_call(); }
+            } closures_guard;
             verdict.run([&] {
                 // With held C every rank must take part in the shared X batches.
                 if (blas_->uses_gpu() && (!plan.local.empty() || !plan.producers.empty())) {
-                    auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
-                    if (!candidate->begin(plan.local,cs,device_out_words_))
+                    if (!device_closures_)
+                        device_closures_=std::make_unique<ChiDeviceClosures<T>>(*blas_);
+                    if (!device_closures_->begin(plan.local,cs,device_out_words_))
                         throw std::runtime_error("Periodic chi0 GPU output exceeds device budget");
-                    device_closures=std::move(candidate);
+                    closures_guard.ptr=device_closures_.get();
+                    use_device_closures=true;
                 }
             });
 #endif
@@ -527,7 +599,7 @@ private:
                 verdict.agree();
                 int ready=!blas_->uses_gpu();
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
-                if (blas_->uses_gpu()) ready=device_closures!=nullptr;
+                if (blas_->uses_gpu()) ready=use_device_closures;
 #endif
                 MPI_Allreduce(MPI_IN_PLACE,&ready,1,MPI_INT,MPI_MIN,comm_->value);
                 if (ready) x_comm=comm_->value;
@@ -570,12 +642,12 @@ private:
                 if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
-                        if (!device_closures) return;
+                        if (!use_device_closures) return;
                         if (!plan.producers.empty() && !share)
                             throw std::logic_error("Periodic chi0 holds part of C without shared X");
-                        if (!device_closures->add_resident_group(cs,left,right,ao_,period_,signs,stream_y,x_comm,
-                                                                device_x_words_,demand,stars,route.restored_x,
-                                                                plan.producers.empty() ? nullptr : &plan.producers))
+                        if (!device_closures_->add_resident_group(cs,left,right,ao_,period_,signs,stream_y,x_comm,
+                                                                 device_x_words_,demand,stars,route.restored_x,
+                                                                 plan.producers.empty() ? nullptr : &plan.producers))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
 #else
                         throw std::runtime_error("Periodic chi0 GPU requires device-resident kernels");
@@ -666,9 +738,9 @@ private:
             }
             verdict.run([&] {
 #if DDLA_HAS_GPU
-                if (device_closures) {
-                    device_closures->finish(result);
-                    if (const char* transport=device_closures->shared_x_transport())
+                if (use_device_closures) {
+                    device_closures_->finish(result);
+                    if (const char* transport=device_closures_->shared_x_transport())
                         path={"shared-x",transport};
                 }
 #endif
@@ -681,11 +753,36 @@ private:
                 ledger.mark("mirrored");
             });
             verdict.agree();
+#if DDLA_HAS_GPU
+            // Drop redundant host C store once every atom of this C is resident on
+            // device on every rank (reversible via restore_local_from_device if needed).
+            if (blas_->uses_gpu() && !c_input.dropped_local) {
+                int all_atoms_on_device=1;
+                for (const auto& [atom,keys]:plan.c_by_atom) {
+                    const auto it=cached_sites_.find(atom);
+                    if (it==cached_sites_.end() || !it->second.on_device ||
+                        it->second.version!=c_input.version) {
+                        all_atoms_on_device=0;
+                        break;
+                    }
+                }
+                MPI_Allreduce(MPI_IN_PLACE,&all_atoms_on_device,1,MPI_INT,MPI_MIN,comm_->value);
+                if (all_atoms_on_device) {
+                    c_input.store.local.clear();
+                    c_input.dropped_local=true;
+                }
+            }
+#endif
             if (memory_report_) ledger.report(comm_->value,"cal_chi0s");
             plan_stats_=stats;
         } catch (...) {
             plan_.reset();
+#if DDLA_HAS_GPU
+            device_closures_.reset();
+            if (!blas_->uses_gpu() || modifying_sites) clear_site_cache();
+#else
             clear_site_cache();
+#endif
             throw;
         }
         chi0s.swap(result);
@@ -856,7 +953,8 @@ private:
     static std::size_t add_mirrors(const std::vector<Key>& local,const std::map<Key,Key>& mirrors,
                                    bool conjugate,Native& result) {
         using namespace periodic_detail;
-        std::size_t added=0;
+        struct Job { const T* src; T* dst; std::size_t rows,cols; };
+        std::vector<Job> jobs;
         for (const auto& k:local) {
             const auto m=mirrors.find(k);
             if (m==mirrors.end()) continue;
@@ -866,20 +964,26 @@ private:
             if (tile==row->second.end()) continue;
             const auto& source=tile->second;
             const std::size_t rows=source.shape[0],cols=source.shape[1];
-            RI::Tensor<T> target({cols,rows});
+            const auto& mirror=m->second;
+            auto [it,fresh]=result[mirror[0]].emplace(std::make_pair(mirror[1],cell(mirror)),
+                                                      RI::Tensor<T>({cols,rows}));
+            jobs.push_back({source.ptr(),it->second.ptr(),rows,cols});
+        }
+        parallel_tiles(jobs.size(),[&](std::size_t idx) {
+            const auto& job=jobs[idx];
+            const std::size_t rows=job.rows,cols=job.cols;
+            const T* src=job.src;
+            T* dst=job.dst;
             constexpr std::size_t edge=32;
             for (std::size_t i0=0;i0<rows;i0+=edge) for (std::size_t j0=0;j0<cols;j0+=edge)
                 for (std::size_t i=i0;i<std::min(rows,i0+edge);++i)
                     for (std::size_t j=j0;j<std::min(cols,j0+edge);++j)
-                        target.ptr()[j*rows+i]=source.ptr()[i*cols+j];
+                        dst[j*rows+i]=src[i*cols+j];
             if constexpr (!std::is_floating_point_v<T>)
                 if (conjugate)
-                    for (std::size_t i=0;i<rows*cols;++i) target.ptr()[i]=std::conj(target.ptr()[i]);
-            const auto& mirror=m->second;
-            result[mirror[0]].emplace(std::make_pair(mirror[1],cell(mirror)),std::move(target));
-            ++added;
-        }
-        return added;
+                    for (std::size_t i=0;i<rows*cols;++i) dst[i]=std::conj(dst[i]);
+        });
+        return jobs.size();
     }
     std::size_t output_bytes(const std::vector<Key>& keys) const {
         std::size_t bytes=0;
@@ -907,6 +1011,10 @@ private:
 #else
         return 0;
 #endif
+    }
+    static std::size_t site_left_bytes(const periodic_detail::ChiSite<T>& site) noexcept {
+        return !site.left.empty() ? site.left.size()*sizeof(T)
+                                  : (site.on_device ? site.panel_size()*sizeof(T) : 0);
     }
     void clear_site_cache() {
         cached_left_bytes_=cached_right_bytes_=0;
@@ -948,18 +1056,27 @@ private:
                     recv_items[owner].emplace_back(k,count(shape(field,k,ao_,aux_)));
                 }
             }
+            struct SendCopy { const T* src; int peer; std::size_t off; int n; };
+            std::vector<SendCopy> send_copies;
+            std::map<int,std::size_t> send_sizes;
             for (int r=0; r<ranks_; ++r) {
                 if (r==rank_) continue;
                 for (const auto& k:want[r]) {
                     if (store.owner.at(k)!=rank_) continue;
                     const auto& t=store.local.at(k);
                     const int n=count(t.shape);
-                    auto& buf=send_bufs[r];
-                    const auto off=buf.size();
-                    buf.resize(off+static_cast<std::size_t>(n));
-                    std::copy_n(t.ptr(),n,buf.data()+off);
+                    auto& off=send_sizes[r];
+                    send_copies.push_back({t.ptr(),r,off,n});
+                    off+=static_cast<std::size_t>(n);
                 }
             }
+            for (const auto& [peer,tot]:send_sizes) send_bufs[peer].resize(tot);
+            std::vector<T*> send_dsts(send_copies.size());
+            for (std::size_t i=0;i<send_copies.size();++i)
+                send_dsts[i]=send_bufs.at(send_copies[i].peer).data()+send_copies[i].off;
+            parallel_tiles(send_copies.size(),[&](std::size_t i) {
+                std::copy_n(send_copies[i].src,send_copies[i].n,send_dsts[i]);
+            });
             std::size_t total_reqs=0;
             auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
             for (const auto& [peer,items]:recv_items) {
@@ -993,20 +1110,56 @@ private:
             i+=static_cast<std::size_t>(n);
         }
         verdict.run([&] {
+            struct UnpackCopy { const T* src; T* dst; int n; };
+            std::vector<UnpackCopy> copies;
             for (const auto& [peer,items]:recv_items) {
                 const auto& buf=recv_bufs.at(peer);
                 std::size_t off=0;
                 for (const auto& [k,n]:items) {
-                    RI::Tensor<T> t(shape(field,k,ao_,aux_));
-                    std::copy_n(buf.data()+off,n,t.ptr());
-                    out.emplace(k,std::move(t));
+                    auto [it,fresh]=out.emplace(k,RI::Tensor<T>(shape(field,k,ao_,aux_)));
+                    copies.push_back({buf.data()+off,it->second.ptr(),n});
                     off+=static_cast<std::size_t>(n);
                 }
             }
+            parallel_tiles(copies.size(),[&](std::size_t i) {
+                std::copy_n(copies[i].src,copies[i].n,copies[i].dst);
+            });
         });
         verdict.agree();
         return out;
     }
+
+    struct CInput {
+        Store store;
+        bool real=true;  // Every rank's C is real.
+        std::uint64_t version=0;
+        bool dropped_local=false;
+    };
+#if DDLA_HAS_GPU
+    void restore_local_from_device(CInput& c_in) {
+        if (!c_in.dropped_local) return;
+        std::map<int,std::vector<Key>> owned_by_atom;
+        for (const auto& [k,owner]:c_in.store.owner)
+            if (owner==rank_) owned_by_atom[k[0]].push_back(k);
+        std::vector<T> panel;
+        for (const auto& [atom,keys]:owned_by_atom) {
+            const auto& site=cached_sites_.at(atom);
+            blas_->download_left(site.coeff_key(),site.panel_size(),panel);
+            std::map<Key,const periodic_detail::ChiNeighbor*> lookup;
+            for (const auto& e:site.neighbors) lookup.emplace(e.key,&e);
+            const std::size_t rows=std::size_t(site.aux)*site.ao,width=std::size_t(site.width);
+            for (const auto& k:keys) {
+                const auto& e=*lookup.at(k);
+                RI::Tensor<T> tile({std::size_t(site.aux),std::size_t(site.ao),std::size_t(e.width)});
+                const std::size_t w=std::size_t(e.width);
+                for (std::size_t r=0;r<rows;++r)
+                    std::copy_n(panel.data()+r*width+std::size_t(e.offset),w,tile.ptr()+r*w);
+                c_in.store.local.emplace(k,std::move(tile));
+            }
+        }
+        c_in.dropped_local=false;
+    }
+#endif
 
     Basis ao_,aux_;
     Cell period_{};
@@ -1030,11 +1183,12 @@ private:
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;
+#if DDLA_HAS_GPU
+    // Declared after blas_ so device buffers are retired before the GPU queue.
+    std::unique_ptr<periodic_detail::ChiDeviceClosures<T>> device_closures_;
+#endif
     // C and its realness are stored together so that one map update covers both.
-    struct CInput {
-        Store store;
-        bool real=true;  // Every rank's C is real.
-    };
+    std::uint64_t next_c_version_=0;
     std::map<std::string,CInput> cs_;
     std::map<std::string,Store> positive_,negative_;
     const Store* cached_c_store_=nullptr;
