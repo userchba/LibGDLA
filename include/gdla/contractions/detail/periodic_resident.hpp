@@ -20,9 +20,22 @@ void permute_gw_coeff(void* stream,void* scratch,void* block,int bytes,
 
 // Wall times on this rank. Product time includes batched argument uploads
 // and the existing queue fences. No extra barriers or device events.
+// The arrays below split those totals without adding timers of their own
+// kind. Stage arrays are indexed by Stage. stage_products and stage_flops
+// cover the batched GEMM engine, not the packed CG kernels, and count
+// FLOPs as issued (8 per complex, 2 per real multiply-add). stage_agreement
+// is the wait at the agreements after a stage, i.e. the skew it leaves
+// behind; setup_agreement holds those before the first stage. Site arrays
+// are indexed by exchanged field (C, W, G, X, Y, H, returned Sigma, partner
+// G) and count only the CCL route: site_wait is the time in the exchange's
+// own agreements, site_bytes and site_offnode the bytes this rank sends in
+// total and to ranks on other nodes.
 struct ResidentGWProfile {
     double plan=0,exchange=0,agreement=0,products=0,packed_cg=0,local_work=0;
     std::array<double,7> stages{};
+    std::array<double,7> stage_products{},stage_flops{},stage_agreement{};
+    std::array<double,8> site_exchange{},site_wait{},site_bytes{},site_offnode{};
+    double setup_agreement=0;
     std::size_t cached=0,streamed=0,slices=0,green=0;
     bool reused=false,padded=false,row_policy=false;
     bool reused_w=false,reused_x=false,reversed_close12=false;
@@ -47,6 +60,18 @@ struct GWInterval {
     double& seconds;
     double start=MPI_Wtime();
     ~GWInterval() { seconds+=MPI_Wtime()-start; }
+};
+
+// Product time, also booked to the active stage when there is one.
+struct GWProductInterval {
+    ResidentGWProfile& profile;
+    int stage;
+    double start=MPI_Wtime();
+    ~GWProductInterval() {
+        const double d=MPI_Wtime()-start;
+        profile.products+=d;
+        if (stage>=0) profile.stage_products[stage]+=d;
+    }
 };
 
 inline bool gw_finish_slices(bool waves,bool local,std::size_t slices) {
@@ -121,6 +146,13 @@ class PeriodicDevice {
     static double* lanes(T* p) { return reinterpret_cast<double*>(p); }
     std::array<std::optional<PairArgs>,8> pair_args_;
     std::size_t pending_pairs_=0;
+    int stage_=-1;
+
+    template<class... Batches>
+    void count_flops(Batches&... b) {
+        const double f=(b.take_flops()+...);
+        if (stage_>=0) profile.stage_flops[stage_]+=f;
+    }
 
     void ensure_ones(std::size_t n) {
         if (ones_.size()>=n) return;
@@ -135,6 +167,8 @@ public:
     }
     ResidentGWProfile profile;
     gpu::Queue queue() const { return queue_; }
+    // Book later product time and FLOPs to this stage (-1: none).
+    void set_stage(int s) noexcept { stage_=s; }
     using View=typename Loop3Arena<T>::View;
     explicit PeriodicDevice(gpu::Queue q)
         :queue_(q),tmp_(q),partials_(q),ones_(q),first_(q),second_(q),reduce_(q),units_(q) {}
@@ -147,7 +181,7 @@ public:
     }
     void finish_pairs(bool force=false) {
         if (!pending_pairs_ && !force) return;
-        GWInterval timer{profile.products};
+        GWProductInterval timer{profile,stage_};
         gpu::sync(queue_);
         pending_pairs_=0;
     }
@@ -201,13 +235,15 @@ public:
             if (other_g) apply.add(j*v,g.shape[1],p,tmp,other_g,other_h(t.out).ptr);
             tmp+=p*j*v;
         }
-        GWInterval timer{profile.products};
+        GWProductInterval timer{profile,stage_};
         // Count the slot before launching so an exception after the
         // first upload also drains the queue before the arenas unwind.
         if (other_g) ++pending_pairs_;
         if (real) slot->real->launch(queue_);
         else cw.launch();
         apply.launch(T(1));
+        if (real) count_flops(slot->real->product,apply);
+        else count_flops(cw,apply);
         if (!other_g) gpu::sync(queue_);
     }
 
@@ -241,12 +277,13 @@ public:
                 product(cw,apply,tmp,a,b,g,output(t.out));
                 tmp+=a.shape[1]*a.shape[2]*b.shape[1];
             }
-            GWInterval timer{profile.products};
+            GWProductInterval timer{profile,stage_};
             // Count the slot before launching so an exception after the
             // first upload also drains the queue before the arenas unwind.
             ++pending_pairs_;
             cw.launch();
             apply.launch(1);
+            count_flops(cw,apply);
         };
         if (real)
             fill(slot->real_cw,slot->real_apply,lanes(tmp_.data()),
@@ -337,10 +374,11 @@ public:
                 else real_second_.add(s,2*p,v*j,c,tmp+offset,partial);
             }
         }
-        GWInterval timer{profile.products};
+        GWProductInterval timer{profile,stage_};
         real_first_.launch();
         real_second_.launch();
         reduce_.launch(T(1)); gpu::sync(queue_);
+        count_flops(real_first_,real_second_,reduce_);
         profile.real_close_terms+=jobs;
     }
 
@@ -388,12 +426,14 @@ public:
         }
         slot->reduce.add(1,elements,int(n),ones_.data(),partials_.data(),plus.ptr);
         slot->reduce.add(1,elements,int(n),ones_.data(),partials_.data()+n*elements,minus.ptr);
-        GWInterval timer{profile.products};
+        GWProductInterval timer{profile,stage_};
         ++pending_pairs_;
         if (real) slot->real->launch(queue_);
         else slot->cw.launch();
         slot->apply.launch();
         slot->reduce.launch(T(1));
+        if (real) count_flops(slot->real->product,slot->apply,slot->reduce);
+        else count_flops(slot->cw,slot->apply,slot->reduce);
     }
 
     template<class Input,class Output>
@@ -471,10 +511,12 @@ public:
                 pi+=elements;
             }
         }
-        GWInterval timer{profile.products};
+        GWProductInterval timer{profile,stage_};
         first_.launch();
         if (ops.count==3) second_.launch();
-        reduce_.launch(T(1)); gpu::sync(queue_);
+        reduce_.launch(T(1));
+        count_flops(first_,second_,reduce_);
+        gpu::sync(queue_);
     }
 };
 
@@ -701,6 +743,7 @@ private:
     PeriodicLoop3Transport<T>& transport_;
     MPI_Comm comm_;
     int rank_,ranks_;
+    std::vector<int> node_;  // lowest world rank on each rank's node, for byte counts
     Cell period_;
     Basis ao_,aux_;
     const std::size_t limit_;
@@ -928,8 +971,28 @@ private:
 #endif
     }
 
-    std::unique_ptr<Arena> exchange(Slot s,Arena& local,Verdict& verdict,const Route* subset=nullptr) {
-        GWInterval timer{engine_.profile.exchange};
+    // Collective on comm_; computed on the first multi-rank CCL exchange.
+    const std::vector<int>& nodes() {
+        if (!node_.empty()) return node_;
+        MPI_Comm local;
+        MPI_Comm_split_type(comm_,MPI_COMM_TYPE_SHARED,rank_,MPI_INFO_NULL,&local);
+        int leader=rank_;
+        MPI_Bcast(&leader,1,MPI_INT,0,local);
+        MPI_Comm_free(&local);
+        node_.resize(ranks_);
+        MPI_Allgather(&leader,1,MPI_INT,node_.data(),1,MPI_INT,comm_);
+        return node_;
+    }
+    // site books the time and bytes; it defaults to the slot (see ResidentGWProfile).
+    std::unique_ptr<Arena> exchange(Slot s,Arena& local,Verdict& verdict,const Route* subset=nullptr,int site=-1) {
+        auto& prof=engine_.profile;
+        const auto at=static_cast<std::size_t>(site<0 ? int(s) : site);
+        GWInterval timer{prof.exchange};
+        GWInterval site_timer{prof.site_exchange[at]};
+        auto wait=[&] {
+            GWInterval w{prof.site_wait[at]};
+            verdict.agree();
+        };
         const auto& route=subset ? *subset : routes_[s];
         auto* ccl=transport_.ccl();
         if (!ccl)
@@ -978,12 +1041,21 @@ private:
             }
             outgoing.resize(packed);
         });
-        verdict.agree();
+        wait();
         if (ranks_==1) return halo;
+        const auto& node=nodes();
+        for (int r=0;r<ranks_;++r) {
+            const double b=double(gpu::bytes<T>(sizes[r]));
+            prof.site_bytes[at]+=b;
+            if (node[r]!=node[rank_]) prof.site_offnode[at]+=b;
+        }
         // With contiguous windows no pack buffer is needed. If every
         // sender qualifies, group all peer transfers in one CCL launch.
         int direct=outgoing.size()==0;
-        MPI_Allreduce(MPI_IN_PLACE,&direct,1,MPI_INT,MPI_MIN,comm_);
+        {
+            GWInterval w{prof.site_wait[at]};
+            MPI_Allreduce(MPI_IN_PLACE,&direct,1,MPI_INT,MPI_MIN,comm_);
+        }
         if (direct) {
             std::vector<PeriodicCCLTransfer> sends,recvs;
             verdict.run([&] {
@@ -993,13 +1065,13 @@ private:
                                                          gpu::bytes<T>(recv_sizes[r])});
                 }
             });
-            verdict.agree();
+            wait();
             verdict.run([&] {
                 exchange_periodic_ccl(ccl,ddla::ddlaGetStream(queue),
                                       sends.data(),sends.size(),recvs.data(),recvs.size());
                 gpu::sync(queue);
             });
-            verdict.agree();
+            wait();
             return halo;
         }
         // Rotate over peers to bound the outgoing buffer by the largest peer.
@@ -1027,7 +1099,7 @@ private:
                 if (off!=sizes[to]) throw std::logic_error("Inconsistent send window");
                 gpu::sync(queue);
             });
-            verdict.agree();
+            wait();
             verdict.run([&] {
                 PeriodicCCLTransfer send{to,spans[to] ? spans[to] : outgoing.data(),gpu::bytes<T>(sizes[to])};
                 PeriodicCCLTransfer recv{from,recv_sizes[from] ? halo->values.data()+recv_offsets[from] : nullptr,
@@ -1036,7 +1108,7 @@ private:
                                       &send,sizes[to]?1:0,&recv,recv_sizes[from]?1:0);
                 gpu::sync(queue);
             });
-            verdict.agree();
+            wait();
         }
         return halo;
     }
@@ -1623,9 +1695,19 @@ public:
         profile().real_cw=real_cw;
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
+        // Waits after a stage are booked to it (the skew it leaves); the
+        // product engine books to the same stage.
+        int current=-1;
+        auto enter=[&](Stage s) {
+            current=static_cast<int>(s);
+            engine_.set_stage(current);
+        };
         auto agree=[&] {
-            GWInterval timer{profile().agreement};
+            const double start=MPI_Wtime();
             verdict.agree();
+            const double d=MPI_Wtime()-start;
+            profile().agreement+=d;
+            (current<0 ? profile().setup_agreement : profile().stage_agreement[current])+=d;
         };
         try {
             for (const auto& work:work_) profile().cached+=work.size();
@@ -1728,6 +1810,7 @@ public:
             agree();
             std::unique_ptr<Arena> intermediate,halo,other_sigma,other_h,other_g_halo;
             auto stage=[&](Stage s,bool second=false,const Slice* slice=nullptr,bool last=true) {
+                enter(s);
                 auto dest=output_slot(s);
                 const bool reverse=s==Stage::Close12 && !right_output_.empty();
                 const bool moved=reverse || (s==Stage::Close22 && !close22_.empty());
@@ -2097,13 +2180,14 @@ public:
                     }
                 });
                 agree();
-                other_g_halo=exchange(Green,*partner,verdict);
+                other_g_halo=exchange(Green,*partner,verdict,nullptr,7);
                 std::unique_ptr<Arena> second_x,second_halo;
                 auto shared_slice=[&](const Slice& slice) {
                     // Keep only matching slices of X and their halos live.
                     stage(Stage::LeftCG,false,&slice);
                     auto x=std::move(intermediate),xh=std::move(halo);
                     stage(Stage::LeftCG,true,&slice);
+                    enter(Stage::Close22);
                     verdict.run([&] {
                         GWInterval stage_timer{profile().stages[static_cast<std::size_t>(Stage::Close22)]};
                         GWInterval local{profile().local_work};
@@ -2184,8 +2268,10 @@ public:
                 gpu::sync(engine_.queue());
             });
             agree();
+            engine_.set_stage(-1);
             return other_sigma;
         } catch (...) {
+            engine_.set_stage(-1);
             planned_=false;
             for (auto& input:halos_) input.reset();
             sources_.fill(nullptr);

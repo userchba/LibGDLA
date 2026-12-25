@@ -139,6 +139,12 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
         for (int j = 0; j < 3; ++j)
             err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
     }
+    solver.cal_stress(false, true);
+    for (int i = 0; i < 3; ++i)
+        for (int j = i; j < 3; ++j) {
+            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+            err = std::max(err, std::abs(solver.stress(j,i) - solver.stress(i,j)));
+        }
     for (int i : {6, 9, 10}) {
         double tol = i == 9 ? .35 : 0;
         ref.set_Ds_delta(field<T>(G, i, 0, 1), tol);

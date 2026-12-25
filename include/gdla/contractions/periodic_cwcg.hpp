@@ -71,6 +71,7 @@ protected:
         Verdict verdict(comm);
         int cache_mib = 512;
         bool transpose = false;
+        bool hermitian = false;
         verdict.run([&] {
             if (!engine_.using_gpu()) {
                 const char* trans = allow_pair ? std::getenv("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE") : nullptr;
@@ -79,6 +80,13 @@ protected:
                     if (option != "0" && option != "1")
                         throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE must be 0 or 1");
                     transpose = option == "1";
+                }
+                const char* herm = std::getenv("LIBGDLA_PERIODIC_CPU_HERMITIAN");
+                if (herm) {
+                    const std::string_view option(herm);
+                    if (option != "0" && option != "1")
+                        throw std::invalid_argument("LIBGDLA_PERIODIC_CPU_HERMITIAN must be 0 or 1");
+                    hermitian = option == "1";
                 }
                 if (const char* value = std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB")) {
                     const auto end = value + std::char_traits<char>::length(value);
@@ -104,13 +112,14 @@ protected:
         // the same limit but can choose different MPI exchanges.
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
         std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
-                                 8 * int(transpose) + 16 * int(automatic), cache_mib};
+                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian), cache_mib};
         auto root = flags;
         MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic CWCG setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);
         engine_.cache_gw_host_ = !engine_.using_gpu();
         engine_.cpu_transpose_ = transpose && paired && std::is_same_v<T, double>;
+        engine_.cpu_hermitian_ = hermitian;
         engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));
         compact_ = compact;
         paired_ = paired;

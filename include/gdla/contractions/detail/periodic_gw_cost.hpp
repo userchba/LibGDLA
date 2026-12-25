@@ -137,4 +137,27 @@ GwCost choose_gw_placement(Placement baseline,int ranks,const GwCostWeights& wei
     return best;
 }
 
+// Even out the estimated work of an atom grid for one paired CWCG call by
+// moving some keys of X (left, right), H and Sigma to other owners. This is
+// compiled into LibGDLA. As a template it changed how GCC inlined the rest of
+// a consumer's file, even for calls that never get here.
+void balance_gw_owners(int ranks,const Basis& ao,const Basis& aux,Cell period,bool real,
+                       const Directory& c,const Directory& w,const Directory& g,
+                       const std::array<Directory*,3>& fields,Directory& sigma);
+
+template<class T,class Specs>
+void balance_gw_placement(int ranks,const Basis& ao,const Basis& aux,Cell period,
+                          const Directory& c,const Directory& w,const Directory& g,
+                          Specs& specs,Directory& sigma) {
+    using S=Loop3Stage;
+    std::array<Directory*,3> fields{};
+    for (auto& spec:specs) {
+        auto& slot=fields[spec.stage==S::LeftCG ? 0 : spec.stage==S::RightCG ? 1 : 2];
+        if (slot) return;  // Only the single-pattern GW graph is modelled.
+        slot=&spec.dir;
+    }
+    if (!fields[0] || !fields[1] || !fields[2]) return;
+    balance_gw_owners(ranks,ao,aux,period,std::is_same_v<T,double>,c,w,g,fields,sigma);
+}
+
 } // namespace gdla::contractions::periodic_detail

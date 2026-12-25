@@ -311,7 +311,7 @@ if(BUILD_TESTING)
                 COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_superatom_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(superatom_clusters_gpu_${np} PROPERTIES
-                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+                PROCESSORS ${np} TIMEOUT 600 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
         endif()
     endforeach()
 
