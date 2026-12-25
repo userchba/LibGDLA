@@ -7,12 +7,16 @@
 
 namespace {
 thread_local int panel_sends = 0;
+thread_local int density_sends = 0;
 }
 
 // Count the Loop3 exchanges, excluding the input distribution and trace.
 extern "C" int MPI_Isend(const void* buf, int n, MPI_Datatype type, int to, int tag,
                          MPI_Comm comm, MPI_Request* req) {
-    if (tag == 3) ++panel_sends;
+    if (tag == 3) {
+        ++panel_sends;
+        if (n == 4) ++density_sends;
+    }
     return PMPI_Isend(buf, n, type, to, tag, comm, req);
 }
 
@@ -283,6 +287,76 @@ void check_cpu_halos(int rank, int ranks) {
     }
 }
 
+// Seven translations fit a single 32-term panel on two or more ranks.
+// Only D has four entries per tile. Count those sends to distinguish
+// skipping RightCG from sharing the remote X of Close22 and Close21.
+template<class T>
+void check_cpu_closures(int rank, int ranks) {
+    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+    Setting mirror("LIBGDLA_PERIODIC_CPU_HERMITIAN");
+    cache.set("1");
+    Native<T> c, v, d;
+    for (int r = rank; r < 7; r += ranks) {
+        const int x = r - 3;
+        const auto jr = std::make_pair(0, Cell{x,0,0});
+        RI::Tensor<T> a({3,2,2}), w({3,3}), g({2,2});
+        for (int i = 0; i < 12; ++i) a.ptr()[i] = (1 + x + i) / 32.;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+            w(i,j) = (4 + i + j + x * (i - j)) / 16.;
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) {
+            g(i,j) = (5 + i + j + x * (i - j)) / 16.;
+            if constexpr (std::is_same_v<T, std::complex<double>>)
+                g(i,j) += T(0, (x + i - j) / 16.);
+        }
+        c[0][jr] = a;
+        v[0][jr] = w;
+        d[0][jr] = g;
+    }
+    using Values = std::array<T, 3 * 7 * 4>;
+    auto run = [&](const char* mib, const char* hermitian, Values& values) {
+        scratch.set(mib);
+        mirror.set(hermitian);
+        PeriodicEXX<T> s({{0,2}}, {{0,3}});
+        s.set_parallel(MPI_COMM_WORLD, {{0,{}}}, lattice, {7,1,1});
+        s.set_Cs(c);
+        s.set_Vs(v);
+        s.apply(d); // Populate the geometry cache and plan.
+        std::array<int, 6> sends{};
+        for (int step = 0; step < 3; ++step) {
+            // Break and restore symmetry without changing a single key.
+            if (rank == 3 % ranks && step)
+                d.at(0).at({0,{}})(0,1) += step == 1 ? .25 : -.25;
+            panel_sends = density_sends = 0;
+            const auto h = s.apply(d);
+            if (!s.last_plan().reused) throw std::runtime_error("EXX closure plan lost");
+            sends[step] = panel_sends;
+            sends[step+3] = density_sends;
+            for (const auto& [i, row] : h) for (const auto& [jr, t] : row) {
+                const auto offset = 4 * (7 * step + jr.second[0] + 3);
+                std::copy_n(t.ptr(), 4, values.data() + offset);
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, values.data(), int(values.size()), datatype<T>(), MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sends.data(), int(sends.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return sends;
+    };
+    Values ref{}, shared{}, checked{};
+    const auto direct = run("0", "0", ref);
+    const auto cached = run("1", "0", shared);
+    const auto reduced = run("1", "1", checked);
+    if (!rank) std::cout << "EXX closure sends " << direct[0] << " -> " << cached[0]
+                         << " D sends " << reduced[3] << '/' << reduced[4] << '/' << reduced[5] << std::endl;
+    for (std::size_t i = 0; i < ref.size(); ++i)
+        if (!(std::abs(shared[i] - ref[i]) < 1.e-11 && std::abs(checked[i] - ref[i]) < 1.e-11))
+            throw std::runtime_error("Incorrect EXX closure reuse");
+    const bool skip_right = std::is_same_v<T, double> && ranks > 1;
+    if ((ranks > 1 && cached[0] >= direct[0]) || reduced[1] != cached[1] ||
+        reduced[3] != reduced[5] || reduced[4] != cached[4] ||
+        (skip_right ? reduced[3] >= cached[3] : reduced[3] != cached[3]))
+        throw std::runtime_error("Incorrect EXX closure traffic");
+}
+
 // On-site C = identity and V(R) = 1 give K[D](R) = 4 D(R). A reflection
 // reverses the off-diagonal elements. The unrelated SCF density need not
 // have this symmetry, even when it has exactly the same support.
@@ -406,7 +480,11 @@ int main(int argc, char** argv) {
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
-        if (!gpu) check_cpu_halos(rank, ranks);
+        if (!gpu) {
+            check_cpu_halos(rank, ranks);
+            check_cpu_closures<double>(rank, ranks);
+            check_cpu_closures<std::complex<double>>(rank, ranks);
+        }
         response_stars(rank, ranks, gpu);
         finite_difference(rank, gpu);
         verify<double>(rank, ranks, gpu);

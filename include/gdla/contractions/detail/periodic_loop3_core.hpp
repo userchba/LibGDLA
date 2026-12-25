@@ -425,8 +425,8 @@ std::size_t wx_words(bool reverse,const RI::Tensor<T>& x,const RI::Tensor<T>& w)
 // between runs, leaving an oversized run to the worker-local path.
 template<class T,class Get>
 std::size_t wx_panel_end(Stage stage,const std::vector<Term>& terms,
-                         std::size_t begin,std::size_t end,const Get& get) {
-    auto available=wx_capacity<T>(2);
+                         std::size_t begin,std::size_t end,int signs,const Get& get) {
+    auto available=wx_capacity<T>(signs);
     for (auto i=begin;i<end;++i) {
         const auto& inputs=terms[i].input;
         if (i>begin && inputs[1]==terms[i-1].input[1]) continue;

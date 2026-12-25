@@ -553,7 +553,7 @@ private:
         return out;
     }
 
-    bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false;
+    bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false, cpu_exx_=false;
     std::size_t restored_sigma_=0;
     static bool finite_real(const Store& store) {
         for (const auto& [k,t]:store.local)
@@ -1623,10 +1623,14 @@ private:
         }
 #endif
         planned(out_owner.size());
-        // With the same transpose check as the output, RightCG and LeftCG
-        // agree up to the input tolerance. Remap this call after caching the
-        // independent directories. A later G can break the symmetry.
-        if (cwcg && cpu_transpose_ && can_mirror(patterns.front(), partner)) {
+        // RightCG uses an ordinary transpose. A complex Hermitian density
+        // cannot generally alias LeftCG. Keep both directories in the plan:
+        // the next density can break symmetry without changing any keys.
+        const bool single_mirror = !partner && out_host != nullptr &&
+                                   can_mirror_single(patterns, operation, accumulate_into_result);
+        const bool reuse_left = (cpu_transpose_ && can_mirror(patterns.front(), partner)) ||
+                                (cpu_exx_ && single_mirror && std::is_same_v<T, double>);
+        if (cwcg && reuse_left) {
             const int left = patterns.front().left_id;
             for (auto& p : patterns) {
                 if (p.cp.topology != Topology::Close12 || left < 0) continue;
@@ -1637,7 +1641,7 @@ private:
             }
         }
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), operation);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1742,7 +1746,7 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out, bool restricted, Operation operation) {
+                     const Input* partner, Native* other_out, bool restricted, bool single_mirror) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1786,13 +1790,15 @@ private:
         auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // A local rank already has every operand.
             if (ranks_ == 1 && short_panels && default_panel_) return true;
-            // A single density counts the blocks that it reads instead.
-            if (!partner) return false;
+            // Only carry a single-density closure across stages if their
+            // whole operand union fits. Otherwise count actual reads below.
+            if (!partner && !(cpu_exx_ && stage == Stage::Close22)) return false;
             if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
             std::vector<std::size_t> sends(ranks_);
             for (int i=0;i<nop;++i) {
+                if (shapes[i].resident) continue;
                 const auto signs=1u+(partner && i==varying);
                 for (const auto& [k,r]:ops[i]->owner) {
                     const auto cost=std::max(std::size_t(count(shapes[i](k)))*signs,4096/sizeof(T));
@@ -1913,7 +1919,8 @@ private:
                 for (const auto& s:streams) longest=std::max(longest,s.size());
                 const auto width=gw_local_panel(stg,longest);
                 const auto local_panels=(longest+width-1)/width;
-                rounds=stage_fits(stg,nop,ops,op_shapes,varying) ? 1
+                const bool whole = stage_fits(stg,nop,ops,op_shapes,varying);
+                rounds=whole ? 1
                     : exchange_rounds(stg,ops,op_shapes,streams,local_panels);
                 // Every exchange has the same number of panels.
                 batches=rounds && default_panel_ ? (local_panels+rounds-1)/rounds*rounds
@@ -1945,7 +1952,7 @@ private:
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
                 }
-                if (rounds == 1 && cpu_transpose_ && partner && ranks_ > 1 && stg == Stage::Close22) {
+                if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
                     closures.transfers.init(ranks_, gw_cache_words_);
                 }
@@ -1972,7 +1979,7 @@ private:
             }
             // Released with the stage, so it never holds another stage's tile shapes.
             ReceivePool<T> pool;
-            auto& inputs = rounds == 1 && partner && ops == closure_ops ? closures : local;
+            auto& inputs = rounds == 1 && ops == closure_ops ? closures : local;
             const auto panels=rounds ? batches/rounds : 1;
             for (std::size_t b = 0; b < batches; b+=panels) {
                 // Idle buffers of an earlier exchange must not add to its budget.
@@ -1988,8 +1995,6 @@ private:
         Store result_store{std::move(out_owner), {}};
         const auto& gw=patterns.front();
         std::set<Key> skipped;
-        const bool single_mirror = !partner && out_host != nullptr &&
-                                   can_mirror_single(patterns, operation, accumulate_into_result);
         if ((cpu_transpose_ && can_mirror(gw,partner)) || single_mirror) {
             verdict.run([&] {
                 plan_gw_mirrors(result_store.owner,period_,ranks_,
@@ -2253,9 +2258,9 @@ private:
                 auto begin=local.end();
                 const auto end=local.advance();
                 while (begin<end) {
-                    const auto next=cpu_transpose_ && other_target && default_panel_ &&
+                    const auto next=(cpu_exx_ || (cpu_transpose_ && other_target)) && default_panel_ &&
                                     cache_gw_host_ && operands(stage).reuse==Reuse::WX
-                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,get) : end;
+                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,other_target ? 2 : 1,get) : end;
                     compute_panel_cpu(stage,nop,streams[rank_],begin,next,result,out_shape,
                                       other_target,direct,real_c,short_panels,get);
                     begin=next;
@@ -2299,7 +2304,7 @@ private:
         const bool reverse = stage == Stage::Close12;
         // After transpose reduction a panel can have fewer outputs than
         // workers while still sharing W*X across several of those outputs.
-        const bool share_wx = split || (cpu_transpose_ && other_target);
+        const bool share_wx = split || cpu_exx_ || (cpu_transpose_ && other_target);
         const auto wx = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
                                            cache_gw_host_ && share_wx && tasks.size() > 1);
         std::exception_ptr worker_error;

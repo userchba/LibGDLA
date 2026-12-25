@@ -72,7 +72,8 @@ protected:
         int cache_mib = 512;
         // A separate, lazy per-rank limit across immutable CPU EXX fields.
         // Set to zero to retain only the original stage-local workspace.
-        int exx_mib = !allow_pair && !engine_.using_gpu() ? 4096 : 0;
+        const bool cpu_exx = !allow_pair && !engine_.using_gpu();
+        int exx_mib = cpu_exx ? 4096 : 0;
         bool transpose = false;
         bool hermitian = false;
         verdict.run([&] {
@@ -119,13 +120,15 @@ protected:
         // the same limit but can choose different MPI exchanges.
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
         std::array<int, 3> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
-                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian), cache_mib, exx_mib};
+                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian) +
+                                 64 * int(cpu_exx), cache_mib, exx_mib};
         auto root = flags;
         MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic CWCG setup across ranks");
         const auto halo_words = std::size_t(exx_mib) * ((1u << 20) / sizeof(T));
         engine_.setup(comm, positions, period, compact, paired, halo_words);
         engine_.cache_gw_host_ = !engine_.using_gpu();
+        engine_.cpu_exx_ = cpu_exx;
         engine_.cpu_transpose_ = transpose && paired && std::is_same_v<T, double>;
         engine_.cpu_hermitian_ = hermitian;
         engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));

@@ -1888,12 +1888,17 @@ void check_wx_panels() {
     auto get=[&](int slot,const Key&) -> const auto& { return slot ? w : x; };
     std::vector<Term> terms(6);
     for (int i=0;i<6;++i) terms[i].input[1][0]=i/2;
-    if (wx_panel_end<double>(Stage::Close21,terms,0,6,get)!=4 ||
-        wx_panel_end<double>(Stage::Close21,terms,1,6,get)!=4 ||
-        wx_panel_end<double>(Stage::Close21,terms,4,6,get)!=6 ||
-        wx_panel_end<double>(Stage::Close12,terms,0,6,get)!=2 ||
-        wx_panel_end<double>(Stage::Close12,terms,3,6,get)!=4)
+    if (wx_panel_end<double>(Stage::Close21,terms,0,6,2,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,1,6,2,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,4,6,2,get)!=6 ||
+        wx_panel_end<double>(Stage::Close12,terms,0,6,2,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,2,get)!=4)
         throw std::runtime_error("Incorrect paired W*X panel boundary");
+    // A single EXX density gets all 32 MiB. A W run is indivisible.
+    if (wx_panel_end<double>(Stage::Close21,terms,0,6,1,get)!=6 ||
+        wx_panel_end<double>(Stage::Close12,terms,0,6,1,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,1,get)!=4)
+        throw std::runtime_error("Incorrect single-density W*X panel boundary");
 }
 
 void check_common_gw_plan() {
