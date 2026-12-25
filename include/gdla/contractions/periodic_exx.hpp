@@ -181,20 +181,22 @@ private:
     }
 
 public:
-    void cal_stress(bool save = false) {
+    void cal_stress(bool save = false, bool symmetric = false) {
         check_density();
         Tile result;
         Verdict v(comm());
         v.run([&] { result = Tile({3, 3}); });
         v.agree();
         Strain saved;
-        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        const bool upper_only = symmetric && !save;
+        for (int i = 0; i < 3; ++i) for (int j = upper_only ? i : 0; j < 3; ++j) {
             const auto tag = component(i, j);
             Native h;
             add(h, {p11, p21}, 1, tag, "", "");
             add(h, {p11, p21}, 1, "", "", tag);
             add(h, {p11, p21}, 1, "", tag, "");
             result(i, j) = inner(h, raw_);
+            if (upper_only && j != i) result(j, i) = result(i, j);
             Core::release_CW_halos(tag);
             if (save) saved[i][j].swap(h);
         }

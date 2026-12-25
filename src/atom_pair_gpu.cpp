@@ -56,6 +56,7 @@ template <class T> class Buffer {
             (void)GPU_RUNTIME(Free)(p_);
     }
     T *ptr() const { return p_; }
+    size_t capacity() const { return capacity_; }
     void swap(Buffer &other) noexcept {
         std::swap(p_, other.p_);
         std::swap(capacity_, other.capacity_);

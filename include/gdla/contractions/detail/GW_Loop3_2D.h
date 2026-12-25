@@ -203,6 +203,45 @@ public:
         if (block_gpu_) block_gpu_->coefficients.erase(suffix);
 #endif
     }
+    // Collective after set_Cs. Empty for ordinary layouts. For the default
+    // C field, owner(i,j) = axes.at(i)[0] + axes.at(j)[1] in grid_->comm().
+    std::map<int, std::array<int, 2>> superatom_w_axes() const {
+        std::map<int, std::array<int, 2>> axes;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) {
+            const auto part = Pair2D::build_superatom_partition(
+                *grid_, ao_, aux_, positions_, field("Cs_"), superatom_cluster_size_);
+            for (const auto &[atom, cid] : part.atom_to_cluster)
+                axes.emplace(atom, std::array<int, 2>{(cid % grid_->nrows()) * grid_->ncols(), cid % grid_->ncols()});
+        }
+#endif
+        return axes;
+    }
+
+    // For already assembled Gamma blocks only. The ordinary additive setter
+    // still handles replicas and multiple cells. The contraction collectively
+    // verifies placement against the live partition before uploading W.
+    void set_local_superatom_Ws(const Native &in, double threshold) {
+        if (!grid_ || !gpu_requested_ || selected_ || superatom_cluster_size_ < 2)
+            throw std::logic_error("Local W requires Gamma GPU superatom GW");
+        Tiles tiles;
+        bool valid = true;
+        for (const auto &[a, row] : in) for (const auto &[key, t] : row) {
+            if (t.empty()) continue;
+            const int b = key.first;
+            if (key.second != Cell{} || !aux_.count(a) || !aux_.count(b) ||
+                t.shape.size() != 2 || t.shape[0] != aux_.at(a) || t.shape[1] != aux_.at(b) ||
+                !t.data || t.shape.get_shape_all() != t.data->size()) {
+                valid = false;
+                continue;
+            }
+            if (t.norm(std::numeric_limits<double>::max()) > threshold)
+                tiles.emplace(std::make_pair(a, b), t);
+        }
+        periodic_detail::require(grid_->comm(), valid, "Invalid local superatom W block");
+        inputs_["Ws_"] = std::move(tiles);
+    }
+
     void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
         if (!uses_dense_blocks()) return GW_AtomPair::set_Ws(in, threshold, suffix);

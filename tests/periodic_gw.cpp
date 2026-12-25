@@ -636,11 +636,15 @@ void check_paired_cpu(int rank,int ranks) {
         gw.set_Gs(field(.5,pass==2),0,"p");
         gw.set_Gs(field(-.25,pass==3),0,"m");
         panel_agreements=0;
+        panel_sends=0;
         if (!gw.try_cal_Sigmas_pair("","",{"p","m"},result))
             throw std::runtime_error("CPU pair declined");
         int count=*panel_agreements;
+        int sends=*panel_sends;
         panel_agreements.reset();
-        return count;
+        panel_sends.reset();
+        MPI_Allreduce(MPI_IN_PLACE,&sends,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        return std::pair{count,sends};
     };
     auto compare=[](const Result& a,const Result& b) {
         for (int sign:{0,1}) {
@@ -658,14 +662,18 @@ void check_paired_cpu(int rank,int ranks) {
     };
     for (int pass=0;pass<5;++pass) {
         Result full,actual;
-        const int before=run(plain,pass,full);
+        const int before=run(plain,pass,full).first;
+        const auto [after,staged_sends]=run(staged,pass,actual);
+        compare(full,actual);
         if (!pass) {
-            const int after=run(staged,pass,actual);
             if (after>=before) throw std::runtime_error("No reduction in CPU GW agreements");
-            compare(full,actual);
             if (!rank) std::cout<<"CPU paired agreements "<<before<<" -> "<<after<<std::endl;
         }
-        run(checked,pass,actual);
+        const int sends=run(checked,pass,actual).second;
+        // With asymmetric W or G both orientations still run. Only reuse
+        // of remote operands across closures can remove these sends.
+        if (ranks>1 && ranks<=5 && sends>=staged_sends)
+            throw std::runtime_error("No reduction in paired CPU GW transfers");
         if (checked.restored_sigma_blocks()!=((pass==0 || pass==4) ? 2u : 0u))
             throw std::runtime_error("Incorrect paired CPU transpose dispatch");
         compare(full,actual);
@@ -1886,6 +1894,22 @@ void check_real_coefficients() {
     }
 }
 
+void check_wx_panels() {
+    using namespace periodic_detail;
+    // Two signed 128 x 128 x 64 products per W take 16 MiB.
+    // The other orientation exceeds the entire budget with one W.
+    RI::Tensor<double> x({1,128,128}),w({129,64});
+    auto get=[&](int slot,const Key&) -> const auto& { return slot ? w : x; };
+    std::vector<Term> terms(6);
+    for (int i=0;i<6;++i) terms[i].input[1][0]=i/2;
+    if (wx_panel_end<double>(Stage::Close21,terms,0,6,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,1,6,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,4,6,get)!=6 ||
+        wx_panel_end<double>(Stage::Close12,terms,0,6,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,get)!=4)
+        throw std::runtime_error("Incorrect paired W*X panel boundary");
+}
+
 void check_common_gw_plan() {
     using namespace periodic_detail;
     if (gw_local_panel(Stage::LeftCG,2048)!=128 || gw_local_panel(Stage::Pair11,4096)!=256 ||
@@ -1935,6 +1959,110 @@ void check_common_gw_plan() {
     }
 }
 
+template<class T>
+void check_single_density_hermitian(int rank,int ranks,bool active_sectors) {
+    constexpr const char* var="LIBGDLA_PERIODIC_CPU_HERMITIAN";
+    const bool had=std::getenv(var)!=nullptr;
+    const std::string previous=had ? std::getenv(var) : "";
+    const Cell period{4,3,1};
+    // Build a strictly Hermitian field from an arbitrary fixture: M <- 0.5 * (M + M^dagger).
+    auto make_hermitian=[&](const Input<T>& raw) {
+        using namespace periodic_detail;
+        std::map<Key,RI::Tensor<T>> gathered;
+        for (const auto& [a,row]:raw) for (const auto& [br,t]:row) {
+            const auto k=reversed_key(reversed_key(key(a,br.first,br.second),period),period);
+            gathered.try_emplace(k,t);
+        }
+        Input<T> out;
+        for (const auto& [k,t]:gathered) {
+            const auto r=reversed_key(k,period);
+            const auto it=gathered.find(r);
+            if (it==gathered.end())
+                throw std::runtime_error("make_hermitian fixture missing reverse key");
+            RI::Tensor<T> m(t.shape);
+            const auto rows=t.shape[0],cols=t.shape[1];
+            for (std::size_t i=0;i<rows;++i) for (std::size_t j=0;j<cols;++j) {
+                const T x=t.ptr()[i*cols+j];
+                const T v=it->second.ptr()[j*rows+i];
+                T y{};
+                if constexpr (std::is_same_v<T,std::complex<double>>) y=std::conj(v);
+                else y=v;
+                m.ptr()[i*cols+j]=T(0.5)*(x+y);
+            }
+            out[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(m));
+        }
+        return out;
+    };
+    auto build_sectors=[&]() {
+        periodic_detail::OutputSectors::Map sectors;
+        // Include both members of several conjugate pairs plus a self-conjugate key
+        // and one unpaired key whose reverse is intentionally excluded.
+        sectors[{3,3}].insert({0,0,0});
+        sectors[{3,3}].insert({1,0,0});
+        sectors[{3,3}].insert({-1,0,0});
+        sectors[{3,8}].insert({0,1,0});
+        sectors[{8,3}].insert({0,-1,0});
+        sectors[{3,8}].insert({1,1,0}); // reverse (8,3,{-1,-1,0}) intentionally absent
+        return sectors;
+    };
+    auto run=[&](const char* setting,bool hermitian_g,std::size_t& restored) {
+        setenv(var,setting,1);
+        PeriodicGW<T> gw(ao,aux);
+        gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        if (active_sectors) gw.set_symmetry(true,build_sectors());
+        // Pass full deterministic tensors on rank 0 so make_hermitian sees every reverse key.
+        auto c=fixture<T>(0,0,1,period,false,true);
+        for (auto& [a,row]:c) for (auto& [br,t]:row) for (auto& z:*t.data) z=std::real(z);
+        auto w=make_hermitian(fixture<T>(1,0,1,period,false,true));
+        auto g_raw=fixture<T>(2,0,1,period,false,true);
+        auto g=hermitian_g ? make_hermitian(g_raw) : g_raw;
+        Input<T> empty;
+        gw.set_Cs(rank==0 ? c : empty,0.);
+        gw.set_Ws(rank==0 ? w : empty,0.);
+        gw.set_Gs(rank==0 ? g : empty,0.);
+        gw.cal_Sigmas();
+        restored=gw.restored_sigma_blocks();
+        return std::move(gw.Sigmas);
+    };
+    auto check_same=[&](const Input<T>& ref,const Input<T>& got,const char* label) {
+        double err=0.;
+        int bad=0;
+        if (got.size()!=ref.size()) bad=1;
+        for (const auto& [a,row]:ref) {
+            if (!got.count(a) || got.at(a).size()!=row.size()) { bad=1; continue; }
+            for (const auto& [br,t]:row) {
+                if (!got.at(a).count(br)) { bad=1; continue; }
+                const auto& o=got.at(a).at(br);
+                if (o.data->size()!=t.data->size()) { bad=1; continue; }
+                for (std::size_t i=0;i<t.data->size();++i) {
+                    const double d=std::abs(o.ptr()[i]-t.ptr()[i]);
+                    if (!std::isfinite(d)) bad=1;
+                    err=std::max(err,d);
+                }
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&err,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+        if (bad || err>1e-11)
+            throw std::runtime_error(std::string("Single-density Hermitian mirror mismatch (")+label+") err="+std::to_string(err));
+    };
+    std::size_t r0=0,r1=0,r_nonh0=0,r_nonh1=0;
+    const auto ref=run("0",true,r0);
+    const auto got=run("1",true,r1);
+    check_same(ref,got,active_sectors ? "sectors" : "unrestricted");
+    if (r0!=0 || r1==0)
+        throw std::runtime_error("Single-density Hermitian mirror did not trigger as expected: r0="+std::to_string(r0)+" r1="+std::to_string(r1));
+    const auto ref_nh=run("0",false,r_nonh0);
+    const auto got_nh=run("1",false,r_nonh1);
+    check_same(ref_nh,got_nh,"non-hermitian-fallback");
+    if (r_nonh1!=0)
+        throw std::runtime_error("Non-Hermitian single-density input was mirrored unexpectedly");
+    if (had) setenv(var,previous.c_str(),1);
+    else unsetenv(var);
+    if (!rank) std::cout<<"Checked single-density Hermitian mirror ("<<(std::is_same_v<T,double> ? "real" : "complex")
+                        <<(active_sectors ? ", active sectors" : ", unrestricted")<<", restored="<<r1<<")"<<std::endl;
+}
+
 int main(int argc,char** argv) {
     int level,rank,ranks;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&level);
@@ -1963,6 +2091,7 @@ int main(int argc,char** argv) {
 #endif
         check_real_coefficients();
         check_common_gw_plan();
+        check_wx_panels();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
@@ -1978,6 +2107,10 @@ int main(int argc,char** argv) {
             check_single_density_panels<double>(rank,ranks,true);
             check_single_density_panels<std::complex<double>>(rank,ranks,false);
             check_single_density_panels<std::complex<double>>(rank,ranks,true);
+            check_single_density_hermitian<double>(rank,ranks,false);
+            check_single_density_hermitian<double>(rank,ranks,true);
+            check_single_density_hermitian<std::complex<double>>(rank,ranks,false);
+            check_single_density_hermitian<std::complex<double>>(rank,ranks,true);
             check_paired_cpu(rank,ranks);
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);
             for (Cell period : {Cell{2,3,1},Cell{2,1,1}}) {

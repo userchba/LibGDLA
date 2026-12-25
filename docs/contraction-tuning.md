@@ -515,6 +515,25 @@ Self-mirrors are evaluated directly. `restored_sigma_blocks()` reports
 the global count per sign. Check numerical agreement and timings on
 representative inputs before enabling this option in production.
 
+Under the same transpose check, Close12 can read the LeftCG result
+for each sign instead of building RightCG. This requires the same C,
+G, coefficient axis and intermediate keys with identical owners. Each
+call checks the current fields, even when it reuses a cached schedule.
+Reversing the contraction can change rounding.
+
+With the option enabled, Close22, Close21 and Close12 can also retain
+remote X, W and C blocks across consecutive stages when the operands
+are identical and the full stage fits the exchange limits above. The
+same per-peer cache budget covers both signs. If a transpose check
+fails, Close22 and Close21 can still share inputs, but Close12 uses its
+own intermediate. No blocks are retained across calls.
+
+Close21 and Close12 can share a packed W·X product even when fewer
+outputs remain than OpenMP threads. With the default panel width, the
+paired transpose path subdivides a panel at W boundaries to keep the
+packed products for both signs within 32 MiB. A single W above this
+limit uses the worker-local fallback.
+
 #### CPU single-density exchange
 
 A call with one density, such as `cal_Sigmas()` for exchange, uses the
@@ -788,6 +807,45 @@ BLAS integer. The real panel is shared on one stream and released with
 the other GEMM scratch. The profile reports local counts in
 `real_pair_terms` and `real_close_terms`. Sum them over ranks for each
 call. Include packing and both signed products in performance comparisons.
+
+To find which part of a compact GW call to tune, read the per-stage and
+per-exchange split in `compact_profile()`. All values are local to the
+rank and accumulate over the call, like the totals they divide.
+`stage_products`, `stage_flops` and `stage_agreement` are indexed by
+`Stage`. They hold batched GEMM time, GEMM FLOPs as issued (8 per complex
+and 2 per real multiply-add) and the wait at the agreements after the stage.
+Packed CG kernels are not counted. A long wait after a stage on some ranks
+shows that the other ranks did more work in that stage. `setup_agreement`
+holds the waits before the first stage. The `site_*` arrays split the CCL
+exchanges by field: C, W, G, left X, right X, H, returned Sigma and the
+partner G of a paired call. They hold the exchange time, the wait at the
+agreements inside the exchange, and the bytes this rank sends in total and
+to other nodes. The split adds no device events or barriers. On MnF2 with
+8 DCUs, one paired call kept its wall time within 0.2% and its outputs
+bitwise identical (Slurm 23909337).
+
+Paired compact GPU GW also balances the atom grid by estimated work. The grid
+gives each column of a row group whole right atoms of equal bytes. With
+atoms of unequal size one column can then hold one large atom and another
+two small ones, which have twice the keys and terms. Each term also has a
+fixed cost beyond its FLOPs, so the second column takes longer. After the
+grid placement, the planner estimates each key of X, H and Sigma as the
+`gw_cost` FLOPs of its terms plus `GDLA_GW_TERM_FLOP` (default 1.2e7, set
+when LibGDLA is compiled) per
+term. It then moves an evenly spread part of one right atom's keys from the
+costliest rank to the cheapest rank with the same left atoms, until every
+rank is within 2% of the mean. A receiver gains at most one right atom and
+no new left row. The executor cuts slices by translation and agrees after
+each stage, so the moved keys are spread over all translations.
+Row layouts, calibrated GW weights, accumulating calls and single-density
+calls keep the plain grid; the gain was only measured for pairs. The code is
+compiled into LibGDLA (`src/periodic_gw_balance.cpp`). As a header template it
+changed GCC's inlining in the ABACUS build and slowed the NiO HSE exchange,
+which never calls it, by about 1% (Slurm 23995885, 23996837).
+On MnF2 (6x6x9 k, 8 DCUs, one paired call) the even placement took 57.5 s
+instead of 59.4 s, Sigma differed by at most 1.6e-12, and the largest device
+peak rose from 8.5 to 8.9 GiB (Slurm 23909983; 59.7 to 57.7 s again in
+23997130 and 23997131).
 
 #### Automatic compact GW placement
 

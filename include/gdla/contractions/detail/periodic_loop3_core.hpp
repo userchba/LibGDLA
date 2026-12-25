@@ -359,6 +359,34 @@ Store<T> swap01_store(const Store<T>& src) {
     return out;
 }
 
+template<class T>
+constexpr std::size_t wx_capacity(int signs) {
+    return (32u << 20) / sizeof(T) / signs;
+}
+
+template<class T>
+std::size_t wx_words(bool reverse,const RI::Tensor<T>& x,const RI::Tensor<T>& w) {
+    return x.shape[1] * x.shape[2] * w.shape[reverse ? 0 : 1];
+}
+
+// The Close21/12 walk emits a contiguous run for each W. Cut only
+// between runs, leaving an oversized run to the worker-local path.
+template<class T,class Get>
+std::size_t wx_panel_end(Stage stage,const std::vector<Term>& terms,
+                         std::size_t begin,std::size_t end,const Get& get) {
+    auto available=wx_capacity<T>(2);
+    for (auto i=begin;i<end;++i) {
+        const auto& inputs=terms[i].input;
+        if (i>begin && inputs[1]==terms[i-1].input[1]) continue;
+        const auto words=wx_words(stage==Stage::Close12,get(0,inputs[0]),get(1,inputs[1]));
+        if (words>available) {
+            if (i>begin) return i;
+            available=0;
+        } else available-=words;
+    }
+    return end;
+}
+
 // As on the resident GPU path, each W key determines X in Close21/12.
 // Build a read-only panel before distributing outputs across workers.
 // Close22 has no such invariant. Keep the worker-local path when there
@@ -371,7 +399,7 @@ auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int s
     if (!enabled || operands(stage).reuse != Reuse::WX) return wx;
     struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
     std::vector<Job> jobs;
-    std::size_t available = (32u << 20) / sizeof(T) / signs;
+    std::size_t available = wx_capacity<T>(signs);
     std::size_t terms = 0;
     for (const auto& task : tasks) {
         for (auto t : task.terms) {
@@ -381,7 +409,7 @@ auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int s
             if (!fresh) continue;
             const auto& x = get(0, t->input[0]);
             const auto& w = get(1, key);
-            const auto words = x.shape[1] * x.shape[2] * w.shape[reverse ? 0 : 1];
+            const auto words = wx_words(reverse,x,w);
             if (words > available) return decltype(wx){};
             available -= words;
             for (int i = 0; i < signs; ++i)
