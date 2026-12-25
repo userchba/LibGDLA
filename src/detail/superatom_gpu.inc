@@ -3352,11 +3352,11 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const Buffer<
 // Sigma blocks and exchanges them across the perpendicular line.
 inline bool can_keep_local_k(const SuperAtomCoefficients &sc, int n_g) {
     const int p = sc.nr;
-    if (n_g != 2 || p != sc.nc || (p != 2 && p != 4) || !sa_use_async_comm(sc)) return false;
+    if (n_g != 2 || p != sc.nc || p < 2 || (p & (p - 1)) != 0 || !sa_use_async_comm(sc)) return false;
     // Use replicated cluster metadata only. Equal AO totals allow matched
     // pair exchanges. Bound the partial sums by the retired second H slot.
-    std::array<size_t, 4> ao{};
-    std::array<double, 4> work{};
+    std::vector<size_t> ao(p, 0);
+    std::vector<double> work(p, 0.0);
     size_t max_f = 0;
     double total = 0;
     for (int k = 0; k < sc.num_clusters(); ++k) {
