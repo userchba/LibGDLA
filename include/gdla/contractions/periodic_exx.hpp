@@ -173,7 +173,9 @@ private:
             add(h, {p11, p21}, -1, "", tag, "");
             add(h, {p12, p22},  1, "", tag, "");
             inner(h, outer, &result[i], 1);
-            Core::release_CW_halos(tag);
+            // CPU force components share the bounded geometry cache across
+            // spins and subsequent force calls. Keep GPU lifetimes unchanged.
+            if (Core::using_gpu()) Core::release_CW_halos(tag);
             if (save) saved[i][1].swap(h);
         }
         force.swap(result);

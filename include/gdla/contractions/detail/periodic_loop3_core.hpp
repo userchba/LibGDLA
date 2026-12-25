@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <unordered_map>
 #include <valarray>
 
@@ -239,6 +240,67 @@ struct StageTransfers {
         return !incoming.empty() &&
                (from == rank ? outgoing[to] : incoming[from]).retained.count(ref);
     }
+};
+
+// One immutable Loop3 field, including aliased coefficient roles. Unlike a
+// StageTransfers::Ref, a key here is independent of the operand slot.
+// Source and destination visit the same sorted misses on each directed
+// link. They charge the same shared allowance without exchanging requests.
+template<class T>
+class CpuHalo {
+public:
+    struct Credit {
+        std::size_t send = 0, receive = 0;
+    };
+    using Budget = std::vector<Credit>;
+    using Local = std::map<Key, RI::Tensor<T>>;
+
+    explicit CpuHalo(const std::shared_ptr<Budget>& budget)
+        : budget_(budget), used_(budget->size()) {}
+    CpuHalo(const CpuHalo&) = delete;
+    CpuHalo& operator=(const CpuHalo&) = delete;
+    ~CpuHalo() { clear(); }
+
+    void clear() noexcept {
+        for (std::size_t i = 0; i < used_.size(); ++i) {
+            (*budget_)[i].send += used_[i].send;
+            (*budget_)[i].receive += used_[i].receive;
+            used_[i] = {};
+        }
+        sent_.clear();
+        received_.clear();
+    }
+
+    std::size_t size() const { return received_.size(); }
+    bool has(int from, int to, int rank, const Key& k) const {
+        return from == rank ? sent_.count({to, k}) : received_.count(k);
+    }
+    bool send(int to, const Key& k, std::size_t words) {
+        auto& left = (*budget_)[to].send;
+        if (words > left) return false;
+        sent_.emplace(to, k);
+        left -= words;
+        used_[to].send += words;
+        return true;
+    }
+    bool receive(int from, const Key& k, std::size_t words, const RI::Shape_Vector& dims) {
+        auto& left = (*budget_)[from].receive;
+        if (words > left) return false;
+        received_.try_emplace(k, dims);
+        left -= words;
+        used_[from].receive += words;
+        return true;
+    }
+    RI::Tensor<T>* find(const Key& k) {
+        const auto it = received_.find(k);
+        return it == received_.end() ? nullptr : &it->second;
+    }
+
+private:
+    std::shared_ptr<Budget> budget_;
+    Budget used_;
+    std::set<std::pair<int, Key>> sent_;
+    Local received_;
 };
 
 using Pattern = RI::Label::ab_ab;
@@ -507,6 +569,7 @@ public:
     void visit(const Term& term,int destination,Read read) {
         for (int i=0;i<count_;++i) {
             auto& input=inputs_[i];
+            if (!input.owners) continue; // Already present on every consuming rank.
             const auto& k=term.input[i];
             if (!input.last || input.last->first!=k) {
                 const auto it=input.owners->find(k);

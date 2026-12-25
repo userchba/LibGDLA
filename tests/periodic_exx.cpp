@@ -1,7 +1,20 @@
 #include <gdla/contractions/periodic_exx.hpp>
 #include <RI/physics/Exx.h>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
+
+namespace {
+thread_local int panel_sends = 0;
+}
+
+// Count the Loop3 exchanges, excluding the input distribution and trace.
+extern "C" int MPI_Isend(const void* buf, int n, MPI_Datatype type, int to, int tag,
+                         MPI_Comm comm, MPI_Request* req) {
+    if (tag == 3) ++panel_sends;
+    return PMPI_Isend(buf, n, type, to, tag, comm, req);
+}
 
 namespace {
 using namespace gdla::contractions;
@@ -86,7 +99,7 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     check();
 
     // The same screened directory has the same four attachments for the
-    // SCF Hamiltonian and for a trial density. Reuse only the plan.
+    // SCF Hamiltonian and for a trial density. G and X must remain private.
     const auto trial = field<T>(G, 5, rank, ranks);
     const auto bytes = solver.local_input_bytes();
     compare(solver.apply(trial, .22), ref.Hs, err);
@@ -164,8 +177,7 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     solver.set_Ds(field<T>(G, 10, rank, ranks), 0);
     solver.cal_Hs();
     check();
-    // Reuse every derivative with a different density after its remote
-    // copies have been released. This exercises the second spin channel.
+    // Reuse every derivative with a different density for the second spin.
     check_derivatives();
     solver.cal_Hs();
     if (!gpu && (!solver.last_plan().reused || !solver.placement_cost()))
@@ -174,6 +186,101 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     if (!rank) std::cout << "EXX H/energy/delta/force/stress scalar=" << sizeof(T)
                          << " ranks=" << ranks << " gpu=" << gpu << " error=" << err << std::endl;
     if (!(err < 1e-10)) throw std::runtime_error("EXX reference mismatch");
+}
+
+struct Setting {
+    const char* name;
+    std::optional<std::string> saved;
+    explicit Setting(const char* key) : name(key) {
+        if (auto value = std::getenv(name)) saved = value;
+    }
+    void set(const char* value) const { setenv(name, value, 1); }
+    ~Setting() { if (saved) set(saved->c_str()); else unsetenv(name); }
+};
+
+// Replace one field at a time, keeping the keys and placement unchanged.
+// An unrelated setter must not evict the other fields or retain a stale tile.
+void check_cpu_halos(int rank, int ranks) {
+    if (ranks < 2) return;
+    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    for (const auto* value : {"-1", "1"}) {
+        cache.set(rank ? "0" : value);
+        PeriodicEXX<> s(ao, aux);
+        bool rejected = false;
+        try { s.set_parallel(MPI_COMM_WORLD, positions, lattice, period); }
+        catch (const std::exception&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Inconsistent CPU EXX cache limit accepted");
+    }
+    auto input = [&](Field f, int seed, double scale) {
+        auto data = field<double>(f, seed, rank, ranks);
+        for (auto& [i, row] : data) for (auto& [jr, t] : row)
+            for (int j = 0; j < count(t.shape); ++j) t.ptr()[j] *= scale;
+        return data;
+    };
+    auto gradient = [&](Field f, int seed, double scale) {
+        PeriodicEXX<>::Gradient data;
+        for (int i = 0; i < 3; ++i) data[i] = input(f, seed + i, scale);
+        return data;
+    };
+    auto run = [&](const char* mib, std::vector<double>& values) {
+        cache.set(mib);
+        PeriodicEXX<> s(ao, aux);
+        auto setup = [&] {
+            s.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            s.set_Cs(input(C, 2, 1.));
+            s.set_Vs(input(W, 4, 1.));
+        };
+        auto apply = [&](double scale) {
+            panel_sends = 0;
+            const auto h = s.apply(input(G, 5, scale));
+            for (const auto& [i, row] : h) for (const auto& [jr, t] : row)
+                values.insert(values.end(), t.ptr(), t.ptr() + count(t.shape));
+            return panel_sends;
+        };
+        auto force = [&] {
+            panel_sends = 0;
+            s.cal_force();
+            for (const auto& axis : s.force) for (const auto& [i, v] : axis) values.push_back(v);
+            return panel_sends;
+        };
+        std::array<int, 9> sends{};
+        setup();
+        sends[0] = apply(1.);
+        sends[1] = apply(-.5);
+        s.set_Cs(input(C, 2, 2.));
+        sends[2] = apply(1.);
+        s.set_Vs(input(W, 4, -.25));
+        sends[3] = apply(1.);
+        s.set_Ds(input(G, 5, 1.));
+        s.set_dCs(gradient(C, 7, 1.));
+        s.set_dVs(gradient(W, 10, 1.));
+        sends[4] = force();
+        sends[5] = force();
+        s.set_dCs(gradient(C, 7, -.5));
+        sends[6] = force();
+        s.set_dVs(gradient(W, 10, 2.));
+        sends[7] = force();
+        setup();
+        sends[8] = apply(1.);
+        MPI_Allreduce(MPI_IN_PLACE, sends.data(), int(sends.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return sends;
+    };
+    std::vector<double> ref, got;
+    const auto off = run("0", ref);
+    const auto on = run("1", got);
+    if (!rank) {
+        std::cout << "CPU EXX sends (off/cold/warm/replace C/replace V) " << off[0];
+        for (int i = 0; i < 4; ++i) std::cout << ' ' << on[i];
+        std::cout << " force (off/cold/warm/replace dC/replace dV) " << off[4];
+        for (int i = 4; i < 8; ++i) std::cout << ' ' << on[i];
+        std::cout << " reset " << on[8] << std::endl;
+    }
+    if (ref != got || on[8] != on[0]) throw std::runtime_error("EXX halo lifetime or value mismatch");
+    for (int i : {0, 4}) {
+        if (off[i] != off[i+1] || on[i] > off[i] || on[i+1] >= on[i+2] || on[i+1] >= on[i+3] ||
+            on[i+2] >= on[i] || on[i+3] >= on[i] || on[i+2] + on[i+3] > on[i] + on[i+1])
+            throw std::runtime_error("EXX halo did not reuse both fields independently");
+    }
 }
 
 // On-site C = identity and V(R) = 1 give K[D](R) = 4 D(R). A reflection
@@ -299,6 +406,7 @@ int main(int argc, char** argv) {
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        if (!gpu) check_cpu_halos(rank, ranks);
         response_stars(rank, ranks, gpu);
         finite_difference(rank, gpu);
         verify<double>(rank, ranks, gpu);

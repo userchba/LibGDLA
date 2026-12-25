@@ -70,6 +70,9 @@ protected:
         using namespace periodic_detail;
         Verdict verdict(comm);
         int cache_mib = 512;
+        // A separate, lazy per-rank limit across immutable CPU EXX fields.
+        // Set to zero to retain only the original stage-local workspace.
+        int exx_mib = !allow_pair && !engine_.using_gpu() ? 4096 : 0;
         bool transpose = false;
         bool hermitian = false;
         verdict.run([&] {
@@ -88,12 +91,16 @@ protected:
                         throw std::invalid_argument("LIBGDLA_PERIODIC_CPU_HERMITIAN must be 0 or 1");
                     hermitian = option == "1";
                 }
-                if (const char* value = std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB")) {
+                auto read_budget = [](const char* name, int& mib) {
+                    const char* value = std::getenv(name);
+                    if (!value) return;
                     const auto end = value + std::char_traits<char>::length(value);
-                    const auto parsed = std::from_chars(value, end, cache_mib);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || cache_mib < 0)
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB must be a nonnegative integer");
-                }
+                    const auto parsed = std::from_chars(value, end, mib);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0)
+                        throw std::invalid_argument(std::string(name) + " must be a nonnegative integer");
+                };
+                read_budget("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB", cache_mib);
+                if (!allow_pair) read_budget("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB", exx_mib);
             }
         });
         verdict.agree();
@@ -111,12 +118,13 @@ protected:
         // An explicit width of 32 and automatic CPU panels initially have
         // the same limit but can choose different MPI exchanges.
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
-        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
-                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian), cache_mib};
+        std::array<int, 3> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
+                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian), cache_mib, exx_mib};
         auto root = flags;
-        MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
+        MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic CWCG setup across ranks");
-        engine_.setup(comm, positions, period, compact, paired);
+        const auto halo_words = std::size_t(exx_mib) * ((1u << 20) / sizeof(T));
+        engine_.setup(comm, positions, period, compact, paired, halo_words);
         engine_.cache_gw_host_ = !engine_.using_gpu();
         engine_.cpu_transpose_ = transpose && paired && std::is_same_v<T, double>;
         engine_.cpu_hermitian_ = hermitian;
