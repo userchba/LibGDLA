@@ -9,14 +9,17 @@ namespace gdla::contractions::periodic_detail {
 // Concatenate C neighbours along K and independent output cells along N.
 // Each output slice stays in the accumulator until every neighbour has
 // contributed. This avoids a full-size partial product for every (C,G) pair.
+// Real C multiplies the interleaved lanes of G in one real GEMM. With
+// swap_ao the output is stored as [aux,partner AO,local AO].
 template<class T,class Blocks,class Input,class Output>
 bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory& gs,
                const Blocks& blocks,T* base,const Basis& ao,const Basis& aux,Cell period,
                std::size_t limit,Input input,Output output,
-               const ChiXStars& stars,std::size_t& restored,bool real_c=false) {
+               const ChiXStars& stars,std::size_t& restored,bool real_c=false,bool swap_ao=false) {
     if (stage!=Stage::LeftCG && stage!=Stage::RightCG) return false;
     if (blocks.empty()) return true;
     if (limit<256 || blocks.size()<16) return false;
+    if (swap_ao && !stars.empty()) throw std::logic_error("X stars need the original AO order");
 
     // Use the same panel product for a moderately screened G. Fill holes
     // with a device zero tile, never with the original unscreened data.
@@ -42,13 +45,14 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     if (width/max_ao<4) return false;
     const bool right=stage==Stage::RightCG;
     ddla::vector<T> a(queue),b(queue),x(queue);
+    ddla::vector<double> real_a(queue);
     ddla::vector<ChiCopy> device(queue);
     std::vector<ChiCopy> copies,coefficients;
     const auto batch=std::min<std::size_t>(16,width/max_ao);
-    a.resize(rows*width); b.resize(width*width); x.resize(rows*width);
+    if (real_c) real_a.resize(rows*width);
+    else a.resize(rows*width);
+    b.resize(width*width); x.resize(rows*width);
     ddla::vector<T> zero(queue);
-    // Only the real lanes of A are written when C is stored as FP64.
-    if (real_c) ddla::DDLA_CHECK(ddla::ddlaMemset(queue,a.data(),0,gpu::bytes<T>(a.size())));
     if (sparse) {
         zero.resize(std::max(rows,max_ao)*max_ao);
         ddla::DDLA_CHECK(ddla::ddlaMemset(queue,zero.data(),0,gpu::bytes<T>(zero.size())));
@@ -113,8 +117,8 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                 }
                 // The halo plan need not have routed C if every G is absent.
                 if (real_c) {
-                    coefficients.push_back({needed ? input(C,ck).real : nullptr,a.data()+row,
-                        {std::size_t(nl),0,1},{2*std::size_t(k),0,2},{m,1,nl}});
+                    coefficients.push_back({needed ? input(C,ck).real : nullptr,real_a.data()+row,
+                        {std::size_t(nl),0,1},{std::size_t(k),0,1},{m,1,nl}});
                 } else pack(needed ? input(C,ck).ptr : zero.data(),a.data()+row,m,nl,nl,k);
                 row+=nl;
             }
@@ -124,7 +128,10 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                 copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),coefficients.size(),
                                rows*max_ao,sizeof(double));
             }
-            ddla::gemm(queue,'N','N',n,m,k,T(1),b.data(),n,a.data(),k,T(add),x.data(),n);
+            if (real_c)
+                ddla::gemm(queue,'N','N',2*n,m,k,1.,reinterpret_cast<double*>(b.data()),2*n,
+                           real_a.data(),k,double(add),reinterpret_cast<double*>(x.data()),2*n);
+            else ddla::gemm(queue,'N','N',n,m,k,T(1),b.data(),n,a.data(),k,T(add),x.data(),n);
             gpu::sync(queue);
             coefficients.clear();
             add=true;
@@ -133,8 +140,15 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
         if (!add) throw std::logic_error("Periodic CG output without a coefficient");
         copies.clear();
         int col=0;
-        for (auto out=first;out!=last;++out,col+=nj)
-            pack(x.data()+col,output(*out).ptr,m,nj,n,nj);
+        for (auto out=first;out!=last;++out,col+=nj) {
+            if (!swap_ao) {
+                pack(x.data()+col,output(*out).ptr,m,nj,n,nj);
+                continue;
+            }
+            const std::size_t p=ao.at(i);
+            copies.push_back({x.data()+col,output(*out).ptr,{p*n,std::size_t(n),1},
+                              {p*nj,1,p},{int(aux.at(i)),int(p),nj}});
+        }
         launch();
         gpu::sync(queue);
         first=last;

@@ -44,5 +44,25 @@ constexpr auto transpose = CUBLAS_OP_T;
 #error "Build this file with the HIP or CUDA compiler"
 #endif
 
+namespace gpu {
+enum class BatchAlgorithm { Default, Algo0 };
+
+inline BlasStatus dgemm_batched(BlasHandle handle, decltype(transpose) ta, decltype(transpose) tb,
+                                int m, int n, int k, const double *alpha, const double **a, int lda,
+                                const double **b, int ldb, const double *beta, double **c, int ldc,
+                                int count, [[maybe_unused]] BatchAlgorithm algorithm) {
+#if !defined(__HIPCC__) && CUDART_VERSION >= 11000
+    if (algorithm == BatchAlgorithm::Algo0) {
+        const auto status = cublasGemmBatchedEx(handle, ta, tb, m, n, k, alpha,
+            reinterpret_cast<const void *const *>(a), CUDA_R_64F, lda,
+            reinterpret_cast<const void *const *>(b), CUDA_R_64F, ldb, beta,
+            reinterpret_cast<void *const *>(c), CUDA_R_64F, ldc, count, CUBLAS_COMPUTE_64F, CUBLAS_GEMM_ALGO0);
+        if (status != CUBLAS_STATUS_NOT_SUPPORTED) return status;
+    }
+#endif
+    return GPU_BLAS(DgemmBatched)(handle, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, count);
+}
+} // namespace gpu
+
 #define GPU_LAUNCH(kernel, blocks, threads, shared, stream, ...)                                             \
     kernel<<<blocks, threads, shared, stream>>>(__VA_ARGS__)

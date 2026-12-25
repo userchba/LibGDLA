@@ -995,6 +995,18 @@ void check_producers() {
     // send the same number of words and use the same X buffer.
     if (chi_producers(panels,0,4,2,0)!=std::vector<int>{0,1,1,0})
         throw std::runtime_error("Periodic X producer imbalance");
+    for (int i=0;i<4;++i) panels[i].columns.push_back({key(7,0,{i,0,0}),0,1});
+    const ChiHolders holders{{7,{1,3}}};
+    for (auto policy:{ChiWindow::Atom,ChiWindow::Mixed}) {
+        std::vector<int> assigned;
+        assign_chi_window(panels,0,4,4,&holders,policy,0,
+                          [&](auto,auto rank) { assigned.push_back(int(rank)); });
+        if (assigned.size()!=4 || std::count(assigned.begin(),assigned.end(),1)!=2 ||
+            std::count(assigned.begin(),assigned.end(),3)!=2 || assigned[0]==assigned[2])
+            throw std::runtime_error("Periodic X window ignored eligible ranks or cost");
+        assign_chi_window(panels,2,2,4,&holders,policy,0,
+                          [](auto,auto) { throw std::runtime_error("Nonempty X window"); });
+    }
     panels[1].width=panels[2].width=2;
     // Put the two wide panels on different cyclic ranks but the same
     // greedy rank. Even a compute win cannot grow the peak segment.

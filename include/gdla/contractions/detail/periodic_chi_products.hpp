@@ -680,6 +680,59 @@ inline std::size_t chi_least_loaded(const std::vector<int>& allowed,const std::v
     return p;
 }
 
+// Assign one exchange window before choosing host or device offsets.
+// A mixed-atom round starts with the longest GEMMs first. A contiguous
+// atom window starts cyclically on the ranks that hold its C. In both
+// cases chi_producers can improve load without growing the largest
+// producer segment or the largest receive volume.
+using ChiHolders=std::map<int,std::vector<int>>;
+enum class ChiWindow { Mixed, Atom };
+
+template<class T>
+std::size_t assign_chi_panel(const ChiHalfPanel<T>& panel,const ChiHolders* holders,
+                             std::vector<std::size_t>& load,std::size_t cost) {
+    const auto p=holders ? chi_least_loaded(holders->at(panel.columns.front().key[0]),load)
+                         : std::size_t(std::min_element(load.begin(),load.end())-load.begin());
+    load[p]+=cost;
+    return p;
+}
+
+template<class T,class Emit>
+void assign_chi_window(const std::vector<ChiHalfPanel<T>>& panels,std::size_t lo,std::size_t hi,
+                       int ranks,const ChiHolders* holders,ChiWindow window,std::size_t offset,
+                       Emit emit) {
+    if (lo==hi) return;
+    std::vector<std::size_t> initial;
+    const std::vector<int>* eligible=nullptr;
+    if (window==ChiWindow::Mixed) {
+        auto cost=[&](std::size_t i) {
+            return chi_panel_words(panels[i])*panels[i].site->width;
+        };
+        std::vector<std::size_t> order(hi-lo),load(std::size_t(ranks),0);
+        std::iota(order.begin(),order.end(),lo);
+        std::sort(order.begin(),order.end(),[&](std::size_t x,std::size_t y) {
+            const auto cx=cost(x),cy=cost(y);
+            return cx!=cy ? cx>cy : x<y;
+        });
+        initial.resize(hi-lo);
+        for (auto i:order) initial[i-lo]=assign_chi_panel(panels[i],holders,load,cost(i));
+        // Per-atom eligibility forbids reassigning to arbitrary ranks.
+        if (holders) {
+            for (auto i=lo;i<hi;++i) emit(i,initial[i-lo]);
+            return;
+        }
+    } else if (holders) {
+        eligible=&holders->at(panels[lo].columns.front().key[0]);
+    }
+    const int n=eligible ? int(eligible->size()) : ranks;
+    const auto owners=chi_producers(panels,lo,hi,n,offset,initial.empty() ? nullptr : &initial);
+    for (auto i=lo;i<hi;++i) {
+        const auto slot=!owners.empty() ? std::size_t(owners[i-lo])
+                       : !initial.empty() ? initial[i-lo] : (offset+i-lo)%n;
+        emit(i,eligible ? std::size_t((*eligible)[slot]) : slot);
+    }
+}
+
 // Holds one round of direct X tiles. Each panel of a round is computed by one
 // rank (see produce) into that rank's segment; the segments follow rank
 // order, so one in-place MPI_Allgatherv completes the round on every rank.
@@ -742,31 +795,9 @@ public:
     // Lays out round r and computes this rank's panels into its segment.
     void produce(std::size_t r,const ChiTiles<T>& gs,Cell period,int rank,int ranks) {
         const std::size_t lo=first(r),hi=ends_[r];
-        // The panels go to ranks by GEMM cost, the largest first to the least
-        // loaded rank allowed to produce it, so that ranks stay even when the
-        // atoms' panels differ in cost (alternating species would otherwise
-        // land on fixed ranks). Every rank computes the same assignment.
-        auto cost=[&](std::size_t i) {
-            return chi_panel_words(panels_[i])*panels_[i].site->width;
-        };
-        std::vector<std::size_t> order(hi-lo),load(std::size_t(ranks),0);
-        std::iota(order.begin(),order.end(),lo);
-        std::sort(order.begin(),order.end(),[&](std::size_t x,std::size_t y) {
-            const auto cx=cost(x),cy=cost(y);
-            return cx!=cy ? cx>cy : x<y;
-        });
-        producer_.assign(hi-lo,0);
-        for (const auto i:order) {
-            const auto p=producers_ ? chi_least_loaded(producers_->at(panels_[i].columns.front().key[0]),load)
-                                    : std::size_t(std::min_element(load.begin(),load.end())-load.begin());
-            producer_[i-lo]=p;
-            load[p]+=cost(i);
-        }
-        // The alternate walk can use all ranks only when every rank holds C.
-        if (!producers_) {
-            const auto owners=chi_producers(panels_,lo,hi,ranks,0,&producer_);
-            if (!owners.empty()) std::copy(owners.begin(),owners.end(),producer_.begin());
-        }
+        producer_.resize(hi-lo);
+        assign_chi_window(panels_,lo,hi,ranks,producers_,ChiWindow::Mixed,0,
+                          [&](auto i,auto p) { producer_[i-lo]=p; });
         std::fill(counts_.begin(),counts_.end(),0);
         for (std::size_t i=lo;i<hi;++i) counts_[producer_[i-lo]]+=int(words(i));
         for (int p=1;p<ranks;++p) displs_[p]=displs_[p-1]+counts_[p-1];

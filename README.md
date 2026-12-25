@@ -226,16 +226,27 @@ the four channels together before the time-to-frequency transform.
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build.
 
-CPU panels default to 32 terms per rank. The planner splits each owner's
+CPU panels normally hold up to 32 terms per rank. Paired GW stages
+that exchange their operands up front use [local panels](docs/contraction-tuning.md#cpu-paired-gw)
+of 128–2048 terms. Single-rank complex exchange with active output
+sectors uses the same local sizing. An explicit panel size takes
+precedence. The planner splits each owner's
 terms as evenly as possible across panels. Equal term counts can have
 different costs when basis sizes vary. An owner with fewer terms than
 panels has some empty slices.
 
 Within a panel, one worker accumulates all contributions to a given
 output block in walk order. Different output blocks can run concurrently.
-If there are fewer output blocks than threads, the outer loop runs
-serially and BLAS can parallelize individual products. The same block
-can move to a different worker in the next panel.
+Complex PeriodicGW with active output sectors keeps the outer OpenMP
+team active even for a short panel. With one active OpenMP level this
+avoids launching a BLAS team for every small product. Other CPU panels
+with fewer output blocks than threads leave parallelism to BLAS.
+The same block can move to a different worker in the next panel.
+
+CPU PeriodicGW reuses the output and intermediate owner maps when
+the screened C, W and G directories match, including with active
+sectors. A successful `set_symmetry` invalidates the plan. Each call
+reads the current tensor values.
 
 The CPU planner deals terms round-robin over each owner's outputs.
 In Close22 each owner compares this schedule to the original walk order.
@@ -246,10 +257,27 @@ enough outputs for the team as when taking one term at a time. All ranks
 exchange the choices before sending data. Close21 and Close12
 keep walk order to reuse packed W·X products.
 
-Each CPU stage reuses receive storage by element count. On each rank
-the live receive payload, including idle buffers, is bounded by twice the
-largest batch receive payload seen in that stage. Only idle buffers can
-be evicted. Reusing storage still requires receiving the current data.
+CPU PeriodicGW keeps remote inputs across panels within one stage.
+Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same nonnegative integer
+on every rank before `set_parallel` (default 512 MiB per rank). When the
+paired stage fits the budget and MPI request limits, each rank fetches
+the remote blocks it needs once and computes its panels locally.
+Otherwise each sender gets an equal share of the cache and the temporary
+receive pool handles misses. The pool holds at most twice the largest
+temporary receive payload of that stage, including idle buffers. Zero
+disables remote retention and staging. All retained inputs expire at the stage
+boundary.
+
+CPU and compact GPU paired Close22 can form W·C once for both signs.
+Both keep the original order for unusually large C blocks to limit
+cancellation error. CPU can also [check real transpose symmetry](docs/contraction-tuning.md#cpu-paired-gw)
+and reconstruct the missing outputs on their original owners. This is
+opt-in and independent of crystal symmetry.
+
+In parallel Close21 and Close12 panels, workers can share a packed W·X
+product across output blocks. Positive and negative times have separate
+products. If their combined panel payload exceeds 32 MiB, workers fall
+back to local scratch. This limit is independent of the receive budget.
 
 Accumulation order is independent of panel size. Bitwise equality also
 requires reproducible GEMMs across BLAS thread counts and OpenMP
@@ -310,6 +338,95 @@ gw.export_Sigmas(Sigma_matrix, cell);    // extract a specific real-space Cell
 
 Real `Structure::Hermitian` (`Uplo::Upper` / `Uplo::Lower`) inputs are supported on `Tiled` formats; complex GPU matrix imports require `Structure::General`. See [the matrix-bridge test](tests/periodic_matrix_bridge.cpp).
 
+### Repeated real periodic exchange on one rank
+
+When C and V are fixed over multiple density updates, a
+[PeriodicEXXPlan](include/gdla/contractions/periodic_exx_plan.hpp) can
+reuse V times the right C across left neighbors and across calls. It
+accepts the real FP64 native tensor maps used by `PeriodicEXX<double>`.
+Choose a one-rank CPU or GPU grid. Keep the context alive and its grid
+and stream fixed until the plan is destroyed.
+
+```cpp
+#include <gdla/gdla.hpp>
+#include <gdla/contractions/periodic_exx_plan.hpp>
+
+using Plan = gdla::contractions::PeriodicEXXPlan;
+// After MPI initialization, with one rank and one visible device.
+auto context = gdla::init(MPI_COMM_WORLD, gdla::Backend::GPU, 1, 1, 'R',
+                          gdla::Communication::MPI);
+Plan::Options options{64u * 1024 * 1024};
+options.transpose_symmetry = true;   // requires symmetric V and densities
+Plan plan(context.grid(), ao, aux, period, C, V, options);
+auto K1 = plan.apply(D1);
+auto K2 = plan.apply(D2);
+auto stats = plan.stats();
+```
+
+C has axes (auxiliary, anchor AO, neighbor AO). V and D are matrices of
+auxiliary and AO indices, respectively. Translations are folded modulo
+the positive three-component period and aliases are added. Missing D
+blocks are zero and the support may change. Each call returns a fresh
+host map of raw K. The caller applies spin and exchange factors. Rebuild
+the plan when C, V, the basis or the period changes.
+
+The byte budget covers both orientations of retained CV tiles and one
+shared slot for streamed tiles when needed. It must fit the largest tile.
+It excludes C, V, their input buffers, the two left orientations, D, K
+and GEMM scratch. The plan reports actual CV bytes, retained and total
+tile counts, and the last update's product count and GEMM FLOPs. It
+enumerates products on demand without storing a Cartesian product list.
+
+The optional transpose reduction checks V at construction and each D at
+application against the transpose at the inverse translation. Missing
+partners or errors exceeding the absolute `symmetry_tolerance` throw. The
+default tolerance is zero. With a positive tolerance, results can differ
+from the full contraction of imperfectly symmetric inputs. This tolerance
+does not screen small products. Self-inverse terms are counted once.
+Leave the reduction disabled for nonsymmetric input. Use `PeriodicEXX<T>`
+for distributed grids, complex inputs, density differences and derivatives.
+
+### Streaming exchange from compressed tensors
+
+[IndexedEXXPlan](include/gdla/contractions/indexed_exx_plan.hpp) uses one
+real FP64 rank and requires transpose closure of V and D. It accepts C and
+V directly on subsets of the atom-local basis functions. For each block
+give a strictly increasing list of zero-based indices for every tensor
+axis, with the values stored on their Cartesian product. Omit empty blocks.
+Use one C or V per folded key. Inverse V partners must also have transposed
+index lists. The plan intersects the auxiliary lists, gathers the active D
+submatrices, and accumulates into full AO blocks. D and the returned K
+use the same maps and sign convention as PeriodicEXXPlan.
+
+```cpp
+using Indexed = gdla::contractions::IndexedEXXPlan;
+Indexed::Blocks coefficients, interactions;
+// Example support for a C tensor of shape {2, 3, 1}.
+coefficients[{i, k, 0, 0, 0}] = {{{0, 3}, {0, 2, 4}, {1}}, values};
+// Supply the remaining blocks and both orientations of the interaction.
+Indexed p(context.grid(), ao, aux, period, coefficients, interactions,
+          {64u * 1024 * 1024, 1e-13});
+auto exact = p.apply(D);
+auto screened = p.apply(D, 1e-7);
+auto info = p.stats();
+```
+
+One streamed CV tile in two orientations must fit the specified byte
+limit. Additional storage includes C, packed C, V, indices, active D and
+K, and GEMM scratch. The plan borrows a fixed grid and snapshots C and V.
+Use the original plan for nonsymmetric data or a persistent CV cache.
+
+The optional second argument to apply is a nonnegative absolute omission
+budget per real-space output element. Each call divides it among the
+directed contributions to each output block. For each endpoint, bound
+its C slice with the largest Frobenius norm at a fixed open AO. Multiply
+both slice bounds by the Frobenius norms of V and D, using the larger
+of each inverse pair. Skip only products within their share. The reported
+max_omitted_bound covers this screening in exact arithmetic, excluding
+input compression, symmetry tolerance, roundoff and subsequent transforms.
+When summing partial results, split the budget across plans and sum
+their reported bounds. The default zero budget disables screening.
+
 ### Exchange derivatives, Hartree and linear response
 
 These interfaces keep LibRI tensor storage. Their production algorithms live
@@ -324,6 +441,15 @@ in LibGDLA. The tests use LibRI physics classes as independent references.
   Call `set_dCs` and `set_dVs` before `cal_force()`, and `set_dCRs` and
   `set_dVRs` before `cal_stress()`. Pass `true` to retain dH. The caller
   applies the physical sign, spin factors and volume normalization.
+
+  For a mixed response term, call `set_Ds(right)` then
+  `cal_force(left, save)`. The argument `left` is a distributed density in
+  the same format as `right`. It is folded without screening and conjugated
+  in the final inner product. The saved derivatives still come from the
+  effective `right` density. The outer density applies only to this call.
+  As with `cal_force()`, the result is one contribution. For a real
+  bilinear exchange derivative, add the contribution with the two
+  densities interchanged.
 - [PeriodicHartree::compute](include/gdla/contractions/periodic_hartree.hpp)
   accepts complex FP64 C blocks, replicated weighted AO densities and a
   replicated bare q=0 metric. Supply one owner for each original (I,J,R).

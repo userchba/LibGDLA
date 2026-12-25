@@ -558,7 +558,7 @@ struct Engine {
 
         batch.groups.clear();
     }
-    void run(Batch &batch, double beta) {
+    void run(Batch &batch, double beta, gpu::BatchAlgorithm algorithm = gpu::BatchAlgorithm::Default) {
         if (batch.groups.empty()) return;
         if (!use_blas_batches(batch)) {
             variable(batch, beta);
@@ -575,8 +575,8 @@ struct Engine {
             const size_t count = ops.size();
             auto bp = ap + count;
             auto cp = const_cast<double **>(bp + count);
-            blas(GPU_BLAS(DgemmBatched)(handle, tb, ta, n, m, k, &one, bp, s[1] ? k : n, ap, s[0] ? m : k,
-                                        &beta, cp, n, static_cast<int>(count)));
+            blas(gpu::dgemm_batched(handle, tb, ta, n, m, k, &one, bp, s[1] ? k : n, ap, s[0] ? m : k,
+                                    &beta, cp, n, static_cast<int>(count), algorithm));
             ap += 3 * count;
         }
         batch.groups.clear();
@@ -702,11 +702,13 @@ struct WeightedCell {
 class WeightedBatch {
     Engine &engine_;
     Weight kind_;
+    gpu::BatchAlgorithm second_algorithm_;
     std::vector<WeightedCell> cells_;
     size_t words_ = 0;
 
   public:
-    WeightedBatch(Engine &engine, Weight kind) : engine_(engine), kind_(kind) {}
+    WeightedBatch(Engine &engine, Weight kind, gpu::BatchAlgorithm second = gpu::BatchAlgorithm::Default)
+        : engine_(engine), kind_(kind), second_algorithm_(second) {}
     void push(const WeightedCell &cell) {
         const size_t target = engine_.scratch_words;
         if (!cells_.empty() && (cell.words > target - std::min(target, words_) || cells_.size() >= 32768))
@@ -745,20 +747,36 @@ class WeightedBatch {
         }
         engine_.run(first, 0.0);
         engine_.swap(perms);
-        engine_.run(second, 1.0);
+        engine_.run(second, 1.0, second_algorithm_);
         cells_.clear();
         words_ = 0;
     }
 };
 
+bool experiment_flag(const char *name) {
+    const char *value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
+
+bool has_fixed_basis(const Grid &grid, const Sizes &ao, const Sizes &aux) {
+    return std::all_of(grid.atoms().begin(), grid.atoms().end(), [&](int atom) {
+            const auto p = ao.find(atom), u = aux.find(atom);
+            return p != ao.end() && u != aux.end() && p->second == dense22::ao && u->second == dense22::aux;
+        });
+}
+
 void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c,
                   const Panel &weight, const Field &x, Field &result, Engine &engine) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
+    // The second product is TN in column-major order, with beta one.
+    // Restrict the opt-in to uniform 13/61 inputs (13 x 13 x 793).
+    const auto algorithm = experiment_flag("GDLA_EXPERIMENT_WEIGHT_ALGO0") && has_fixed_basis(grid, ao, aux)
+        ? gpu::BatchAlgorithm::Algo0 : gpu::BatchAlgorithm::Default;
     Panel left, right;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row);
         right.share(grid, reversed_c, j, Scope::Column, true);
-        WeightedBatch batch(engine, Weight::BothCenters);
+        WeightedBatch batch(engine, Weight::BothCenters, algorithm);
         const int q = ao.at(j);
         cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
             auto *l = left.at(x), *r = right.at(y), *wptr = weight.at(id);
@@ -820,10 +838,6 @@ void weighted_y(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel
     });
     batch.flush();
 }
-bool experiment_flag(const char *name) {
-    const char *value = std::getenv(name);
-    return value && std::string_view(value) == "1";
-}
 
 bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const Map &c, const Map &w, const Map &g) {
@@ -832,12 +846,9 @@ bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
     if (grid.nrows() != 1 || grid.ncols() != 1 || n == 0 || n > 128 ||
         c.size() != n*n || w.size() != n*n || g.size() != n*n)
         return false;
-    for (int a : atoms)
-        if (ao.at(a) != dense22::ao || aux.at(a) != dense22::aux)
-            return false;
     // After check_field validates ownership and shapes, n*n entries guarantee
     // that each pair is present, including explicitly stored zero tensors.
-    return true;
+    return has_fixed_basis(grid, ao, aux);
 }
 
 int dense22_panel(const Grid &grid, const Sizes &ao, const Sizes &aux,
@@ -1833,10 +1844,7 @@ static int mpi_dense_pair_panel_limit(const Grid &grid) {
 bool supports_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Sizes &aux) {
     return mpi_dense_pair_panel_limit(grid) &&
         grid.atoms().size() >= size_t(std::max(grid.nrows(), grid.ncols())) &&
-        std::all_of(grid.atoms().begin(), grid.atoms().end(), [&](int atom) {
-            const auto p = ao.find(atom), u = aux.find(atom);
-            return p != ao.end() && u != aux.end() && p->second == dense22::ao && u->second == dense22::aux;
-        });
+        has_fixed_basis(grid, ao, aux);
 }
 
 static bool supports_mpi_dense_symmetry(const Grid &grid) {

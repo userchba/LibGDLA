@@ -68,6 +68,15 @@ inline void interleave_outputs(std::vector<Term>& terms) {
     OutputLanes(terms).apply(terms, 1);
 }
 
+// When all remote inputs are available, a larger local panel keeps
+// a thread on the same output for multiple products. Keep at least
+// 16 panels on the busiest rank before widening. WX panels need the
+// shorter window to keep the shared packed products within budget.
+inline std::size_t gw_local_panel(Stage stage, std::size_t terms) {
+    if (operands(stage).reuse==Reuse::WX) return 128;
+    return std::clamp<std::size_t>(terms/16,128,2048);
+}
+
 // Zero identifies the unmodified term stream. It is never a lane width.
 inline constexpr int close22_walk_order = 0;
 
@@ -203,6 +212,35 @@ public:
     std::size_t live_elements() const { return live_; }
 };
 
+// One stage has immutable operands. Both ends of each directed link see
+// the same sorted references, so they can admit exactly the same tiles
+// without another handshake. Keep both signs or neither. Never evict a
+// retained tile until the stage ends, even when a later panel is sparse.
+struct StageTransfers {
+    using Ref = std::pair<int, Key>;
+    struct LinkState {
+        std::size_t remaining;
+        std::set<Ref> retained;
+        bool admit(const Ref& ref, std::size_t words) {
+            if (words > remaining) return false;
+            retained.insert(ref);
+            remaining -= words;
+            return true;
+        }
+    };
+    std::vector<LinkState> incoming, outgoing;
+    void init(int ranks, std::size_t words) {
+        if (ranks < 2 || words == 0) return;
+        const LinkState empty{words / std::size_t(ranks - 1), {}};
+        incoming.assign(ranks, empty);
+        outgoing.assign(ranks, empty);
+    }
+    bool has(int from, int to, int rank, const Ref& ref) const {
+        return !incoming.empty() &&
+               (from == rank ? outgoing[to] : incoming[from]).retained.count(ref);
+    }
+};
+
 using Pattern = RI::Label::ab_ab;
 using Link = RI::Label::ab;
 using Dims3 = std::array<Basis, 3>;
@@ -261,6 +299,23 @@ inline CanonicalPattern canonicalize(Pattern label) {
             RI::Label_Tools::get_unused_b(label), exchange};
 }
 
+// The host executes closures in attachment order. Generate it from
+// the same producer/consumer groups used for resident GW slices.
+constexpr std::array<Pattern,4> gw_attachments() {
+    std::array<Pattern,4> labels{};
+    std::size_t i=0;
+    for (const auto s:gw_stages) {
+        switch (s) {
+        case Stage::Close22: labels[i++]=Pattern::a0b0_a2b2; break;
+        case Stage::Close21: labels[i++]=Pattern::a0b0_a2b1; break;
+        case Stage::Close12: labels[i++]=Pattern::a0b0_a1b2; break;
+        case Stage::Close11: labels[i++]=Pattern::a0b0_a1b1; break;
+        default: break;
+        }
+    }
+    return labels;
+}
+
 inline RI::Shape_Vector loop3_tensor_shape(Link role, const Key& k,
                                            const Dims3& left, const Dims3& right) {
     if (role == Link::a) return {left[0].at(k[0]), left[1].at(k[0]), left[2].at(k[1])};
@@ -294,15 +349,146 @@ Store<T> swap01_store(const Store<T>& src) {
     return out;
 }
 
-enum class Loop3Stage {
-    LeftCG,
-    RightCG,
-    Pair11,
-    Close22,
-    Close21,
-    Close12,
-    Close11,
-    CloseCrossed
+// As on the resident GPU path, each W key determines X in Close21/12.
+// Build a read-only panel before distributing outputs across workers.
+// Close22 has no such invariant. Keep the worker-local path when there
+// is no reuse or the combined signed payload would exceed 32 MiB.
+template<class T, class Tasks, class Get>
+auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int signs, bool enabled) {
+    using Tile = RI::Tensor<T>;
+    std::map<Key, std::array<std::vector<T>, 2>> wx;
+    const bool reverse = stage == Loop3Stage::Close12;
+    if (!enabled || operands(stage).reuse != Reuse::WX) return wx;
+    struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
+    std::vector<Job> jobs;
+    std::size_t available = (32u << 20) / sizeof(T) / signs;
+    std::size_t terms = 0;
+    for (const auto& task : tasks) {
+        for (auto t : task.terms) {
+            ++terms;
+            const auto& key = t->input[1];
+            auto [it, fresh] = wx.try_emplace(key);
+            if (!fresh) continue;
+            const auto& x = get(0, t->input[0]);
+            const auto& w = get(1, key);
+            const auto words = x.shape[1] * x.shape[2] * w.shape[reverse ? 0 : 1];
+            if (words > available) return decltype(wx){};
+            available -= words;
+            for (int i = 0; i < signs; ++i)
+                jobs.push_back({&get(0, t->input[0], i != 0), &w, &it->second[i]});
+        }
+    }
+    if (wx.size() == terms) return decltype(wx){};
+    std::exception_ptr error;
+    #pragma omp parallel
+    {
+        std::vector<T> tmp;
+        #pragma omp for schedule(dynamic)
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            try {
+                const auto& job = jobs[i];
+                pack_wx(reverse, *job.x, *job.w, tmp, *job.packed);
+            } catch (...) {
+                #pragma omp critical(gdla_periodic_loop3_cpu_failure)
+                {
+                    if (!error) error = std::current_exception();
+                }
+            }
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    return wx;
+}
+
+// Missing reverse keys and self-mirrors must be evaluated directly.
+// A resident row plan can balance owners. The host plan preserves
+// translation order and needs no extra storage for the pairs.
+enum class MirrorOrder { Translation, Balance };
+inline void plan_gw_mirrors(const Directory& outputs,Cell period,int ranks,
+                            MirrorOrder order,std::set<Key>& skipped) {
+    std::vector<double> load;
+    std::vector<std::pair<Key,Key>> pairs;
+    if (order==MirrorOrder::Balance) load.resize(ranks);
+    for (const auto& [k,r]:outputs) {
+        const auto m=reversed_key(k,period);
+        if (order==MirrorOrder::Translation) {
+            if ((cell(m)<cell(k) || (cell(m)==cell(k) && m<k)) && outputs.count(m))
+                skipped.insert(k);
+            continue;
+        }
+        // Reserve 7/8 of a closure per key for the fixed row work.
+        load[r]+=0.875;
+        const auto other=outputs.find(m);
+        if (k==m || other==outputs.end()) ++load[r];
+        else if (k<m) {
+            pairs.emplace_back(k,m);
+            if (r==other->second) ++load[r];
+        }
+    }
+    for (auto& [first,second]:pairs) {
+        const int a=outputs.at(first),b=outputs.at(second);
+        if (a==b) continue;
+        if (load[a]>load[b]) std::swap(first,second);
+        ++load[outputs.at(first)];
+    }
+    // Move a representative only if the larger load drops.
+    for (int pass=0;pass<8;++pass) {
+        bool moved=false;
+        for (auto& [first,second]:pairs) {
+            const int a=outputs.at(first),b=outputs.at(second);
+            if (load[a]>load[b]+1.) {
+                --load[a]; ++load[b]; moved=true;
+                std::swap(first,second);
+            }
+        }
+        if (!moved) break;
+    }
+    for (const auto& p:pairs) skipped.insert(p.second);
+}
+
+// Both the host and generic device plans can share intermediates
+// across arbitrary labels, including two inputs of a crossed closure.
+template<class Patterns>
+std::vector<int> intermediate_uses(const Patterns& patterns, std::size_t count) {
+    std::vector<int> uses(count);
+    for (const auto& p:patterns)
+        for (int id:{p.left_id,p.right_id,p.pair_id}) if (id>=0) ++uses[id];
+    return uses;
+}
+
+// Bind immutable directories once per route build. Consecutive terms
+// often read the same W or X. A transfer set needs just one edge per
+// (operand, key, destination), even when the two signs travel together.
+// This cache cannot outlive a host exchange or a resident planning walk.
+class StageReads {
+    struct Input {
+        const Directory* owners=nullptr;
+        const Directory::value_type* last=nullptr;
+        int destination=-1;
+    };
+    std::array<Input,3> inputs_{};
+    int count_;
+public:
+    template<class Bind>
+    StageReads(Stage stage,Bind bind):count_(operands(stage).count) {
+        for (int i=0;i<count_;++i) inputs_[i].owners=bind(i);
+    }
+
+    // Emit set insertions only. Never use this to count arithmetic terms.
+    template<class Read>
+    void visit(const Term& term,int destination,Read read) {
+        for (int i=0;i<count_;++i) {
+            auto& input=inputs_[i];
+            const auto& k=term.input[i];
+            if (!input.last || input.last->first!=k) {
+                const auto it=input.owners->find(k);
+                if (it==input.owners->end()) throw std::out_of_range("Missing periodic input owner");
+                input.last=&*it;
+            } else if (input.destination==destination) continue;
+            input.destination=destination;
+            read(i,k,input.last->second,destination);
+        }
+    }
 };
 
 // Generalized sparse join supporting distinct left (A) and right (B) 3-index tensors
@@ -383,6 +569,15 @@ void visit_loop3(Loop3Stage stage,
     }
 }
 
+// Bind operands in product order. For a right CG, C plays the
+// role of B. Only Pair11 has a separate third (Green) field.
+template<class Emit>
+void visit_intermediate(Stage stage,const Directory& c,const Directory& m,
+                        const Directory& g,Cell period,Emit emit) {
+    const Directory empty;
+    visit_loop3(stage,c,c,m,stage==Stage::Pair11 ? g : m,empty,empty,period,emit);
+}
+
 template<class T>
 void product_loop3(ProductScratch<T>& scratch, Loop3Stage stage, const Key& w_key,
                    const RI::Tensor<T>& a, const RI::Tensor<T>& b,
@@ -401,18 +596,7 @@ void product_loop3(ProductScratch<T>& scratch, Loop3Stage stage, const Key& w_ke
         gemm(false, true, int(u), int(v), int(p * s), a.ptr(), yt, out.ptr(), true);
         return;
     }
-    Stage mapped = Stage::LeftCG;
-    switch (stage) {
-    case Loop3Stage::LeftCG: mapped = Stage::LeftCG; break;
-    case Loop3Stage::RightCG: mapped = Stage::RightCG; break;
-    case Loop3Stage::Pair11: mapped = Stage::Pair11; break;
-    case Loop3Stage::Close22: mapped = Stage::Close22; break;
-    case Loop3Stage::Close21: mapped = Stage::Close21; break;
-    case Loop3Stage::Close12: mapped = Stage::Close12; break;
-    case Loop3Stage::Close11: mapped = Stage::Close11; break;
-    case Loop3Stage::CloseCrossed: break;
-    }
-    product(scratch, mapped, w_key, a, b, third, out);
+    product(scratch, stage, w_key, a, b, third, out);
 }
 
 } // namespace gdla::contractions::periodic_detail

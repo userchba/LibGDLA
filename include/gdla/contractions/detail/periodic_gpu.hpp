@@ -122,17 +122,4 @@ public:
     }
 };
 
-struct Operands {
-    std::array<Field,3> field;
-    int count;
-};
-inline Operands operands(Stage stage) {
-    switch (stage) {
-    case Stage::LeftCG: case Stage::RightCG: return {{C,G,G},2};
-    case Stage::Pair11: return {{C,W,G},3};
-    case Stage::Close11: return {{H,C,C},2};
-    default: return {{X,W,C},3};
-    }
-}
-
 } // namespace gdla::contractions::periodic_detail

@@ -56,7 +56,7 @@ GwCost gw_cost(Placement policy,int ranks,const GwCostWeights& weights,
         cost.ranks[p].received+=bytes;
         if (f==X || f==H) cost.ranks[p].remote+=bytes;
     };
-    for (auto stage:{S::LeftCG,S::RightCG,S::Pair11,S::Close22,S::Close21,S::Close12,S::Close11}) {
+    for (auto stage:gw_stages) {
         const bool cg=stage==S::LeftCG || stage==S::RightCG;
         const bool pair=stage==S::Pair11;
         const auto& tmp=pair || stage==S::Close11 ? h :

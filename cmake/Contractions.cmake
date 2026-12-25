@@ -24,6 +24,15 @@ if(BUILD_TESTING)
         set_tests_properties(dense_pair_gemm_gpu_1 PROPERTIES TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_H11_DENSE=1;GDLA_TERM22_DENSE=1;GDLA_TERM22_J_PANEL=2")
     endif()
+    if(gdla_test_gamma_gpu AND gdla_device_language STREQUAL "CUDA")
+        # The sparse 13/61 case uses ordinary atom pairs. Mixed shapes retain their default dispatch.
+        add_test(NAME weight_algo0_gpu_1
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(weight_algo0_gpu_1 PROPERTIES TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_EXPERIMENT_WEIGHT_ALGO0=1")
+    endif()
     if(gdla_test_gamma_multi_gpu)
         add_test(NAME mpi_dense_pair_gpu_4
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
@@ -129,6 +138,12 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_chi0_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    add_executable(gdla_periodic_exx_plan_test tests/periodic_exx_plan.cpp)
+    target_link_libraries(gdla_periodic_exx_plan_test PRIVATE gdla)
+    gdla_add_la_test(periodic_exx_plan cpu 1)
+    if(gdla_test_gamma_gpu)
+        gdla_add_la_test(periodic_exx_plan gpu 1)
+    endif()
     add_executable(gdla_periodic_exx_test tests/periodic_exx.cpp)
     target_include_directories(gdla_periodic_exx_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
     target_link_libraries(gdla_periodic_exx_test PRIVATE gdla OpenMP::OpenMP_CXX)
@@ -250,6 +265,12 @@ if(BUILD_TESTING)
                     COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                             ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
                 set_tests_properties(periodic_gw_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+                add_test(NAME periodic_exx_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_exx_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_exx_compact_gpu_${np} PROPERTIES
                     PROCESSORS ${np} TIMEOUT 300
                     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
                 if(np GREATER 1)

@@ -13,7 +13,7 @@ const std::array<Point, 3> lattice{{{1,0,0}, {0,1,0}, {0,0,1}}};
 const Cell period{3, 1, 1};
 
 template<class T>
-Native<T> field(Field f, int seed, int rank, int ranks) {
+Native<T> field(Field f, int seed, int rank, int ranks, bool real = false) {
     Native<T> data;
     int seq = 0;
     for (int i : {0,1}) for (int j : {0,1}) for (int x = -1; x <= 1; ++x, ++seq) {
@@ -23,7 +23,7 @@ Native<T> field(Field f, int seed, int rank, int ranks) {
         for (int n = 0; n < count(t.shape); ++n) {
             double v = ((seq + seed * 3 + n) % 13 - 6) / 11.;
             if constexpr (std::is_same_v<T,double>) t.ptr()[n] = v;
-            else t.ptr()[n] = T(v, ((seq + seed + n * 5) % 7 - 3) / 8.);
+            else t.ptr()[n] = T(v, real ? 0. : ((seq + seed + n * 5) % 7 - 3) / 8.);
         }
         data[i][{j, r}] = t;
     }
@@ -49,16 +49,18 @@ void compare(const Native<T>& got, const Native<T>& ref, double& err) {
     }
 }
 
+// With real C and V a complex density uses real products for H only. The
+// derivatives then read the same inputs again as complex tensors.
 template<class T>
-void verify(int rank, int ranks, bool gpu) {
+void verify(int rank, int ranks, bool gpu, bool real = false) {
     PeriodicEXX<T> solver(ao, aux);
     solver.use_gpu(gpu);
     RI::Exx<int,int,3,T> ref;
     ref.flag_save_result.dHs = ref.flag_save_result.dHRs = true;
     auto setup = [&](auto& s, MPI_Comm comm, int r, int nr) {
         s.set_parallel(comm, positions, lattice, period);
-        s.set_Cs(field<T>(C, 2, r, nr), 0);
-        s.set_Vs(field<T>(W, 4, r, nr), 0);
+        s.set_Cs(field<T>(C, 2, r, nr, real), 0);
+        s.set_Vs(field<T>(W, 4, r, nr, real), 0);
         s.set_Ds(field<T>(G, 5, r, nr), .22);
         typename PeriodicEXX<T>::Gradient dc, dv;
         typename PeriodicEXX<T>::Strain dcr, dvr;
@@ -82,22 +84,74 @@ void verify(int rank, int ranks, bool gpu) {
         err = std::max(err, std::abs(solver.energy - ref.energy));
     };
     check();
-    ref.cal_force(); ref.cal_stress();
-    solver.cal_force(true); solver.cal_stress(true);
-    for (int i = 0; i < 3; ++i) {
-        for (int j : {0,1}) {
-            compare(solver.dHs[i][j], ref.dHs[i][j], err);
-            err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+
+    // The same screened directory has the same four attachments for the
+    // SCF Hamiltonian and for a trial density. Reuse only the plan.
+    const auto trial = field<T>(G, 5, rank, ranks);
+    const auto bytes = solver.local_input_bytes();
+    compare(solver.apply(trial, .22), ref.Hs, err);
+    if (!solver.last_plan().reused || solver.local_input_bytes() != bytes)
+        throw std::runtime_error("SCF to response plan reuse or temporary density lifetime");
+    // RI tensors alias on copy. The LibRI delta update modifies ref.Hs in place.
+    Native<T> subset;
+    for (const auto& [jr, tile] : ref.Hs.at(0))
+        if (jr.first == 1 && jr.second[0] != 0) subset[0][jr] = tile.copy();
+    solver.set_symmetry(true, {{{0, 1}, {{-1, 0, 0}, {1, 0, 0}}}});
+    compare(solver.apply(trial, .22), subset, err);
+    // Same input keys, but a full trace must never reuse the sector plan.
+    solver.cal_Hs();
+    check();
+    compare(solver.apply(trial, .22), subset, err);
+
+    const auto check_derivatives = [&] {
+        ref.cal_force(); ref.cal_stress();
+        solver.cal_force(true); solver.cal_stress(true);
+        for (int i = 0; i < 3; ++i) {
+            for (int j : {0,1}) {
+                compare(solver.dHs[i][j], ref.dHs[i][j], err);
+                err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+            }
+            for (int j = 0; j < 3; ++j) {
+                compare(solver.dHRs[i][j], ref.dHRs[i][j], err);
+                err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+            }
         }
-        for (int j = 0; j < 3; ++j) {
-            compare(solver.dHRs[i][j], ref.dHRs[i][j], err);
-            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
-        }
+    };
+    check_derivatives();
+    // Contract the same screened dH with a different unscreened sparse
+    // density, distributed independently of the inner density.
+    const auto outer = field<T>(G, 19, 0, 1);
+    const auto original = ref.post_2D.saves.at("Ds_");
+    ref.post_2D.saves["Ds_"] = ref.post_2D.set_tensors_map2(outer);
+    ref.cal_force();
+    solver.cal_force(field<T>(G, 19, rank, ranks), true);
+    for (int i = 0; i < 3; ++i) for (int j : {0,1}) {
+        compare(solver.dHs[i][j], ref.dHs[i][j], err);
+        err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
     }
+    ref.post_2D.saves["Ds_"] = original;
+    ref.cal_force();
+    solver.cal_force();
+    solver.cal_stress();
+    for (int i = 0; i < 3; ++i) {
+        for (int j : {0,1})
+            err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+        for (int j = 0; j < 3; ++j)
+            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+    }
+    solver.cal_stress(false, true);
+    for (int i = 0; i < 3; ++i)
+        for (int j = i; j < 3; ++j) {
+            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+            err = std::max(err, std::abs(solver.stress(j,i) - solver.stress(i,j)));
+        }
     for (int i : {6, 9, 10}) {
         double tol = i == 9 ? .35 : 0;
         ref.set_Ds_delta(field<T>(G, i, 0, 1), tol);
         solver.set_Ds_delta(field<T>(G, i, rank, ranks), tol);
+        // Apply a different density between staging and consuming the delta.
+        compare(solver.apply(trial, .22), subset, err);
+        check();
         ref.cal_Hs();
         solver.cal_Hs();
         check();
@@ -105,12 +159,78 @@ void verify(int rank, int ranks, bool gpu) {
     // Repeating a calculation must not apply the same delta twice.
     solver.cal_Hs();
     check();
+    solver.set_symmetry(false, {});
+    if (!gpu) solver.set_cost_model({1., 1., 0., 0.});
     solver.set_Ds(field<T>(G, 10, rank, ranks), 0);
     solver.cal_Hs();
+    check();
+    // Reuse every derivative with a different density after its remote
+    // copies have been released. This exercises the second spin channel.
+    check_derivatives();
+    solver.cal_Hs();
+    if (!gpu && (!solver.last_plan().reused || !solver.placement_cost()))
+        throw std::runtime_error("derivative contractions evicted the CWCG plan or its costs");
     check();
     if (!rank) std::cout << "EXX H/energy/delta/force/stress scalar=" << sizeof(T)
                          << " ranks=" << ranks << " gpu=" << gpu << " error=" << err << std::endl;
     if (!(err < 1e-10)) throw std::runtime_error("EXX reference mismatch");
+}
+
+// On-site C = identity and V(R) = 1 give K[D](R) = 4 D(R). A reflection
+// reverses the off-diagonal elements. The unrelated SCF density need not
+// have this symmetry, even when it has exactly the same support.
+void response_stars(int rank, int ranks, bool gpu) {
+    PeriodicEXX<> solver({{0, 2}}, {{0, 1}});
+    solver.use_gpu(gpu);
+    solver.set_parallel(MPI_COMM_WORLD, {{0, {}}}, lattice, period);
+    Native<double> c, v, trial, scf;
+    if (!rank) {
+        RI::Tensor<double> identity({1, 2, 2});
+        identity.ptr()[0] = identity.ptr()[3] = 1;
+        c[0][{0, {}}] = identity;
+        for (int r : {-1, 1}) {
+            const auto jr = std::make_pair(0, Cell{r, 0, 0});
+            RI::Tensor<double> w({1, 1}), d({2, 2}), other({2, 2});
+            w.ptr()[0] = 1;
+            d(0, 1) = r;
+            other(0, 1) = 2 + r;
+            v[0][jr] = w;
+            trial[0][jr] = d;
+            scf[0][jr] = other;
+        }
+    }
+    solver.set_Cs(c);
+    const auto bytes = solver.local_input_bytes();
+    bool missing_v = false;
+    try { solver.apply(trial); }
+    catch (const std::exception&) { missing_v = true; }
+    if (!missing_v || solver.local_input_bytes() != bytes)
+        throw std::runtime_error("failed response retained trial density");
+    solver.set_Vs(v);
+    solver.set_symmetry(true, {{{0, 0}, {{-1, 0, 0}, {1, 0, 0}}}});
+    PeriodicEXX<>::XStars stars;
+    const auto a = stars.add_axis(1, [](int, int) { return 1.; });
+    const auto b = stars.add_axis(2, [](int i, int j) { return i != j ? 0. : (i ? -1. : 1.); });
+    stars.add_image({0, 0, 1, 0, 0}, {0, 0, -1, 0, 0}, a, b, b, false);
+    solver.set_x_stars(std::move(stars));
+    auto check = [&](const Native<double>& out, int shift) {
+        int blocks = 0;
+        for (const auto& [i, row] : out) for (const auto& [jr, t] : row) {
+            ++blocks;
+            if (t(0, 1) != 4 * (shift + jr.second[0]) || t(0, 0) || t(1, 0) || t(1, 1))
+                throw std::runtime_error("wrong EXX image");
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &blocks, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (blocks != 2) throw std::runtime_error("missing EXX image");
+    };
+    check(solver.apply(trial), 0);
+    if (ranks == 1 && (!gpu || solver.uses_compact_gpu()) && !solver.restored_x_blocks())
+        throw std::runtime_error("EXX did not restore X");
+    solver.set_Ds(scf);
+    solver.cal_Hs();
+    check(solver.Hs, 2);
+    if (solver.restored_x_blocks()) throw std::runtime_error("SCF used response rotations");
+    check(solver.apply(trial), 0);
 }
 
 // For symmetric D and V the two equivalent density legs contribute equally
@@ -173,9 +293,11 @@ int main(int argc, char** argv) {
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        response_stars(rank, ranks, gpu);
         finite_difference(rank, gpu);
         verify<double>(rank, ranks, gpu);
         verify<std::complex<double>>(rank, ranks, gpu);
+        verify<std::complex<double>>(rank, ranks, gpu, true);
     } catch (const std::exception& e) {
         std::cerr << "Rank " << rank << ": " << e.what() << std::endl;
         MPI_Abort(MPI_COMM_WORLD, 1);

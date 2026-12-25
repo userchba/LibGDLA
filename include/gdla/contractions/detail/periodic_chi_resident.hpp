@@ -199,8 +199,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         std::vector<std::vector<std::size_t>> queue(n);
         std::vector<std::size_t> load(n,0);
         for (std::size_t i=0;i<panels.size();++i) {
-            const auto p=chi_least_loaded(producers->at(panels[i].columns.front().key[0]),load);
-            load[p]+=panel_words(i);
+            const auto p=assign_chi_panel(panels[i],producers,load,panel_words(i));
             queue[p].push_back(i);
         }
         std::map<int,std::pair<std::size_t,std::size_t>> range;
@@ -285,8 +284,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 sources.resize(n);
                 std::fill(mine.begin(),mine.end(),0);
                 for (auto& panel:direct) {
-                    const auto p=chi_least_loaded(producers->at(panel.columns.front().key[0]),mine);
-                    mine[p]+=std::size_t(panel.site->aux)*panel.site->ao*panel.width;
+                    const auto p=assign_chi_panel(panel,producers,mine,chi_panel_words(panel));
                     sources[p].push_back(std::move(panel));
                 }
             }
@@ -347,15 +345,8 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 std::vector<Panels> owned(ranks);
                 std::vector<Key> images;
                 auto assign=[&](Panels& src,std::size_t begin,std::size_t end) {
-                    // Only ranks with this atom's packed C can produce X.
-                    const auto* eligible=producers ? &producers->at(atom) : nullptr;
-                    const int n=eligible ? int(eligible->size()) : ranks;
-                    const auto owners=chi_producers(src,begin,end,n,lo);
-                    for (auto i=begin;i<end;++i) {
-                        const int slot=owners.empty()?int((lo+i-begin)%n):owners[i-begin];
-                        const int r=eligible ? (*eligible)[slot] : slot;
-                        owned[r].push_back(std::move(src[i]));
-                    }
+                    assign_chi_window(src,begin,end,ranks,producers,ChiWindow::Atom,lo,
+                                      [&](auto i,auto r) { owned[r].push_back(std::move(src[i])); });
                 };
                 if (stars) {
                     auto direct=chi_x_sources(panels,lo,hi,ao,*stars,images);

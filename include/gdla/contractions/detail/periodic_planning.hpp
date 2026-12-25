@@ -158,6 +158,43 @@ inline double gw_row_load(const Directory& owners,int ranks,std::size_t width) {
     return *std::max_element(load.begin(),load.end());
 }
 
+// A reduced output sector can have unequal row lengths even with identical
+// orbitals. If a row's average per rank already violates the skew limit,
+// try giving the spare ranks to the heaviest rows instead of the first ones.
+// Use the complete mask so screening cannot change the output distribution.
+using GwRowGroups = std::map<int, int>;
+
+template<class Weight>
+GwRowGroups gw_sector_groups(const std::set<Key>& mask, int ranks, Weight bytes) {
+    std::map<int, double> load;
+    double total = 0;
+    for (const auto& k : mask) {
+        const double n = double(bytes(k));
+        load[k[0]] += n;
+        total += n;
+    }
+    if (load.empty() || load.size() >= std::size_t(ranks)) return {};
+    const int rows = int(load.size()), base = ranks / rows, extra = ranks % rows;
+    if (!extra) return {};
+    int i = 0;
+    bool skew = false;
+    for (const auto& [atom, n] : load) {
+        const int group = base + int(i++ < extra);
+        if (n * ranks > 1.25 * total * group) skew = true;
+    }
+    if (!skew) return {};
+    std::vector<std::pair<double, int>> order;
+    for (const auto& [atom, n] : load) order.emplace_back(-n, atom);
+    std::sort(order.begin(), order.end());
+    GwRowGroups groups;
+    for (int j = 0; j < rows; ++j) {
+        const int group = base + int(j < extra);
+        if (-order[j].first * ranks > 1.25 * total * group) return {};
+        groups.emplace(order[j].second, group);
+    }
+    return groups;
+}
+
 // Keep each first-atom row on a disjoint rank group. Within a row, consecutive
 // (partner, cell) keys share a rank, limiting the X/H rows and W columns that
 // must cross the network. The input is the same ordered key set on every rank.
@@ -170,7 +207,7 @@ inline double gw_row_load(const Directory& owners,int ranks,std::size_t width) {
 // the last row. Execution handles one wave at a time.
 template<class Range, class Weight>
 Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
-                        bool allow_remainder = false) {
+                        bool allow_remainder = false, const GwRowGroups& groups = {}) {
     std::map<int, std::size_t> lengths;
     for (const auto& k : keys) ++lengths[k[0]];
     Directory waves;
@@ -193,12 +230,19 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
         return waves.empty() ? place_3d(keys, ranks, bytes) : waves;
 
     const int rows = int(lengths.size());
+    // X and H benefit from sharing the output rank groups only on matching
+    // rows. Retain the ordinary planner for different or unsuitable supports.
+    const bool aligned = !allow_remainder && lengths.size() == groups.size() &&
+        std::all_of(lengths.begin(), lengths.end(), [&](const auto& item) {
+            auto it = groups.find(item.first);
+            return it != groups.end() && item.second >= std::size_t(it->second);
+        });
     Directory owners;
     auto it = keys.begin();
     int first = 0, row = 0;
     double total = 0, peak = 0;
     for (const auto& entry : lengths) {
-        const int group = ranks / rows + int(row++ < ranks % rows);
+        const int group = aligned ? groups.at(entry.first) : ranks / rows + int(row++ < ranks % rows);
         const auto n = entry.second;
         if (n < std::size_t(group)) return place_3d(keys, ranks, bytes);
         // Distribute the remainder without multiplying two large sizes.
@@ -219,6 +263,7 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
         return waves;
     // Uneven atom sizes or sparse rows can defeat the locality gain.
     if (peak * ranks > 1.25 * total) {
+        if (aligned) return place_gw_rows(keys, ranks, bytes);
         // For equal, dense rows distinguish the unavoidable extra tiles of
         // the smallest group from skew due to mismatched basis sizes.
         const auto length = lengths.begin()->second;
@@ -357,8 +402,9 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
 enum class Placement { ByBytes, AtomGrid, Translations, GwRows };
 
 template<class Range,class Weight>
-Directory place_periodic(const Range& keys,int ranks,Placement policy,Weight bytes) {
-    if (policy==Placement::GwRows) return place_gw_rows(keys,ranks,bytes);
+Directory place_periodic(const Range& keys,int ranks,Placement policy,Weight bytes,
+                         const GwRowGroups& groups = {}) {
+    if (policy==Placement::GwRows) return place_gw_rows(keys,ranks,bytes,false,groups);
     if (policy==Placement::ByBytes) return place(keys,ranks,bytes);
     if (policy==Placement::AtomGrid) return place_3d(keys,ranks,bytes);
     Directory owners;

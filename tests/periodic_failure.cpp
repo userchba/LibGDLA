@@ -219,7 +219,8 @@ int main(int argc, char** argv) {
             // Two terms per batch give many exchanges for a failure to interrupt.
             PeriodicGW<double> gw(ao, aux, 2);
             gw.use_gpu(!mode.empty());
-            check_setup_failure(gw, 3 * sizeof(int), rank);
+            // Loop3 compares the atom id and three dimensions on each side.
+            check_setup_failure(gw, positions.size() * 7 * sizeof(int), rank);
             check_setup_failure(gw, sizeof(periodic_detail::Comm), rank);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
             gw.set_Cs(fixture(0, rank, ranks), 0, "c");
@@ -325,6 +326,19 @@ int main(int argc, char** argv) {
                     auto run_pair = [&] {
                         return gw.try_cal_Sigmas_pair(c_tag, names[1], signs, output);
                     };
+                    // Paired Close22 can form WC first. Check the result
+                    // against separate signs, then require bitwise retries
+                    // of the same paired operation after injected failures.
+                    require_all(run_pair(), "Missing paired reference");
+                    const auto plus = flatten(output[0]), minus = flatten(output[1]);
+                    auto agrees = [](const auto& a, const auto& b) {
+                        if (a.size() != b.size()) return false;
+                        for (std::size_t i = 0; i < a.size(); ++i)
+                            if (!(std::abs(a[i] - b[i]) <= 1.e-10)) return false;
+                        return true;
+                    };
+                    require_all(agrees(plus, expected) && agrees(minus, other),
+                                "Paired result differs from separate signs");
                     swept = total = 0;
                     for (int victim = 0; victim < ranks; ++victim) {
                         counted = 0;
@@ -333,8 +347,8 @@ int main(int argc, char** argv) {
                         counting = false;
                         unsigned long long allocations = counted;
                         MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
-                        require_all(ran && allocations && flatten(output[0]) == expected &&
-                                    flatten(output[1]) == other, "Invalid signed reference");
+                        require_all(ran && allocations && flatten(output[0]) == plus &&
+                                    flatten(output[1]) == minus, "Invalid signed reference");
                         total += allocations;
                         output = {gw.Sigmas, gw.Sigmas};
                         for (unsigned long long k = 1; k <= allocations; ++k) {
@@ -351,7 +365,7 @@ int main(int argc, char** argv) {
                             ++swept;
                         }
                     }
-                    require_all(run_pair() && flatten(output[0]) == expected && flatten(output[1]) == other &&
+                    require_all(run_pair() && flatten(output[0]) == plus && flatten(output[1]) == minus &&
                                 flatten(gw.Sigmas) == changed, "Paired retry changed the wrong Sigma");
                     if (!rank) std::printf("Periodic GW pair retry passed (CPU, %llu of %llu allocations)\n",
                                            swept, total);

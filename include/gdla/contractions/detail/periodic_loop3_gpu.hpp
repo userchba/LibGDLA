@@ -52,11 +52,15 @@ struct Loop3Arena {
         T* ptr;
         const RI::Shape_Vector& shape;
         double* real=nullptr;
+        double* swapped=nullptr;
     };
 
     ddla::vector<T> values;
-    // Compact CWCG permutes C in place. Only C inputs use these fields.
-    std::unique_ptr<ddla::vector<double>> real_values;
+    std::unique_ptr<ddla::vector<double>> real_values; // Verified real C in FP64.
+    // Real C or W converted in place: a tile holds its FP64 values, followed
+    // for C by the same values as [aux,partner AO,local AO].
+    bool split=false;
+    // Compact CWCG permutes a complex C in place.
     int compact_layout = 0;
     std::set<Key> direct;
     std::array<ddla::vector<T>, 3> extra_layouts;
@@ -166,6 +170,10 @@ struct Loop3Arena {
     View view(const Key& k, int axis = 0, int layout_id = 0) const {
         const auto& b = *index.at(k);
         if (real_values) return {nullptr,b.dims,real_values->data()+b.offset};
+        if (split) {
+            auto* real = reinterpret_cast<double*>(const_cast<T*>(values.data()) + b.offset);
+            return {nullptr, b.dims, real, real + b.size};
+        }
         T* base = layout_id == 0
             ? const_cast<T*>(values.data())
             : const_cast<T*>(extra_layouts[layout_id - 1].data());
@@ -311,8 +319,7 @@ class PeriodicLoop3Device {
             return;
         }
 
-        const bool three_op = (stage == Loop3Stage::Pair11 || stage == Loop3Stage::Close22 ||
-                               stage == Loop3Stage::Close21 || stage == Loop3Stage::Close12);
+        const bool three_op = operands(stage).count==3;
         const bool pair = (stage == Loop3Stage::Pair11);
         const bool reverse = (stage == Loop3Stage::Close12);
         const bool share_wx = (stage == Loop3Stage::Close21 || reverse);

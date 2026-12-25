@@ -38,6 +38,42 @@ work, held C and the device output budget. Output sectors restrict final keys. I
 require translations outside those sectors. Both solvers use the same
 capacity check in scalar elements, with separate host and device limits.
 
+### Where to change a contraction
+
+A GW stage describes its input fields, which input varies with the time
+sign, and which product can be reused. Edit `operands` and the three
+producer/consumer groups in
+[`periodic_products.hpp`](../include/gdla/contractions/detail/periodic_products.hpp).
+The groups define the attachment order for the host and the slice
+indices for compact GPU GW. The stage numbers also index device profiles.
+The general crossed Loop3 contraction has its own stage outside those
+seven indices.
+
+For example, both paired paths use `share_wc` for Close22. A C block
+selected for direct evaluation must stay out of the shared product on
+both paths. The CPU also checks the workspace and cost of a particular
+shape. GPU scratch limits and queue lifetimes are local to the device.
+
+In [`periodic_loop3_core.hpp`](../include/gdla/contractions/detail/periodic_loop3_core.hpp),
+`visit_intermediate` binds C, W and G to the sparse join.
+`StageReads` binds each input directory once and skips consecutive
+duplicate reads for the same destination while building transfer sets.
+All arithmetic terms still reach the product kernels. The CPU
+can retain them between batches, while compact GPU GW can combine
+them across stages and exchange a slice at a time. A shared dependency
+does not require identical message sizes or synchronization.
+`plan_gw_mirrors` selects representatives in translation order or by
+owner load. The host and downloaded device outputs use the same
+adjoint and return route. Device-only outputs bypass that route.
+
+### Assigning χ₀ work
+
+Both mixed-atom host rounds and single-atom device windows call
+`assign_chi_window` in
+[`periodic_chi_products.hpp`](../include/gdla/contractions/detail/periodic_chi_products.hpp).
+Device batches that combine restricted producers use the same
+`assign_chi_panel` rule with a payload cost to bound the exchange.
+
 For shared χ₀ X, only ranks holding the corresponding C may produce a
 panel. Symmetry images can use a representative in the same exchange,
 including one computed by another rank. With unrestricted producers the
@@ -340,12 +376,25 @@ remain consistent. A complex multiply-add counts as eight real operations.
 Actual slicing, overlapping transfers, W-X reuse and padding can change
 timings and peak memory. Check unprofiled runs before adopting weights.
 
-- **CPU** starts at 32 terms per rank per panel. A panel with fewer output
-  blocks than OpenMP threads runs the outer loop serially and can rely on
-  threaded BLAS. If many panels have too few blocks, try a larger third
+- **CPU** starts at 32 terms per rank per panel. Complex PeriodicGW with
+  active output sectors keeps the outer OpenMP team active on short
+  panels. Use one active OpenMP level with OpenMP BLAS. Other panels
+  with fewer output blocks than threads leave parallelism to BLAS.
+  If many panels have too few blocks, try a larger third
   constructor argument, e.g. `PeriodicGW<double> gw(ao, aux, 64)`.
   Compare memory and time with the default. Avoid oversubscribing cores
   when several output blocks already run in parallel.
+  For multi-rank CPU PeriodicGW, `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB`
+  controls the per-rank budget for immutable remote operands retained
+  between panels in a stage. The default is 512 MiB. Set it to 0 for a
+  comparison with temporary receives only. The setting must match across
+  ranks at `set_parallel`. Paired calls can [stage a full exchange](#cpu-paired-gw).
+  With panel-by-panel exchange each sender gets an equal share. The receiver
+  charges both signs together for time-dependent blocks and at least
+  4 KiB per entry. Unused space is allocated on demand. The budget excludes
+  metadata, temporary receives, BLAS scratch and shared W·X products
+  (up to 32 MiB of packed data per rank for Close21 or Close12).
+  Measure peak memory as well as wall time when changing ranks per node.
 - **GPU** starts at 256 terms and can grow to 1,024 based on a 64 MiB
   estimate for temporary and partial products. This estimate excludes
   other allocations. An explicit positive panel size replaces automatic
@@ -360,6 +409,28 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   borrowed pointers before the next calculation, setup or destruction.
   Call `download_Sigmas()` before using the current host result.
   See the [device callback](../README.md#periodic-gpu-device-residency).
+
+### Real coefficients in complex CPU calculations
+
+With active output sectors or a single density, complex FP64 PeriodicGW
+checks the C tiles used by each rank after each exchange, including
+received tiles. When every entry is finite and has exactly zero
+imaginary part, LeftCG, RightCG and the first product of Pair11 can use
+DGEMM. The real C factor multiplies adjacent real and imaginary columns
+of G or W. RightCG first transposes G without conjugating it. This does
+not depend on time reversal or discard small imaginary components.
+Products can round differently from ZGEMM.
+
+The packed coefficients occupy at most 32 MiB of payload per rank,
+separate from the transfer cache. A failed check or larger payload keeps
+complex multiplication for that exchange. A RightCG transpose above
+4 MiB per worker also keeps that product complex. Packed values expire
+after the exchange, even if the next call reuses its plan.
+
+For single-density calls with default panel sizing, several local panels
+use the same packed coefficients. A stage that needs more than one
+[bounded exchange](#cpu-single-density-exchange) packs them again after
+each one.
 
 ### Paired periodic CPU self-energy
 
@@ -388,10 +459,78 @@ publishes neither new result. Rebuild applications using these headers.
 
 The CPU shares the schedule, C and W transfers, and the Pair11 CᵀW
 product. Each worker accumulates both signs for the same output.
-Close22 keeps the single-sign XW order. Close21 and Close12 keep
+Close22 can share WC. Close21 and Close12 keep
 separate W-X caches. Allow space for both signs of the current
 intermediate, receive buffers, scratch and results. See the
 [compact GPU path](#memory-limited-periodic-gpu-gw) for its separate layout rules.
+
+#### CPU paired GW
+
+For each stage, the CPU planner bounds the aggregate storage of the
+operand directories, including locally owned blocks and both copies of
+the varying field. Each reference costs at least 4 KiB. If that bound
+fits the cache budget and neither the send nor receive bound exceeds
+32,768 requests per rank, exchange only the required remote blocks
+before evaluating local panels. With one rank the exchange is empty.
+For a single exchange, only the local rank's stream needs reordering.
+Close22 still accumulates each output in its original order. The
+exchange uses a sorted set of references, independent of that order,
+so owners can skip scoring different Close22 turn widths and gathering
+the scores.
+
+With all stage inputs available, the default local panel limit for
+Close21 and Close12 is 128 terms to preserve the packed W·X budget.
+Other stages take the largest per-rank term count divided by 16
+(rounded down), clamped to 128–2048 terms. This lets a worker accumulate
+several products into the same output before switching tasks.
+When the stage does not fit, the default is still 32 terms with
+retention between exchanges. An explicit constructor width applies to
+both paths.
+
+For example, with four MPI ranks per node,
+`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB=8192` allows up to 32 GiB per node
+for retained inputs. Account for the other application allocations and
+MPI buffers separately. Compare both wall time and the node high-water
+mark with the default on the same input.
+
+The paired Close22 product can share W·C across the two X fields. After
+folding and screening, both backends keep (X·W)·C for blocks whose peak
+absolute entry exceeds 16 times the upper median for the central atom.
+CPU also checks work and workspace for skewed dimensions. Reassociation
+can change rounding relative to two separate calls.
+
+Set `LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE=1` on all ranks before setup to
+try transpose reconstruction for paired real CPU GW. The default is 0.
+Both signed G fields and W must have complete reversed keys and satisfy
+the transpose relation after screening. The maximum absolute residual
+for each field must be at most 64 double-precision epsilons times its
+maximum absolute entry. C must be finite. Otherwise both orientations
+are computed. Explicit output sectors also bypass reconstruction.
+For each distinct pair (I,J,R) and (J,I,−R), the solver evaluates one
+representative and returns its transpose to the original owner.
+Self-mirrors are evaluated directly. `restored_sigma_blocks()` reports
+the global count per sign. Check numerical agreement and timings on
+representative inputs before enabling this option in production.
+
+#### CPU single-density exchange
+
+A call with one density, such as `cal_Sigmas()` for exchange, uses the
+same local panel limits for real and complex data, with or without output
+sectors. The outer OpenMP team stays active when a panel has fewer
+outputs than workers. With one rank there is nothing to exchange.
+
+On several ranks each stage takes the smallest power-of-two number of
+exchanges for which every rank meets the cache budget and the
+32,768-request bounds. The planner counts only the remote blocks that a
+rank reads, again at 4 KiB or more each. Each exchange covers consecutive
+terms of the walk. When Close22 needs more than one exchange, it first
+sorts them by the lattice cell of X, because each W reads nearly all of X.
+Receive buffers are freed before the next exchange, so they stay within
+`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512). A larger
+budget reduces repeated transfers. If even one local panel per exchange
+exceeds the budget, or the budget is 0, the stage keeps 32-term panels
+with one exchange each. An explicit constructor width also keeps the
+panel-by-panel exchange.
 
 ## Gamma polarizability on GPUs
 
@@ -470,7 +609,7 @@ invalid inputs or runtime failures as errors.
 | GPU configuration | How to select it | Input requirements |
 |---|---|---|
 | One rank | `use_dense_blocks(ao, aux, block_size)` and `use_gpu()` | At most 128 atoms, exactly 13 orbitals and 61 auxiliary functions per atom, all pairs present in C, W and both G fields. |
-| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | Same 13/61 dimensions, at most 256 atoms and at least the larger grid dimension. Sparse keys are allowed. |
+| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | At least as many atoms as the larger grid dimension. Local tiles and panels must fit the device index limits. Explicit pairing allows sparse keys. |
 | Multiple ranks, mixed auxiliary widths | `use_atom_pairs(ao, aux)` and `use_gpu()` | The two G fields have identical local keys after screening on every rank. The memory preflight must pass on all devices. |
 
 The default tries the guarded 13/61 route or a mixed-width pair on
@@ -501,14 +640,24 @@ subject to available memory. For ordinary atom-pair GW, `GDLA_DENSE22_PANEL`
 calls. Look for `GDLA_DENSE22_ROUTE` to distinguish ordinary atom-pair
 execution from the automatic fixed-size path (`dense_fixed=1`).
 
-**Experimental symmetry.** Leave `GDLA_TEST_SYMMETRIC_CWCG`,
-`GDLA_TEST_TRIANGULAR_TERM22` and `GDLA_TEST_TRIANGULAR_H11` unset for general
-inputs. They form a chain in that order, each requiring the previous option.
-The paired route restricts these experiments to gfx906, 256 atoms, a 2 × 2
-grid and panel width 32. The solver does not check block transpose symmetry
-of W or either signed G. The screened fields, including diagonal blocks,
-must satisfy it at every contraction. Unless construction guarantees this,
-verify all three fields at each time point or leave the switches off.
+**Ordinary real Γ weighting on CUDA.** For uniform 13/61 inputs, set
+`GDLA_EXPERIMENT_WEIGHT_ALGO0=1` to request cuBLAS algorithm 0 for the second
+both-centers multiply (FP64, TN, 13 × 13 × 793, beta one). This applies to
+ordinary atom-pair EXX and separate CWCG calls. The default is
+`DgemmBatched`, also used on HIP, on CUDA before 11 and when cuBLAS returns
+`CUBLAS_STATUS_NOT_SUPPORTED`. Other errors still propagate. See the
+[V100 measurements](benchmarks/c512-v100/README.md) before enabling it.
+
+**Distributed dense pairing.** A completed `GDLA_MPI_DENSE_PAIR n=...`
+audit line means the two signs used a combined term-22 product that bypasses
+the above selection. Leave the three symmetry controls unset for automatic
+checks. On compatible grids the solver tests block-transpose symmetry of W
+and both signed G fields. Set `GDLA_TEST_SYMMETRIC_CWCG=0` to disable the
+mirrored closure, `GDLA_TEST_TRIANGULAR_TERM22=0` to disable both triangular
+closures, or `GDLA_TEST_TRIANGULAR_H11=0` to disable only triangular H11.
+The automatic route requires 80% coverage in each field, or at least 60%
+in C with complete W and G fields, verified symmetry and both triangular
+closures. It also checks workspace on every rank.
 
 ## Checking a change
 
@@ -564,6 +713,20 @@ freeing W invalidates the halo even if the new keys match. A new plan,
 a failed contraction or completion of the reuse also drops it. Check
 `compact_profile().reused_w` and measure device peaks across both calls.
 
+Set `LIBGDLA_GW_KEEP_W=1` on all ranks before planning to extend this
+one-hit policy to multi-slice paired GPU rows without spinor checks.
+Only unfolded W is eligible for the extension. Each received halo must
+fit one slice and each device must still have at least 8 GiB and 25%
+free after the exchange. A failed memory query or a missing vote on any
+rank disables the extension. This check does not reserve scratch space.
+
+When `LIBGDLA_GW_KEEP_W=1` is active, set `LIBGDLA_GW_KEEP_SPINS=1`
+on every rank to keep the same unfolded multi-slice W halo after a hit.
+This can help consecutive spin channels sharing W. Replacing or freeing
+W, a failed solve or replanning invalidates the cache. Folded W and the
+original complete-row route retain their one-hit lifetime. Monitor
+`compact_profile().reused_w` and memory across all calls.
+
 For periodic spinor GW, call `check_spinor_pairs()` on every rank before
 `set_parallel` to request adjoint output recovery. The compact paired GPU
 path checks the folded, screened inputs. C must be real and finite, W must
@@ -600,6 +763,14 @@ or a reduced symmetry sector retains direct evaluation. Inspect
 `compact_profile().mirrored` for the global count of restored blocks per
 sign. Compare both spin calls including input setup and check `reused_w`
 on the second call.
+
+For restricted outputs set `LIBGDLA_GW_SECTOR_REAL_C=1` before supplying
+C on every rank. Paired complex GPU GW checks folded and screened C
+independently of the sector setter order. A missing vote, nonfinite value
+or nonzero imaginary part vetoes the new path globally. The sector-only
+result is ignored when the mask is disabled. G and W remain complex.
+The collective vote also runs with the option off so different settings
+across ranks cannot select inconsistent products.
 
 The same check identifies strictly real, finite C after folding. On a
 paired complex GPU call the Pair11 and shared Close22 panels can then
@@ -713,13 +884,50 @@ slice and reuse checks.
 
 For these two passes, strictly real C may stay in FP64 on the device
 between calls. Pair11 and shared Close22 read it directly. Packed C×G
-fills only the real lanes of its zeroed coefficient panel. Complex
+multiplies it by the interleaved lanes of G in one real GEMM. Complex
 closures expand one atom row at a time and reuse it across batches.
 `compact_profile().resident_real_words` counts local plus imported
 FP64 coefficients. A changed route restores the original complex
 exchange format before sending. Include this setup and the temporary
 complex row in memory measurements. See the [four-device Bi₂Se₃
 comparison](periodic-gw-bi2se3.md) for complete and replay measurements.
+
+Set `LIBGDLA_GW_RESIDENT_C=1` on all ranks to retain verified real C
+on multi-rank paired compact GPU row plans outside the two-pass case.
+This option does not classify C. It requires the complex FP64 backend,
+the real-product kernels and the existing dimension checks. Test the
+peak during packing and on route changes as well as steady-state use.
+
+### Real C and W with a complex density
+
+Exchange has one density and a real screened Coulomb matrix. If C and W
+of a complex FP64 `PeriodicGW` or `PeriodicEXX` are exactly real on every
+rank, the compact GPU path keeps both in FP64 and runs every product as a
+real GEMM. This is the default. The check runs when C and W are set. It
+applies to a call with one density, one C for both centers, no crystal
+symmetry stars and native GPU kernels. Paired calls keep the path above.
+
+A complex matrix enters a real GEMM as twice as many real columns when
+its free index is stored last, since the real and imaginary parts are
+then neighbours: `[Re X, Im X] = C [Re G, Im G]`. The solver stores the
+tiles that way instead of packing every GEMM:
+
+- C keeps its original order and one with the AO indices swapped. C and W
+  are converted in place, tile by tile through a panel of at most 64 MiB
+  or one tile. The two FP64 orders of C take the space of its complex
+  values, so this adds no lasting device memory.
+- C×G writes X with the free AO last. This is part of the copy out of the
+  packed panel. Pair11 output is transposed once per tile.
+- C×W and W×C are real by real. Close22 forms W×C before it meets X,
+  except for large C tiles, which keep the X×W order.
+- The closures except Close12 add to transposed Sigma tiles. The tiles
+  are turned in place before and after Close12 and at the end.
+
+Products with one real factor take half the FLOP of a complex GEMM and
+products of C and W a quarter. `compact_profile().real_cw` tells whether
+the last call used this path. Set `LIBGDLA_PERIODIC_REAL_CW=0` before
+supplying C and W to keep complex products; one rank is enough. Another
+contraction that reads the same inputs restores their complex values.
 
 For equal-length rows with at least one rank per atom, the smallest
 rank group determines how many tiles a rank must hold even with uniform
@@ -740,7 +948,18 @@ blocks. For five atoms and 16 ranks the group sizes are 4, 3, 3, 3 and 3.
 With 64 cells the first group assigns 80 blocks to each rank. Its first
 rank owns all 64 cells for the first partner and 16 for the next partner.
 
-Active symmetry sectors keep the 3D distribution. Outside the
+Active symmetry sectors use the 3D distribution by default. An explicit
+`LIBGDLA_PERIODIC_GW_LAYOUT=row` on compact GPU GW also requests rows
+for sector-restricted outputs. The sector mask still selects the same
+global keys. If the average owned bytes per rank in any output row
+already exceed the 1.25 limit with the usual groups, the planner tries
+giving the leftover ranks to the largest rows by bytes, breaking ties by
+atom index. It uses the entire sector mask before screening. Intermediates
+with the same first atoms try those groups as well. Short rows and
+excessive per-rank loads revert to the usual planner. This keeps both
+left closures near their X rows when possible.
+The row policy reports the request even if an individual
+stage falls back to 3D. Outside the
 memory-aware automatic selection above, each stage falls back to 3D
 if rows outnumber ranks, a row has fewer keys than its group has ranks,
 or the largest estimated tile storage exceeds 1.25 times the mean.
@@ -831,6 +1050,13 @@ and owners. The paired path shares two products.
   output owner adds each contribution to its previous sum. The new
   grouping can change roundoff. Check `compact_profile().reversed_close12`
   and compare complex outputs by global key.
+  With `LIBGDLA_GW_BALANCE=1` on all ranks, multi-rank paired GPU rows
+  using CCL can assign each right product and its Close12 work together.
+  The planner matches whole bundles to ranks by estimated input footprint
+  and weighted term counts. Sigma ownership stays fixed. This heuristic
+  applies to at most 64 ranks, requires every reverse key and skips
+  shared rows and checked spinor plans. Compare peak device use and
+  wall time for the target workload before enabling it routinely.
 * **Pair11** forms each panel of CᵀW once and contracts it with both G
   fields. At fixed W, distinct canonical C images map to disjoint H
   tiles. Neighbouring output atoms with equal AO widths can therefore
@@ -859,6 +1085,13 @@ For Mo2C HSE with spin-orbit coupling on a 9x9x9 mesh and 4 DCUs, one
 exchange call fell from 20.0 s to 11.0 s. Close22 went from about 3,800
 batches of 9 terms each, at 0.49 TFLOP/s per DCU (7.0 s), to 140 batches
 taking 1.2 s.
+
+Set `LIBGDLA_GW_SHARED_SLICES=1` on all ranks to reuse each shared X
+slice for Close22 and Close21 of both signs before releasing it. This
+applies to multi-rank paired compact GPU rows with local Close22 and
+spinor checks disabled. Remote returns and single-slice calls retain
+their schedule. Accumulation order can change. Compare all output keys
+for both signs and inspect `compact_profile().reused_x`.
 
 For large intermediates, paired compact GW first cuts the global key list
 into slices. For each slice it counts owned tiles and distinct receive

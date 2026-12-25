@@ -1,0 +1,17 @@
+rank,multiply,kernel,count,seconds
+0,1,volta_dgemm_64x64_nt,3328,2.526342175
+0,2,volta_dgemm_64x64_tn,3328,9.396151808
+1,1,volta_dgemm_64x64_nt,3328,2.516662338
+1,2,volta_dgemm_64x64_tn,3328,9.304266532
+2,1,volta_dgemm_64x64_nt,3328,2.537617025
+2,2,volta_dgemm_64x64_tn,3328,9.431976475
+3,1,volta_dgemm_64x64_nt,3328,2.511737476
+3,2,volta_dgemm_64x64_tn,3328,9.428626098
+4,1,volta_dgemm_64x64_nt,3328,2.554992235
+4,2,volta_dgemm_64x64_tn,3328,9.439942344
+5,1,volta_dgemm_64x64_nt,3328,2.502178829
+5,2,volta_dgemm_64x64_tn,3328,9.414311266
+6,1,volta_dgemm_64x64_nt,3328,2.545092634
+6,2,volta_dgemm_64x64_tn,3328,9.438081431
+7,1,volta_dgemm_64x64_nt,3328,2.525774542
+7,2,volta_dgemm_64x64_tn,3328,9.438082811
