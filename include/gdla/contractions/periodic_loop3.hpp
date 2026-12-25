@@ -1232,7 +1232,7 @@ private:
         Directory out_owner;
         std::set<Key> outputs;
 
-        auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
+        auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::HostGrid;
 #if DDLA_HAS_GPU
         // Query once on a compact plan miss. Never enter a collective
         // inside the allocation/graph traversal guarded by verdict.run.

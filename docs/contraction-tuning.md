@@ -31,10 +31,13 @@ absent. The sparse path enumerates the actual sums or differences. This
 shortcut only determines which blocks exist. The product kernels still
 accumulate all contributing terms.
 
-Loop3 keeps byte-balanced CPU ownership and 3D device ownership. The grid
-search scores rank loads before constructing the winning directory. χ₀
-uses the same atom grid or a translation plan that accounts for closure
-work, held C and the device output budget. Output sectors restrict final keys. Intermediate products may still
+Loop3 places intermediates and outputs on a 3D atom grid on host and device.
+A device accepts a rank load 25% above the mean. The host accepts 5%, and
+only a grid that keeps atom pairs on fewer ranks. Otherwise it balances
+bytes, as for the inputs. The grid search scores rank loads before
+constructing the winning directory. χ₀ uses the device grid or a translation
+plan that accounts for closure work, held C and the device output budget.
+Output sectors restrict final keys. Intermediate products may still
 require translations outside those sectors. Both solvers use the same
 capacity check in scalar elements, with separate host and device limits.
 

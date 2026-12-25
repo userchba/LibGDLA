@@ -102,7 +102,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
 
     // Resolve ownership and dimensions only once per distinct operand.
     // The last panel stamp deduplicates a tile without a per-batch allocation.
-    struct Ref { std::size_t stamp = 0; int elements = 0; };
+    struct Ref { std::size_t stamp = 0; int elements = 0; std::size_t terms = 0; };
     struct Hash {
         std::size_t operator()(const Key& k) const noexcept {
             std::size_t h = 0;
@@ -112,19 +112,19 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
     };
     std::array<std::unordered_map<Key, Ref, Hash>, 3> refs;
     std::size_t stamp = 0;
-    std::size_t best = 1, required = 0;
+    std::size_t best = 1, required = 0, shortest = 0;
     std::uint64_t best_elements = 0;
     for (int chunk : {1, 2, 4, close22_walk_order}) {
         if (!remote_w && (chunk == 2 || chunk == 4)) continue;
         EvenSplit split(terms.size(), batches);
-        std::size_t pos = 0, end = 0, eligible = 0;
+        std::size_t pos = 0, end = 0, eligible = 0, steps = 0;
         std::uint64_t elements = 0;
-        std::size_t outputs = 0;
+        std::size_t outputs = 0, longest = 0;
         auto score = [&](std::size_t index) {
             if (pos == end) {
                 end = split.advance();
                 ++stamp;
-                outputs = 0;
+                outputs = longest = 0;
             }
             const auto& t = terms[index];
             for (int i = 0; i < 3; ++i) {
@@ -133,21 +133,31 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
                 auto& ref = it->second;
                 if (fresh && ops[i]->owner.at(k) != owner)
                     ref.elements = count(op_shapes[i](k));
-                if (ref.stamp == stamp) continue;
+                const bool seen = ref.stamp == stamp;
+                if (i == 1) longest = std::max(longest, ref.terms = seen ? ref.terms + 1 : 1);
+                if (seen) continue;
                 ref.stamp = stamp;
                 elements += ref.elements;
                 if (paired && i == 0) elements += ref.elements; // Only X has a second sign.
                 if (i == 1) ++outputs; // In Close22 the W key is the output key.
             }
-            if (++pos == end && outputs >= team) ++eligible;
+            if (++pos == end && outputs >= team) {
+                ++eligible;
+                // One thread takes a whole output. Eight outputs of four terms
+                // keep seven threads for eight steps, 32 single terms for five.
+                steps += (outputs + team - 1) / team * longest;
+            }
         };
         if (chunk == close22_walk_order) {
             for (std::size_t i = 0; i < terms.size(); ++i) score(i);
         } else {
             lanes.walk(chunk, score);
         }
-        if (chunk == 1) required = eligible;
-        if (chunk == 1 || (eligible >= required && elements < best_elements)) {
+        if (chunk == 1) {
+            required = eligible;
+            shortest = steps;
+        }
+        if (chunk == 1 || (eligible >= required && steps <= shortest && elements < best_elements)) {
             best_elements = elements;
             best = chunk;
         }

@@ -399,14 +399,15 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
 
 // The executor chooses locality. Placement and its deterministic tie
 // breaking are shared by intermediates and outputs on either backend.
-enum class Placement { ByBytes, AtomGrid, Translations, GwRows };
+enum class Placement { ByBytes, AtomGrid, HostGrid, Translations, GwRows };
 
 template<class Range,class Weight>
 Directory place_periodic(const Range& keys,int ranks,Placement policy,Weight bytes,
                          const GwRowGroups& groups = {}) {
     if (policy==Placement::GwRows) return place_gw_rows(keys,ranks,bytes,false,groups);
     if (policy==Placement::ByBytes) return place(keys,ranks,bytes);
-    if (policy==Placement::AtomGrid) return place_3d(keys,ranks,bytes);
+    if (policy==Placement::AtomGrid || policy==Placement::HostGrid)
+        return place_3d(keys,ranks,bytes,policy==Placement::HostGrid);
     Directory owners;
     int rank=0;
     for (const auto& k:keys) {

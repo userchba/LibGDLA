@@ -1027,6 +1027,19 @@ void row_placement() {
         place_gw_rows(full,32,skew,false,groups) != place_3d(full,32,skew) ||
         place_gw_rows(keys,32,uniform,false,groups) != place_gw_rows(keys,32,uniform))
         throw std::runtime_error("Unexpected sector fallback or changed unrelated support");
+    // Two unequal atoms: one pair per rank is 13% out of balance. A device
+    // accepts that, the host balances bytes. Two equal pairs of atoms fit both.
+    std::vector<Key> two,four;
+    for (int a=0;a<4;++a) for (int b=0;b<4;++b) for (int x=0;x<64;++x) {
+        if (a<2 && b<2) two.push_back({a,b,x,0,0});
+        four.push_back({a,b,x,0,0});
+    }
+    auto pairs=[](const Key& k) { return std::size_t(k[0]%2 ? 22 : 25)*(k[1]%2 ? 22 : 25); };
+    const auto grid=place_periodic(two,4,Placement::AtomGrid,pairs);
+    if (grid.at({0,0,0,0,0})!=grid.at({0,0,63,0,0}) ||
+        place_periodic(two,4,Placement::HostGrid,pairs)!=place(two,4,pairs) ||
+        place_periodic(four,4,Placement::HostGrid,pairs)!=place_3d(four,4,pairs))
+        throw std::runtime_error("Unexpected host grid");
 }
 
 void close22_schedule() {
@@ -1046,11 +1059,12 @@ void close22_schedule() {
     }
     // Eight terms per slice. A turn of four leaves two independent
     // outputs per slice, a turn of two leaves four, and singles leave eight.
-    for (int team : {2,3,7}) {
+    // Three threads need four steps for four pairs but three for eight singles.
+    for (int team : {2,3,4,7}) {
         auto actual=terms;
         OutputLanes lanes(actual);
         const auto chunk=close22_chunk(actual,lanes,data,basis,basis,0,4,team);
-        const std::size_t want=team==2 ? 4 : team==3 ? 2 : 1;
+        const std::size_t want=team==2 ? 4 : team==4 ? 2 : 1;
         if (chunk!=want) throw std::runtime_error("Incorrect Close22 group width");
         lanes.apply(actual,chunk);
         for (std::size_t i=0;i<actual.size();++i) {
@@ -1930,12 +1944,14 @@ int main(int argc,char** argv) {
         if (argc>1 && std::string(argv[1])=="--close22-owners") {
             if (ranks!=2) throw std::runtime_error("Close22 owner test needs two ranks");
             omp_set_num_threads(rank==0 ? 1 : 3);
-            // Both ranks must observe the same two different choices. Reuse
-            // the independent LibRI comparison after each complete solve.
+            // Both ranks must observe the same choices, which differ between
+            // the ranks for a panel of five. Reuse the independent LibRI
+            // comparison after each complete solve.
             for (const auto* budget:{"0","1"}) {
                 setenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB",budget,1);
-                verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
-                verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+                verify<double>(rank,ranks,{2,3,1},false,5,{1,2});
+                verify<double>(rank,ranks,{2,3,1},false,2,{periodic_detail::close22_walk_order,periodic_detail::close22_walk_order});
+                verify<double>(rank,ranks,{2,3,1},false,11,{4,4});
             }
             MPI_Finalize();
             return 0;

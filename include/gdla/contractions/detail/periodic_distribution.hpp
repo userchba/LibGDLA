@@ -188,8 +188,12 @@ Directory place(const Range& keys, int ranks, Weight weight) {
 }
 
 template<class Range, class Weight>
-Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbalance = 1.25) {
+Directory place_3d(const Range& keys, int ranks, Weight weight, bool host = false) {
     if (ranks <= 1 || keys.empty()) return place(keys, ranks, weight);
+    // Products take most of the time on the host. It accepts a grid only within
+    // 5% of equal loads and if atom pairs stay on fewer ranks, since a split over
+    // translations alone saves no transfers. Otherwise it balances bytes.
+    const double max_imbalance = host ? 1.05 : 1.25, fallback = host ? 1.05 : 1.5;
     std::map<int, std::size_t> weight_a, weight_b;
     std::set<Cell> all_r_set;
     struct TileCost { int a,b,r; std::size_t bytes; };
@@ -258,7 +262,7 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
         for (int pc = 1; pc <= rem; ++pc) {
             if (rem % pc != 0 || pc > nb) continue;
             const int pR = rem / pc;
-            if (pR > nr) continue;
+            if (pR > nr || (host && pR == ranks)) continue;
 
             std::fill(rank_bytes.begin(),rank_bytes.end(),0.);
             for (const auto& t:tiles) rank_bytes[owner(t,pr,pc,pR)]+=double(t.bytes);
@@ -283,7 +287,7 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
     }
 
     const auto& best=best_balanced.valid ? best_balanced : best_any;
-    if (!best_balanced.valid && (!best.valid || best.imbalance>1.5)) return place(keys,ranks,weight);
+    if (!best_balanced.valid && (!best.valid || best.imbalance>fallback)) return place(keys,ranks,weight);
     Directory owners;
     auto it=tiles.begin();
     for (const auto& k:keys)
