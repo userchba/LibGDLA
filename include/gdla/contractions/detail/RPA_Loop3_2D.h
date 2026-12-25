@@ -101,6 +101,23 @@ public:
         superatom_caches_.erase(suffix);
 #endif
     }
+    // Collective. A true result supplies each upper atom block exactly once,
+    // on its producer rank. A false result leaves chi0s untouched.
+    bool try_cal_chi0s_local_upper() {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+            const auto &c = field("Cs_");
+            const auto &pos = field("Gs_pos_");
+            const auto &neg = field("Gs_neg_");
+            chi0s = native_output(Pair2D::chi0_superatom_upper_device(
+                *grid_, ao_, aux_, positions_, c, pos, neg, superatom_cluster_size_, superatom_caches_[""]));
+            chi0_dispatch_ = {"superatom-local-upper", grid_->size() == 1 ? "none" : "device"};
+            return true;
+        }
+#endif
+        return false;
+    }
+
     void cal_chi0s(const std::array<std::string,3>& suffix={"","",""}) {
         if (!grid_) throw std::logic_error("Call set_parallel before contracting");
         const auto c = inputs_.find("Cs_" + suffix[0]);
