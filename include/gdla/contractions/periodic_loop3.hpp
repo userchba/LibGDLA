@@ -581,6 +581,29 @@ private:
             return;
         }
         if (role!=Link::a0b0 && role!=Link::a1b1) return;
+        constexpr double absolute_limit = 1.e-11;
+        if (cpu_exx_ && cpu_hermitian_ && role == Link::a1b1 && ranks_ > 1) {
+            // A trial density often fails on an on-site block alone. One
+            // failing rank rules out a mirror without sending any D tiles.
+            // Passing this probe never authorizes a mirror: remote pairs
+            // and the relative tolerance still need the full test below.
+            int reject = 0;
+            for (const auto& [k,t] : store.local) {
+                if (k[0] != k[1] || k != reversed_key(k, period_)) continue;
+                const auto n = t.shape[1];
+                for (std::size_t i = 0; i < n && !reject; ++i)
+                    for (std::size_t j = 0; j <= i; ++j) {
+                        const std::complex<double> x = t.ptr()[i*n+j], y = t.ptr()[j*n+i];
+                        if (!(std::abs(x-std::conj(y)) <= absolute_limit)) {
+                            reject = 1;
+                            break;
+                        }
+                    }
+                if (reject) break;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &reject, 1, MPI_INT, MPI_MAX, comm_->value);
+            if (reject) return;
+        }
         for (const auto& [k,r]:store.owner)
             if (!store.owner.count(reversed_key(k,period_))) return;
         // Compare each reversed pair once, on the owner of its smaller
@@ -648,7 +671,7 @@ private:
         verdict.agree();
         MPI_Allreduce(MPI_IN_PLACE,residual.data(),2,MPI_DOUBLE,MPI_MAX,comm_->value);
         const double tolerance=cpu_transpose_ ? 64*std::numeric_limits<double>::epsilon()*residual[1]
-                                              : std::min(1.e-11,1.e-8*residual[1]);
+                                              : std::min(absolute_limit,1.e-8*residual[1]);
         input.adjoint=residual[0]<=(exact ? 0. : tolerance);
     }
     std::shared_ptr<Input> make_input(Link role, const Native& values, double threshold,

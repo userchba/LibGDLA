@@ -7,6 +7,7 @@
 #include <optional>
 
 namespace {
+thread_local int input_sends = 0;
 thread_local int panel_sends = 0;
 thread_local int density_sends = 0;
 thread_local int density_words = 0;
@@ -16,6 +17,7 @@ thread_local int partial_words = 0;
 // Count the Loop3 exchanges, excluding the input distribution and trace.
 extern "C" int MPI_Isend(const void* buf, int n, MPI_Datatype type, int to, int tag,
                          MPI_Comm comm, MPI_Request* req) {
+    if (tag == 0) ++input_sends;
     if (tag == 3) {
         ++panel_sends;
         if (n == 4) ++density_sends;
@@ -559,6 +561,7 @@ void check_cpu_closures(int rank, int ranks) {
         v[0][jr] = w;
         d[0][jr] = g;
     }
+    int changed_cell = 0;
     using Values = std::array<T, 3 * 7 * 4>;
     auto run = [&](const char* mib, const char* hermitian, Values& values) {
         scratch.set(mib);
@@ -568,16 +571,17 @@ void check_cpu_closures(int rank, int ranks) {
         s.set_Cs(c);
         s.set_Vs(v);
         s.apply(d); // Populate the geometry cache and plan.
-        std::array<int, 6> sends{};
+        std::array<int, 9> sends{};
         for (int step = 0; step < 3; ++step) {
             // Break and restore symmetry without changing a single key.
-            if (rank == 3 % ranks && step)
-                d.at(0).at({0,{}})(0,1) += step == 1 ? .25 : -.25;
-            panel_sends = density_sends = 0;
+            if (rank == (3 + changed_cell) % ranks && step)
+                d.at(0).at({0,{changed_cell,0,0}})(0,1) += step == 1 ? .25 : -.25;
+            input_sends = panel_sends = density_sends = 0;
             const auto h = s.apply(d);
             if (!s.last_plan().reused) throw std::runtime_error("EXX closure plan lost");
             sends[step] = panel_sends;
             sends[step+3] = density_sends;
+            sends[step+6] = input_sends;
             for (const auto& [i, row] : h) for (const auto& [jr, t] : row) {
                 const auto offset = 4 * (7 * step + jr.second[0] + 3);
                 std::copy_n(t.ptr(), 4, values.data() + offset);
@@ -593,7 +597,22 @@ void check_cpu_closures(int rank, int ranks) {
     const auto reduced = run("1", "1", checked);
     local.set("1");
     const auto moved = run("1", "0", routed);
-    run("1", "1", mirrored);
+    const auto probed = run("1", "1", mirrored);
+    // Step 1 fails on a self-adjoint key. Only the input distribution
+    // should remain on tag 0, just as with mirror detection disabled.
+    if (probed[7] != moved[7] || reduced[7] != cached[7])
+        throw std::runtime_error("Unnecessary remote mirror checks");
+    // Now break only a distinct reverse pair. The local check passes,
+    // but the full check must still disable the Hermitian shortcut.
+    changed_cell = 1;
+    Values displaced{}, full{};
+    const auto unchecked = run("1", "0", full);
+    const auto cross = run("1", "1", displaced);
+    if (ranks > 2 && cross[7] <= unchecked[7])
+        throw std::runtime_error("Missing remote mirror checks");
+    for (std::size_t i = 0; i < full.size(); ++i)
+        if (!(std::abs(displaced[i] - full[i]) < 1.e-11))
+            throw std::runtime_error("Off-site residual ignored");
     if (ranks > 1 && moved[0] != 0)
         throw std::runtime_error("Remote intermediate in a warm local closure");
     if (!rank) std::cout << "EXX closure sends " << direct[0] << " -> " << cached[0]
