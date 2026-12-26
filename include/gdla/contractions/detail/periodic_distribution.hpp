@@ -64,6 +64,22 @@ private:
     MPI_Comm comm_;
     std::exception_ptr error_;
 };
+// Index shared-memory domains by the first participating rank. Allocate
+// collectively before splitting, including for ranks with no owned tiles.
+inline std::vector<int> shared_node_leaders(MPI_Comm comm, int rank, int ranks) {
+    Verdict verdict(comm);
+    std::vector<int> leaders;
+    verdict.run([&] { leaders.resize(ranks); });
+    verdict.agree();
+    MPI_Comm local;
+    MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local);
+    int leader = rank;
+    MPI_Bcast(&leader, 1, MPI_INT, 0, local);
+    MPI_Comm_free(&local);
+    MPI_Allgather(&leader, 1, MPI_INT, leaders.data(), 1, MPI_INT, comm);
+    return leaders;
+}
+
 // The caller supplies representatives of ordered (I,J,R) sectors and
 // restores their stars. Only final outputs are restricted. Inputs and
 // intermediate translations can be outside the irreducible sector.

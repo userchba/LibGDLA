@@ -89,6 +89,7 @@ protected:
         bool transpose = false;
         bool hermitian = false;
         bool local = cpu_exx;
+        bool direct = false;
         verdict.run([&] {
             if (!engine_.using_gpu()) {
                 const char* trans = allow_pair ? std::getenv("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE") : nullptr;
@@ -109,9 +110,10 @@ protected:
                 const char* owner = cpu_exx ? std::getenv("LIBGDLA_PERIODIC_EXX_CPU_LOCAL") : nullptr;
                 if (owner) {
                     const std::string_view option(owner);
-                    if (option != "0" && option != "1")
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_EXX_CPU_LOCAL must be 0 or 1");
-                    local = option == "1";
+                    if (option != "0" && option != "1" && option != "rank")
+                        throw std::invalid_argument("LIBGDLA_PERIODIC_EXX_CPU_LOCAL must be 0, 1 or rank");
+                    local = option != "0";
+                    direct = option == "rank"; // Force direct routing for comparisons.
                 }
                 cache_mib = read_budget("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB", cache_mib);
             }
@@ -133,7 +135,7 @@ protected:
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
         std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
                                  8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian) +
-                                 64 * int(cpu_exx) + 128 * int(local), cache_mib};
+                                 64 * int(cpu_exx) + 128 * int(local) + 256 * int(direct), cache_mib};
         auto root = flags;
         MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic CWCG setup across ranks");
@@ -141,6 +143,15 @@ protected:
         engine_.cache_gw_host_ = !engine_.using_gpu();
         engine_.cpu_exx_ = cpu_exx;
         engine_.cpu_local_ = local && automatic && cache_mib && engine_.ranks_ > 1;
+        if (engine_.cpu_local_ && !direct && engine_.ranks_ > 2) {
+            auto nodes = shared_node_leaders(comm, engine_.rank_, engine_.ranks_);
+            bool multiple = false, shared = false;
+            for (int r = 0; r < engine_.ranks_; ++r) {
+                multiple |= nodes[r] != nodes[0];
+                shared |= nodes[r] != r;
+            }
+            if (multiple && shared) engine_.cpu_nodes_ = std::move(nodes);
+        }
         engine_.cpu_transpose_ = transpose && paired && std::is_same_v<T, double>;
         engine_.cpu_hermitian_ = hermitian;
         engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));

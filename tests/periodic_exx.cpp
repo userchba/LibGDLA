@@ -419,7 +419,7 @@ void check_exchange_rounds(int rank, int ranks) {
     }
     auto plan = [&](std::size_t words) {
         return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, resident, resident,
-                                 x, x, x, resident, {}, words);
+                                 x, x, x, resident, {}, words, {});
     };
     const auto routes = plan(53);
     if (routes.stage_words != 3 || routes.density.size() != 9 || routes.result.size() != 9 ||
@@ -444,6 +444,50 @@ void check_exchange_rounds(int rank, int ranks) {
     if (copy.size() != (rank == 1 ? 25u : 0u)) throw std::runtime_error("Extra D recipient");
     for (const auto& [k,t] : local)
         if (t.ptr()[0] != 2*(1 + k[0]*5 + k[1])) throw std::runtime_error("Wrong packed K order");
+}
+
+// Synthetic interleaved nodes {0,2} and {1,3} also exercise the
+// two-hop route on single-node CI. Every block is used on ranks 1 and 3.
+void check_node_exchange(int rank, int ranks) {
+    if (ranks < 4) return;
+    std::vector<int> nodes(ranks);
+    for (int i = 0; i < ranks; ++i) nodes[i] = i < 4 ? i%2 : i;
+    Basis basis, fitting;
+    Directory home, x;
+    for (int i = 0; i < 4; ++i) {
+        basis[i] = 1;
+        fitting[i] = 3;
+        for (int j = 0; j < 4; ++j) {
+            home[key(i,j,{})] = 0;
+            x[key(i,j,{})] = 1 + 2*((i+j)%2);
+        }
+    }
+    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home,
+                                        x, x, x, home, {}, 35, nodes);
+    auto check_route = [&](const auto& route) {
+        std::array<int,2> words{};
+        for (const auto& round : route)
+            for (const auto& [p,packet] : round.send)
+                words[nodes[p] != nodes[rank]] += int(packet.words);
+        MPI_Allreduce(MPI_IN_PLACE, words.data(), 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (words[0] != 16 || words[1] != 16)
+            throw std::runtime_error("Expected one delivery per node and key");
+    };
+    check_route(plan.density);
+    check_route(plan.result);
+    const auto dims = [](const Key&) { return RI::Shape_Vector{1,1}; };
+    std::map<Key, RI::Tensor<double>> local, partial;
+    if (!rank) for (const auto& [k,r] : home)
+        local.try_emplace(k, dims(k)).first->second.ptr()[0] = 1 + k[0]*4 + k[1];
+    Verdict v(MPI_COMM_WORLD);
+    exchange_tiles(MPI_COMM_WORLD, v, plan.density, dims, local, partial, false);
+    if (partial.size() != (nodes[rank] == 1 ? 16u : 0u))
+        throw std::runtime_error("Unexpected density relay");
+    for (auto& [k,t] : partial) t.ptr()[0] *= rank;
+    exchange_tiles(MPI_COMM_WORLD, v, plan.result, dims, partial, partial, true);
+    if (!rank) for (const auto& [k,t] : local)
+        if (partial.at(k).ptr()[0] != 4*t.ptr()[0])
+            throw std::runtime_error("Incorrect node reduction");
 }
 
 // All AO blocks are on arbitrary atom labels. On a warm call, tag 3
@@ -754,6 +798,7 @@ int main(int argc, char** argv) {
         if (!gpu) {
             check_cpu_halo_coverage();
             check_exchange_rounds(rank, ranks);
+            check_node_exchange(rank, ranks);
             check_local_exchange(rank, ranks);
             check_cpu_halos(rank, ranks);
             check_cpu_policy(rank, ranks);

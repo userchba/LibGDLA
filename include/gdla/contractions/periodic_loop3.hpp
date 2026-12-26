@@ -259,6 +259,7 @@ private:
         plan_stats_ = {};
         cache_gw_host_ = false;
         cpu_local_ = false;
+        cpu_nodes_.clear();
         cpu_halo_budget_.reset();
         cpu_halo_words_ = 0;
         cpu_halo_fields_.clear();
@@ -552,6 +553,7 @@ private:
     }
 
     bool cpu_local_ = false;
+    std::vector<int> cpu_nodes_;
     bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false, cpu_exx_=false;
     std::size_t restored_sigma_=0;
     static bool finite_real(const Store& store) {
@@ -1882,7 +1884,7 @@ private:
                     next = plan_cpu_exchange(rank_, ranks_, period_, left_[1], left_[0],
                         gw.a->store.owner, gw.w->store.owner, gw.g->store.owner,
                         interms.at(left).dir, interms.at(right).dir, interms.at(pair).dir,
-                        result_store.owner, skipped, gw_cache_words_);
+                        result_store.owner, skipped, gw_cache_words_, cpu_nodes_);
                 });
                 verdict.agree();
                 saved = std::move(next);

@@ -20,12 +20,13 @@ struct Delivery {
 
 // Every rank sees the same directories. Cut the stream before either end
 // exceeds the packing limit. Even ranks with no work join every round.
-CpuExchangePlan::Route pack(const std::vector<Delivery>& edges, int rank, int ranks, std::size_t limit) {
+void pack(CpuExchangePlan::Route& rounds, const std::vector<Delivery>& edges, int rank, int ranks,
+          std::size_t limit, bool forward) {
     std::vector<std::size_t> used(ranks);
-    CpuExchangePlan::Route rounds;
+    const auto start = rounds.size();
     for (const auto& e : edges) {
-        if (rounds.empty() || e.words > limit - used[e.from] || e.words > limit - used[e.to]) {
-            rounds.emplace_back();
+        if (rounds.size() == start || e.words > limit - used[e.from] || e.words > limit - used[e.to]) {
+            rounds.emplace_back().forward = forward;
             std::fill(used.begin(), used.end(), 0);
         }
         used[e.from] += e.words;
@@ -36,7 +37,6 @@ CpuExchangePlan::Route pack(const std::vector<Delivery>& edges, int rank, int ra
         packet.keys.push_back(e.key);
         packet.words += e.words;
     }
-    return rounds;
 }
 
 } // namespace
@@ -45,7 +45,7 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
                                   const Directory& c, const Directory& v, const Directory& d,
                                   const Directory& left, const Directory& right, const Directory& pair,
                                   const Directory& out, const std::set<Key>& skipped,
-                                  std::size_t workspace) {
+                                  std::size_t workspace, const std::vector<int>& nodes) {
     CpuExchangePlan plan;
     plan.shared_left = &left == &right;
     const Directory empty;
@@ -89,7 +89,12 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
     }
     close(pair, {Stage::Close11});
 
-    std::vector<Delivery> send_d, send_k;
+    // Fan out D from the first recipient on a remote node. Reduce K
+    // in the opposite direction. Relays already need the block, so this
+    // changes the path of a delivery without adding replicas or edges.
+    std::vector<Delivery> send_d, send_k, local_d, local_k;
+    std::vector<int> relay(ranks);
+    std::vector<std::size_t> traffic(ranks);
     std::vector<std::size_t> extra(ranks);
     std::size_t largest = 0;
     double partial = 0;
@@ -100,15 +105,30 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
             const auto words = ao.at(k[0]) * ao.at(k[1]);
             auto& peers = it->second;
             std::sort(peers.begin(), peers.end());
+            if (!nodes.empty()) {
+                // Rotate the inter-node work among the actual participants,
+                // using a stable rank tie-break for each block.
+                for (int p : peers) relay[nodes[p]] = -1;
+                for (int p : peers) {
+                    int& r = relay[nodes[p]];
+                    if (r < 0 || traffic[p] < traffic[r]) r = p;
+                }
+            }
             for (const int peer : peers) {
                 if (owner == peer) continue;
                 if (words > workspace - extra[peer]) return false;
                 extra[peer] += words;
                 largest = std::max(largest, words);
+                int root = owner;
+                if (!nodes.empty() && nodes[owner] != nodes[peer]) {
+                    const int r = relay[nodes[peer]];
+                    if (r == peer) traffic[peer] += words;
+                    else root = r;
+                }
                 if (sum) {
                     partial += words;
-                    send_k.push_back({k, peer, owner, words});
-                } else send_d.push_back({k, owner, peer, words});
+                    (root == owner ? send_k : local_k).push_back({k, peer, root, words});
+                } else (root == owner ? send_d : local_d).push_back({k, root, peer, words});
             }
         }
         return true;
@@ -119,8 +139,10 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
     const auto spare = workspace - *std::max_element(extra.begin(), extra.end());
     if (!spare || largest > spare) return plan;
     plan.stage_words = spare;
-    plan.density = pack(send_d, rank, ranks, spare);
-    plan.result = pack(send_k, rank, ranks, spare);
+    pack(plan.density, send_d, rank, ranks, spare, false);
+    pack(plan.density, local_d, rank, ranks, spare, true);
+    pack(plan.result, local_k, rank, ranks, spare, false);
+    pack(plan.result, send_k, rank, ranks, spare, !local_k.empty());
     return plan;
 }
 

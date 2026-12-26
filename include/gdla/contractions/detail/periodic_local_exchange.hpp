@@ -16,6 +16,7 @@ struct CpuExchangePlan {
     };
     struct Round {
         std::map<int, Packet> send, receive;
+        bool forward = false; // Read the first hop's result, not the input.
     };
     using Route = std::vector<Round>;
     Route density, result;
@@ -27,7 +28,7 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
                                   const Directory& c, const Directory& v, const Directory& d,
                                   const Directory& left, const Directory& right, const Directory& pair,
                                   const Directory& out, const std::set<Key>& skipped,
-                                  std::size_t workspace);
+                                  std::size_t workspace, const std::vector<int>& nodes);
 
 // Both ends traverse the same key order. Validate and allocate before
 // posting any messages, then unpack in source-rank order.
@@ -42,7 +43,7 @@ void exchange_tiles(MPI_Comm comm, Verdict& verdict, const CpuExchangePlan::Rout
                 auto& buf = send[peer];
                 buf.reserve(packet.words);
                 for (const auto& k : packet.keys) {
-                    const auto& tile = source.at(k);
+                    const auto& tile = (round.forward ? target : source).at(k);
                     buf.insert(buf.end(), tile.ptr(), tile.ptr() + count(tile.shape));
                 }
                 if (buf.size() != packet.words) throw std::logic_error("Inconsistent CPU exchange packet");
