@@ -1478,12 +1478,36 @@ private:
                     }
                 }
             }
+            // Place Sigma before dense intermediates on compact GPU runs so
+            // Left/Right/Pair can align with Sigma when their own bytes stay
+            // balanced (avoiding sort-order mismatches on interleaved species).
+            if (compact && !sectors.active() && out_owner.empty() &&
+                (!accumulate_into_result || existing_owner.empty()) &&
+                (!gw_weights_ || gw_layout_ != GwLayout::Auto)) {
+                out_owner = place_periodic(outputs, ranks_, policy, output_bytes, sector_groups);
+            }
 #endif
             for (auto& spec : interms) {
 #if DDLA_HAS_GPU
                 // Keep every dense field on the owners priced above. A
                 // second, independent 1.25 check could split just X or H.
-                if (common_rows) spec.dir = out_owner;
+                bool aligned_to_out = common_rows;
+                if (!aligned_to_out && compact && !sectors.active() && !out_owner.empty() &&
+                    spec.dir.size() == out_owner.size() &&
+                    std::all_of(spec.dir.begin(), spec.dir.end(), [&](const auto& entry) {
+                        return entry.second == 0 && out_owner.count(entry.first) != 0;
+                    })) {
+                    std::vector<double> load(ranks_);
+                    double total = 0, peak = 0;
+                    for (const auto& [k, r] : out_owner) {
+                        const double w = double(sizeof(T) * std::size_t(count(spec.shape_fn(k))));
+                        load[r] += w;
+                        total += w;
+                    }
+                    for (double l : load) peak = std::max(peak, l);
+                    aligned_to_out = (peak * ranks_ <= 1.25 * total);
+                }
+                if (aligned_to_out) spec.dir = out_owner;
                 else
 #endif
                 {

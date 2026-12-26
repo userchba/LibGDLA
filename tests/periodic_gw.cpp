@@ -1347,6 +1347,30 @@ void reduced_close22_schedule() {
         gw_reverse_rows(sector,sector,c,w,2,period,2) ||
         gw_reverse_rows(rows,rows,Directory{},w,2,period,2))
         throw std::runtime_error("Incorrect reversed Close12 selection");
+    // 2 atoms split into 4 (a,b) quadrants (as in 6x6x6 BN/MgO on 4 ranks):
+    // off-diagonal ranks hold one atom and one column, yet Close12 reads
+    // the transposed quadrant from a peer.
+    Directory quadrants;
+    for (const auto& [k,r]:w) quadrants.emplace(k,2*k[0]+k[1]);
+    if (!gw_reverse_rows(quadrants,quadrants,c,w,2,period,4))
+        throw std::runtime_error("Missed reversed Close12 on 2x2 atom quadrants");
+    // More atoms than ranks with sparse C (as in a 72-atom supercell on 4 ranks).
+    Directory many_w,many_c,many_sigma,single,missing_atom_c;
+    const Cell unit{1,1,1};
+    for (int a=0;a<8;++a) {
+        many_c.emplace(key(a,(a+1)%8,{0,0,0}),a/2);
+        if (a!=7) missing_atom_c.emplace(key(a,(a+1)%8,{0,0,0}),a/2);
+        for (int b=0;b<8;++b) {
+            const auto k=key(a,b,{0,0,0});
+            many_w.emplace(k,a/2);
+            many_sigma.emplace(k,a/2);
+            single.emplace(k,0);
+        }
+    }
+    if (!gw_reverse_rows(many_sigma,many_sigma,many_c,many_w,8,unit,4) ||
+        gw_reverse_rows(many_sigma,many_sigma,missing_atom_c,many_w,8,unit,4) ||
+        gw_reverse_rows(single,single,many_c,many_w,8,unit,1))
+        throw std::runtime_error("Incorrect reversed Close12 for atoms>ranks, sparse C or np=1");
     if (!interleave_close22(rows).empty())
         throw std::runtime_error("Single-rank rows need no extra Close22 return");
     Directory split;
