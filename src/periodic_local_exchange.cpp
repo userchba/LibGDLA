@@ -3,14 +3,46 @@
 namespace gdla::contractions::periodic_detail {
 namespace {
 
-// Readers of D and contributors to K are usually small subsets of the
-// communicator. No fixed-size rank mask or dense atom numbering is needed.
-using Participants = std::unordered_map<Key, std::vector<int>, KeyHash>;
+// A directory entry is visited once per connected C block. Look up
+// the owner and its small consumer set together. Use a direct index
+// for reasonably full Gamma-point tables, a sparse one otherwise.
+struct Readers {
+    int owner = -1;
+    std::vector<int> peers;
+    void add(int rank) {
+        if (std::find(peers.begin(), peers.end(), rank) == peers.end()) peers.push_back(rank);
+    }
+};
 
-void include(Participants& blocks, const Key& k, int rank) {
-    auto& peers = blocks[k];
-    if (std::find(peers.begin(), peers.end(), rank) == peers.end()) peers.push_back(rank);
-}
+class BlockLinks {
+    std::size_t stride = 0;
+    std::vector<Readers> dense;
+    std::unordered_map<Key, Readers, KeyHash> sparse;
+    std::size_t offset(const Key& k) const {
+        return static_cast<std::size_t>(k[0])*stride + k[1];
+    }
+public:
+    BlockLinks(Cell period, const Basis& ao, const Directory& owners) {
+        const auto n = ao.size();
+        if (period == Cell{1,1,1} && n && ao.begin()->first == 0 &&
+            std::size_t(ao.rbegin()->first) == n-1 && n <= 2*owners.size()/n) {
+            stride = n;
+            dense.resize(n*n);
+        } else sparse.reserve(owners.size());
+        for (const auto& [k,r] : owners) {
+            auto& entry = stride ? dense.at(offset(k)) : sparse[k];
+            entry.owner = r;
+        }
+    }
+    Readers& at(const Key& k) {
+        return stride ? dense.at(offset(k)) : sparse.at(k);
+    }
+    int owner(const Key& k) const {
+        if (stride) return dense.at(offset(k)).owner;
+        const auto it = sparse.find(k);
+        return it == sparse.end() ? -1 : it->second.owner;
+    }
+};
 
 struct Delivery {
     Key key;
@@ -84,45 +116,42 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
     CpuExchangePlan plan;
     plan.shared_left = &left == &right;
     const Directory empty;
-    Participants readers, contributors;
-    auto produce = [&](Stage stage, const Directory& x) {
-        const bool paired = stage == Stage::Pair11;
-        visit_intermediate(stage, c, paired ? v : d, paired ? d : empty, period, [&](const Term& t) {
-            // The host plan prunes intermediates with no surviving closure.
-            const auto it = x.find(t.out);
-            if (it != x.end()) include(readers, t.input[operands(stage).varying], it->second);
-        });
-    };
-    produce(Stage::LeftCG, left);
-    if (!plan.shared_left) produce(Stage::RightCG, right);
-    produce(Stage::Pair11, pair);
+    BlockLinks readers(period, ao, d), contributors(period, ao, out);
+    for (const auto& k : skipped) contributors.at(k).owner = -1;
 
     // Count each remote X once per consumer, even if both closures can
     // reuse the transfer. Only change ownership when partial K costs less.
     double avoided = 0;
-    auto close = [&](const Directory& x, std::initializer_list<Stage> stages) {
-        Participants remote;
+    auto product = [&](Stage build, const Directory& x, std::initializer_list<Stage> stages) {
+        const bool paired = build == Stage::Pair11;
+        const int density = operands(build).varying;
+        BlockLinks intermediate(period, ao, x);
+        visit_intermediate(build, c, paired ? v : d, paired ? d : empty, period, [&](const Term& t) {
+            // The host plan prunes intermediates with no surviving closure.
+            const int consumer = intermediate.owner(t.out);
+            if (consumer >= 0) readers.at(t.input[density]).add(consumer);
+        });
         for (auto stage : stages) {
             visit_loop3(stage, c, c, v, d, x, empty, period, [&](const Term& t) {
-                if (skipped.count(t.out)) return;
-                const auto& k = t.input[0];
-                const int from = x.at(k);
-                const int to = out.at(t.out);
-                include(contributors, t.out, from);
-                if (from != to) include(remote, k, to);
+                auto& output = contributors.at(t.out);
+                if (output.owner < 0) return;
+                auto& input = intermediate.at(t.input[0]);
+                output.add(input.owner);
+                if (input.owner != output.owner) input.add(output.owner);
             });
         }
-        for (const auto& [k, peers] : remote) {
-            const int center = &x == &pair ? k[1] : k[0];
-            avoided += double(peers.size()) * ao.at(k[0]) * ao.at(k[1]) * aux.at(center);
+        for (const auto& [k,r] : x) {
+            const auto n = intermediate.at(k).peers.size();
+            const int center = paired ? k[1] : k[0];
+            avoided += double(n) * ao.at(k[0]) * ao.at(k[1]) * aux.at(center);
         }
     };
-    if (plan.shared_left) close(left, {Stage::Close22, Stage::Close21, Stage::Close12});
+    if (plan.shared_left) product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21, Stage::Close12});
     else {
-        close(left, {Stage::Close22, Stage::Close21});
-        close(right, {Stage::Close12});
+        product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21});
+        product(Stage::RightCG, right, {Stage::Close12});
     }
-    close(pair, {Stage::Close11});
+    product(Stage::Pair11, pair, {Stage::Close11});
 
     // Fan out D from the first recipient on a remote node. Reduce K
     // in the opposite direction. Relays already need the block, so this
@@ -133,12 +162,11 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
     std::vector<std::size_t> extra(ranks);
     std::size_t largest = 0;
     double partial = 0;
-    auto route = [&](const Directory& owners, Participants& participants, bool sum) {
+    auto route = [&](const Directory& owners, BlockLinks& participants, bool sum) {
         for (const auto& [k, owner] : owners) {
-            auto it = participants.find(k);
-            if (it == participants.end()) continue;
+            auto& peers = participants.at(k).peers;
+            if (peers.empty()) continue;
             const auto words = ao.at(k[0]) * ao.at(k[1]);
-            auto& peers = it->second;
             std::sort(peers.begin(), peers.end());
             if (!nodes.empty()) {
                 // Rotate the inter-node work among the actual participants,
