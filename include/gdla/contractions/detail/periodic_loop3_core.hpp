@@ -703,8 +703,11 @@ std::size_t plan_exchanges(Stage stage, std::vector<std::vector<Term>>& streams,
     std::vector<std::vector<std::uint32_t>> run(ranks); // Each W is one run of terms.
     for (std::size_t r = 0; r < ranks; ++r) {
         const auto& s = streams[r];
-        std::stable_sort(by_x[r].begin(), by_x[r].end(), [&](std::uint32_t a, std::uint32_t b) {
+        // Equal X keys keep their original stream order without allocating
+        // optional scratch space whose allocation failure can go unreported.
+        std::sort(by_x[r].begin(), by_x[r].end(), [&](std::uint32_t a, std::uint32_t b) {
             const Key &x = s[a].input[0], &y = s[b].input[0];
+            if (x == y) return a < b;
             return std::make_pair(cell(x), x) < std::make_pair(cell(y), y);
         });
         run[r].resize(s.size());

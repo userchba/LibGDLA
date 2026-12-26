@@ -1909,9 +1909,13 @@ private:
                 // The walk visits all cells of one atom pair before the next.
                 // Ranks that own different pairs would then compute unequal
                 // products between two exchanges. Follow the cells instead.
-                if (stg == Stage::Close22)
+                // A single cell is already ordered. For each W the walk
+                // emits C in key order. Break ties explicitly to preserve
+                // that order without stable_sort's optional scratch buffer.
+                if (stg == Stage::Close22 && period_ != Cell{1,1,1})
                     for (auto& s:streams)
-                        std::stable_sort(s.begin(),s.end(),[](const Term& a,const Term& b) {
+                        std::sort(s.begin(),s.end(),[](const Term& a,const Term& b) {
+                            if (a.out == b.out) return a.input[2] < b.input[2];
                             return std::make_pair(cell(a.out),a.out)<std::make_pair(cell(b.out),b.out);
                         });
                 std::size_t longest=0;
