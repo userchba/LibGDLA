@@ -7,17 +7,23 @@
 #include <optional>
 
 namespace {
+thread_local int input_sends = 0;
 thread_local int panel_sends = 0;
 thread_local int density_sends = 0;
+thread_local int density_words = 0;
+thread_local int partial_words = 0;
 }
 
 // Count the Loop3 exchanges, excluding the input distribution and trace.
 extern "C" int MPI_Isend(const void* buf, int n, MPI_Datatype type, int to, int tag,
                          MPI_Comm comm, MPI_Request* req) {
+    if (tag == 0) ++input_sends;
     if (tag == 3) {
         ++panel_sends;
         if (n == 4) ++density_sends;
     }
+    if (tag == 4) density_words += n;
+    if (tag == 5) partial_words += n;
     return PMPI_Isend(buf, n, type, to, tag, comm, req);
 }
 
@@ -396,6 +402,211 @@ void check_cpu_policy(int rank, int ranks) {
                          << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
 }
 
+void check_local_schedule() {
+    std::vector<Term> input;
+    for (int i = 0; i < 8; ++i)
+        input.push_back({key(i,0,{}), {key(0,i,{}), key(i,2,{}), key(3,i,{})}});
+    CpuLocalStage small, full;
+    small.capture(3, input, input.size()*sizeof(CpuLocalStage::Step));
+    full.capture(3, input, 4096);
+    if (small.ready || !small.steps.empty() || !full.ready)
+        throw std::runtime_error("EXX local schedule did not respect its limit");
+    std::vector<Term> output;
+    full.expand(3, output);
+    if (output.size() != input.size()) throw std::runtime_error("Incomplete CPU EXX schedule");
+    for (std::size_t i = 0; i < input.size(); ++i)
+        if (output[i].out != input[i].out || output[i].input != input[i].input)
+            throw std::runtime_error("CPU EXX schedule changed a product");
+}
+
+// Two active ranks, other ranks idle. The non-owner holds 25 remote
+// D scalars and 25 partial sums. Only three words remain for packing.
+void check_exchange_rounds(int rank, int ranks) {
+    if (ranks < 2) return;
+    Basis basis, fitting;
+    Directory c, resident, x;
+    for (int i = 0; i < 5; ++i) {
+        basis[i] = 1;
+        fitting[i] = 3;
+        c[key(i,i,{})] = 0;
+        for (int j = 0; j < 5; ++j) {
+            resident[key(i,j,{})] = 0;
+            x[key(i,j,{})] = 1;
+        }
+    }
+    auto plan = [&](std::size_t words) {
+        return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, resident, resident,
+                                 x, x, x, resident, {}, words, {});
+    };
+    const auto routes = plan(53);
+    if (routes.stage_words != 3 || routes.density.size() != 9 || routes.result.size() != 9 ||
+        plan(50).stage_words != 0)
+        throw std::runtime_error("Incorrect exchange workspace accounting");
+    using Tiles = std::map<Key, RI::Tensor<double>>;
+    Tiles local, copy;
+    const auto dims = [](const Key&) { return RI::Shape_Vector{1,1}; };
+    Verdict v(MPI_COMM_WORLD);
+    auto deliver = [&] {
+        exchange_tiles(MPI_COMM_WORLD, v, routes.density, dims, local, copy, false);
+    };
+    // A missing sender block must fail collectively, before MPI_Irecv.
+    bool failed = false;
+    try { deliver(); }
+    catch (const std::exception&) { failed = true; }
+    if (!failed) throw std::runtime_error("Did not propagate exchange packing failure");
+    if (!rank) for (const auto& [k,r] : resident)
+        local.try_emplace(k, dims(k)).first->second.ptr()[0] = 1 + k[0]*5 + k[1];
+    deliver();
+    exchange_tiles(MPI_COMM_WORLD, v, routes.result, dims, copy, local, true);
+    if (copy.size() != (rank == 1 ? 25u : 0u)) throw std::runtime_error("Extra D recipient");
+    for (const auto& [k,t] : local)
+        if (t.ptr()[0] != 2*(1 + k[0]*5 + k[1])) throw std::runtime_error("Wrong packed K order");
+}
+
+// Synthetic interleaved nodes {0,2} and {1,3} also exercise the
+// two-hop route on single-node CI. Every block is used on ranks 1 and 3.
+void check_node_exchange(int rank, int ranks) {
+    if (ranks < 4) return;
+    std::vector<int> nodes(ranks);
+    for (int i = 0; i < ranks; ++i) nodes[i] = i < 4 ? i%2 : i;
+    Basis basis, fitting;
+    Directory home, x;
+    for (int i = 0; i < 4; ++i) {
+        basis[i] = 1;
+        fitting[i] = 3;
+        for (int j = 0; j < 4; ++j) {
+            home[key(i,j,{})] = 0;
+            x[key(i,j,{})] = 1 + 2*((i+j)%2);
+        }
+    }
+    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home,
+                                        x, x, x, home, {}, 35, nodes);
+    auto check_route = [&](const auto& route) {
+        std::array<int,2> words{};
+        for (const auto& round : route)
+            for (const auto& [p,packet] : round.send)
+                words[nodes[p] != nodes[rank]] += int(packet.words);
+        MPI_Allreduce(MPI_IN_PLACE, words.data(), 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (words[0] != 16 || words[1] != 16)
+            throw std::runtime_error("Expected one delivery per node and key");
+    };
+    check_route(plan.density);
+    check_route(plan.result);
+    const auto dims = [](const Key&) { return RI::Shape_Vector{1,1}; };
+    std::map<Key, RI::Tensor<double>> local, partial;
+    if (!rank) for (const auto& [k,r] : home)
+        local.try_emplace(k, dims(k)).first->second.ptr()[0] = 1 + k[0]*4 + k[1];
+    Verdict v(MPI_COMM_WORLD);
+    exchange_tiles(MPI_COMM_WORLD, v, plan.density, dims, local, partial, false);
+    if (partial.size() != (nodes[rank] == 1 ? 16u : 0u))
+        throw std::runtime_error("Unexpected density relay");
+    for (auto& [k,t] : partial) t.ptr()[0] *= rank;
+    exchange_tiles(MPI_COMM_WORLD, v, plan.result, dims, partial, partial, true);
+    if (!rank) for (const auto& [k,t] : local)
+        if (partial.at(k).ptr()[0] != 4*t.ptr()[0])
+            throw std::runtime_error("Incorrect node reduction");
+}
+
+// All AO blocks are on arbitrary atom labels. On a warm call, tag 3
+// should carry neither X nor D. Each peer gets one packed D/K payload.
+void check_local_exchange(int rank, int ranks) {
+    if (ranks < 2) return;
+    Setting local("LIBGDLA_PERIODIC_EXX_CPU_LOCAL");
+    Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    cache.set("16");
+    scratch.set("4");
+    const int n = 7;
+    Basis basis, fitting;
+    std::map<int, Point> pos;
+    Native<double> c, v, d;
+    for (int i = 0; i < n; ++i) {
+        const int a = 3 * i + 1;
+        basis[a] = 2;
+        fitting[a] = 11;
+        pos[a] = {double(i)/n,0,0};
+        for (int j = 0; j < n; ++j) {
+            if ((i * n + j) % ranks != rank) continue;
+            const auto b = std::make_pair(3 * j + 1, Cell{});
+            auto init = [&](auto& dst, const RI::Shape_Vector& shape) {
+                auto& t = dst[a].try_emplace(b, shape).first->second;
+                for (int m = 0; m < count(shape); ++m)
+                    t.ptr()[m] = ((13*i + 9*j + m) % 29 - 11) / 37.;
+            };
+            if (i == j || i == (j + 1) % n) init(c, {11,2,2});
+            init(v, {11,11});
+            init(d, {2,2});
+        }
+    }
+    local.set(rank ? "1" : "0");
+    PeriodicEXX<> inconsistent(basis, fitting);
+    bool rejected = false;
+    try { inconsistent.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) throw std::runtime_error("Inconsistent local EXX mode accepted");
+
+    auto setup = [&](auto& solver, const char* mode) {
+        local.set(mode);
+        solver.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1});
+        solver.set_Cs(c);
+        solver.set_Vs(v);
+    };
+    PeriodicEXX<> reference(basis, fitting), solver(basis, fitting);
+    setup(reference, "0");
+    setup(solver, "1");
+    auto compare_local = [&](const auto& actual, const auto& expected) {
+        if (actual.size() != expected.size()) throw std::runtime_error("Wrong local K rows");
+        for (const auto& [a, row] : actual) {
+            if (row.size() != expected.at(a).size()) throw std::runtime_error("Wrong local K blocks");
+            for (const auto& [b, tile] : row) {
+                const auto& ref = expected.at(a).at(b);
+                for (int j = 0; j < count(ref.shape); ++j)
+                    if (!(std::abs(tile.ptr()[j] - ref.ptr()[j]) < 1.e-10))
+                        throw std::runtime_error("Wrong local exchange sum");
+            }
+        }
+    };
+    for (int step = 0; step < 8; ++step) {
+        if (step == 1)
+            for (auto& [a,row] : d) for (auto& [b,t] : row) t.ptr()[0] += .625;
+        // Keep the directories but replace the underlying geometry tiles.
+        // A cached task stream must bind fresh pointers after each setter.
+        if (step == 2) {
+            for (auto& [a,row] : c) for (auto& [b,t] : row) t.ptr()[0] += .125;
+            reference.set_Cs(c);
+            solver.set_Cs(c);
+        }
+        if (step == 4) {
+            for (auto& [a,row] : v) for (auto& [b,t] : row) t.ptr()[0] -= .25;
+            reference.set_Vs(v);
+            solver.set_Vs(v);
+        }
+        if (step == 6) d.erase(1); // Replace the support and the owner map.
+        auto expected = reference.apply(d);
+        panel_sends = density_words = partial_words = 0;
+        auto actual = solver.apply(d);
+        compare_local(actual, expected);
+        if ((step == 3 || step == 5 || step == 7) && panel_sends)
+            throw std::runtime_error("Unnecessary warm geometry transfer");
+        if (step != 1) continue;
+        std::array<int,3> words{panel_sends, density_words, partial_words};
+        MPI_Allreduce(MPI_IN_PLACE, words.data(), 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        // Two ranks can both need the whole matrix. On the four-rank
+        // atom grid the directed ring has a strict subset of readers.
+        const int replicated = 4*n*n*(ranks-1);
+        if (words[0] || !words[1] || !words[2] || words[1] > replicated ||
+            (ranks == 4 && words[1] == replicated))
+            throw std::runtime_error("Incorrect selective CPU exchange");
+        if (!rank) std::cout << "Local EXX D/K words " << words[1] << '/' << words[2] << std::endl;
+    }
+    scratch.set("0");
+    setup(solver, "1");
+    auto expected = reference.apply(d);
+    density_words = partial_words = 0;
+    compare_local(solver.apply(d), expected);
+    if (density_words || partial_words) throw std::runtime_error("CPU workspace limit ignored");
+}
+
 // Seven translations fit a single 32-term panel on two or more ranks.
 // Only D has four entries per tile. Count those sends to distinguish
 // skipping RightCG from sharing the remote X of Close22 and Close21.
@@ -404,6 +615,9 @@ void check_cpu_closures(int rank, int ranks) {
     Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
     Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
     Setting mirror("LIBGDLA_PERIODIC_CPU_HERMITIAN");
+    Setting local("LIBGDLA_PERIODIC_EXX_CPU_LOCAL");
+    // Isolate the original ordered panel traffic, including RightCG.
+    local.set("0");
     cache.set("1");
     Native<T> c, v, d;
     for (int r = rank; r < 7; r += ranks) {
@@ -422,6 +636,7 @@ void check_cpu_closures(int rank, int ranks) {
         v[0][jr] = w;
         d[0][jr] = g;
     }
+    int changed_cell = 0;
     using Values = std::array<T, 3 * 7 * 4>;
     auto run = [&](const char* mib, const char* hermitian, Values& values) {
         scratch.set(mib);
@@ -431,16 +646,17 @@ void check_cpu_closures(int rank, int ranks) {
         s.set_Cs(c);
         s.set_Vs(v);
         s.apply(d); // Populate the geometry cache and plan.
-        std::array<int, 6> sends{};
+        std::array<int, 9> sends{};
         for (int step = 0; step < 3; ++step) {
             // Break and restore symmetry without changing a single key.
-            if (rank == 3 % ranks && step)
-                d.at(0).at({0,{}})(0,1) += step == 1 ? .25 : -.25;
-            panel_sends = density_sends = 0;
+            if (rank == (3 + changed_cell) % ranks && step)
+                d.at(0).at({0,{changed_cell,0,0}})(0,1) += step == 1 ? .25 : -.25;
+            input_sends = panel_sends = density_sends = 0;
             const auto h = s.apply(d);
             if (!s.last_plan().reused) throw std::runtime_error("EXX closure plan lost");
             sends[step] = panel_sends;
             sends[step+3] = density_sends;
+            sends[step+6] = input_sends;
             for (const auto& [i, row] : h) for (const auto& [jr, t] : row) {
                 const auto offset = 4 * (7 * step + jr.second[0] + 3);
                 std::copy_n(t.ptr(), 4, values.data() + offset);
@@ -450,14 +666,35 @@ void check_cpu_closures(int rank, int ranks) {
         MPI_Allreduce(MPI_IN_PLACE, sends.data(), int(sends.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         return sends;
     };
-    Values ref{}, shared{}, checked{};
+    Values ref{}, shared{}, checked{}, routed{}, mirrored{};
     const auto direct = run("0", "0", ref);
     const auto cached = run("1", "0", shared);
     const auto reduced = run("1", "1", checked);
+    local.set("1");
+    const auto moved = run("1", "0", routed);
+    const auto probed = run("1", "1", mirrored);
+    // Step 1 fails on a self-adjoint key. Only the input distribution
+    // should remain on tag 0, just as with mirror detection disabled.
+    if (probed[7] != moved[7] || reduced[7] != cached[7])
+        throw std::runtime_error("Unnecessary remote mirror checks");
+    // Now break only a distinct reverse pair. The local check passes,
+    // but the full check must still disable the Hermitian shortcut.
+    changed_cell = 1;
+    Values displaced{}, full{};
+    const auto unchecked = run("1", "0", full);
+    const auto cross = run("1", "1", displaced);
+    if (ranks > 2 && cross[7] <= unchecked[7])
+        throw std::runtime_error("Missing remote mirror checks");
+    for (std::size_t i = 0; i < full.size(); ++i)
+        if (!(std::abs(displaced[i] - full[i]) < 1.e-11))
+            throw std::runtime_error("Off-site residual ignored");
+    if (ranks > 1 && moved[0] != 0)
+        throw std::runtime_error("Remote intermediate in a warm local closure");
     if (!rank) std::cout << "EXX closure sends " << direct[0] << " -> " << cached[0]
                          << " D sends " << reduced[3] << '/' << reduced[4] << '/' << reduced[5] << std::endl;
     for (std::size_t i = 0; i < ref.size(); ++i)
-        if (!(std::abs(shared[i] - ref[i]) < 1.e-11 && std::abs(checked[i] - ref[i]) < 1.e-11))
+        if (!(std::abs(shared[i] - ref[i]) < 1.e-11 && std::abs(checked[i] - ref[i]) < 1.e-11 &&
+              std::abs(routed[i] - ref[i]) < 1.e-11 && std::abs(mirrored[i] - ref[i]) < 1.e-11))
             throw std::runtime_error("Incorrect EXX closure reuse");
     const bool skip_right = std::is_same_v<T, double> && ranks > 1;
     if ((ranks > 1 && cached[0] >= direct[0]) || reduced[1] != cached[1] ||
@@ -591,6 +828,10 @@ int main(int argc, char** argv) {
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
             check_cpu_halo_coverage();
+            check_local_schedule();
+            check_exchange_rounds(rank, ranks);
+            check_node_exchange(rank, ranks);
+            check_local_exchange(rank, ranks);
             check_cpu_halos(rank, ranks);
             check_cpu_policy(rank, ranks);
             check_cpu_closures<double>(rank, ranks);

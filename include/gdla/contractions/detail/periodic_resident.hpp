@@ -973,14 +973,7 @@ private:
 
     // Collective on comm_; computed on the first multi-rank CCL exchange.
     const std::vector<int>& nodes() {
-        if (!node_.empty()) return node_;
-        MPI_Comm local;
-        MPI_Comm_split_type(comm_,MPI_COMM_TYPE_SHARED,rank_,MPI_INFO_NULL,&local);
-        int leader=rank_;
-        MPI_Bcast(&leader,1,MPI_INT,0,local);
-        MPI_Comm_free(&local);
-        node_.resize(ranks_);
-        MPI_Allgather(&leader,1,MPI_INT,node_.data(),1,MPI_INT,comm_);
+        if (node_.empty()) node_ = shared_node_leaders(comm_, rank_, ranks_);
         return node_;
     }
     // site books the time and bytes; it defaults to the slot (see ResidentGWProfile).
