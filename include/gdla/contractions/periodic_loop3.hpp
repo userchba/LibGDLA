@@ -2,6 +2,7 @@
 // contractions across CPU and device-resident GPU (RCCL/NCCL/DDLA).
 #pragma once
 #include "detail/periodic_loop3_core.hpp"
+#include "detail/periodic_local_exchange.hpp"
 #include "detail/periodic_gw_stars.hpp"
 #include "detail/periodic_gw_cost.hpp"
 #include <ddla/ddla_config.h>
@@ -58,6 +59,7 @@ class PeriodicLoop3 {
         bool swap01 = false;
         Halo* halo = nullptr;
         bool resident = false;
+        const Local* copies = nullptr;
         const Directory* reads(const Store* store) const {
             return resident ? nullptr : &store->owner;
         }
@@ -256,6 +258,7 @@ private:
         gw_stars_ = {};
         plan_stats_ = {};
         cache_gw_host_ = false;
+        cpu_local_ = false;
         cpu_halo_budget_.reset();
         cpu_halo_words_ = 0;
         cpu_halo_fields_.clear();
@@ -548,6 +551,7 @@ private:
         return out;
     }
 
+    bool cpu_local_ = false;
     bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false, cpu_exx_=false;
     std::size_t restored_sigma_=0;
     static bool finite_real(const Store& store) {
@@ -1674,8 +1678,9 @@ private:
                     p.right_id = left;
             }
         }
+        const bool local = cpu_local_ && cwcg && !partner && !sectors.active();
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), single_mirror);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1780,7 +1785,8 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out, bool restricted, bool single_mirror) {
+                     const Input* partner, Native* other_out, bool restricted, bool single_mirror,
+                     bool local_exx) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1818,6 +1824,54 @@ private:
             return axis == 0 ? in->store : swapped_cache.at(in);
         };
 
+        // Keep the full plan and owner map reusable for different input
+        // values, single signs and fallbacks. Only filter final closures.
+        Store result_store{std::move(out_owner), {}};
+        const auto& gw=patterns.front();
+        std::set<Key> skipped;
+        if ((cpu_transpose_ && can_mirror(gw,partner)) || single_mirror) {
+            verdict.run([&] {
+                plan_gw_mirrors(result_store.owner,period_,ranks_,
+                                single_mirror ? MirrorOrder::Balance : MirrorOrder::Translation,
+                                skipped);
+            });
+            verdict.agree();
+        }
+
+        // The full host plan already keys on C, V and D support and ownership.
+        // A new density with identical keys can still change mirror eligibility.
+        const CpuExchangePlan* exchange = nullptr;
+        Local copies;
+        if (local_exx) {
+            // A sparse right product may have a different directory even
+            // after the density passes the Hermitian check.
+            int right = -1;
+            int pair = -1;
+            for (const auto& p : patterns) {
+                if (p.right_id >= 0) right = p.right_id;
+                if (p.pair_id >= 0) pair = p.pair_id;
+            }
+            const int left = gw.left_id;
+            auto& saved = gw_host_plan_->exchange[single_mirror];
+            if (!saved || saved->shared_left != (left == right)) {
+                CpuExchangePlan next;
+                verdict.run([&] {
+                    next = plan_cpu_exchange(rank_, ranks_, period_, left_[1], left_[0],
+                        gw.a->store.owner, gw.w->store.owner, gw.g->store.owner,
+                        interms.at(left).dir, interms.at(right).dir, interms.at(pair).dir,
+                        result_store.owner, skipped, gw_cache_words_);
+                });
+                verdict.agree();
+                saved = std::move(next);
+            }
+            if (saved->stage_words) {
+                exchange = &*saved;
+                exchange_tiles(comm_->value, verdict, exchange->density, gw.g->shape_fn,
+                               gw.g->store.local, copies, false);
+            }
+        }
+        const auto stage_words = exchange ? exchange->stage_words : gw_cache_words_;
+
         // When the entire operand directory fits, exchange the required
         // subset once. Bound both incoming bytes and outstanding requests
         // (including a hot sender). All ranks see the same directories.
@@ -1827,10 +1881,10 @@ private:
             if (ranks_ == 1 && short_panels && default_panel_) return true;
             // Only carry a single-density closure across stages if their
             // whole operand union fits. Otherwise count actual reads below.
-            if (!partner && !(cpu_exx_ && (stage == Stage::Close22 || ops == closure_ops))) return false;
-            if (!cache_gw_host_ || !gw_cache_words_) return false;
+            if (!partner && !exchange && !(cpu_exx_ && (stage == Stage::Close22 || ops == closure_ops))) return false;
+            if (!cache_gw_host_ || !stage_words) return false;
             if (ranks_==1) return true;
-            std::size_t left=gw_cache_words_, receives=0;
+            std::size_t left=stage_words, receives=0;
             std::vector<std::size_t> sends(ranks_);
             for (int i=0;i<nop;++i) {
                 if (shapes[i].resident) continue;
@@ -1874,6 +1928,16 @@ private:
             std::size_t rounds=0; // Exchanges on wide local panels, or zero for short panels.
             bool whole=false;     // The complete operand directories fit in one exchange.
             const int nop=operands(stg).count, varying=operands(stg).varying;
+            const bool close_local = exchange && !coefficient_stage(stg);
+            // D was distributed once. A closure runs where its first
+            // operand was produced, so X/Y/T never enter stage transport.
+            if (exchange) {
+                if (close_local) op_shapes[0].resident = true;
+                else {
+                    op_shapes[varying].resident = true;
+                    op_shapes[varying].copies = &copies;
+                }
+            }
             int resident = 0;
             std::size_t batches = 0;
             std::vector<int> chunks;
@@ -1883,6 +1947,10 @@ private:
                 streams.resize(static_cast<std::size_t>(ranks_));
                 auto it = target.owner.end();
                 walk_fn([&](const Term& term) {
+                    if (close_local) {
+                        streams[ops[0]->owner.at(term.input[0])].push_back(term);
+                        return;
+                    }
                     // Close22 emits all contributions to one W together.
                     if (stg != Stage::Close22 || it == target.owner.end() || it->first != term.out)
                         it = target.owner.find(term.out);
@@ -1905,7 +1973,8 @@ private:
             });
             if (cpu_halo_budget_) {
                 MPI_Allreduce(MPI_IN_PLACE, &resident, 1, MPI_INT, MPI_BAND, comm_->value);
-                for (int i = 0; i < nop; ++i) op_shapes[i].resident = resident & (1 << i);
+                for (int i = 0; i < nop; ++i)
+                    if (resident & (1 << i)) op_shapes[i].resident = true;
             }
             verdict.run([&] {
                 // The walk visits all cells of one atom pair before the next.
@@ -1928,8 +1997,8 @@ private:
                 // Recheck its nonresident fields before sharing transfers.
                 whole=stage_fits(stg,nop,ops,op_shapes,varying);
                 if (whole) rounds=1;
-                else if (default_panel_ && cache_gw_host_ && gw_cache_words_)
-                    rounds=plan_exchanges(stg,streams,local_panels,gw_cache_words_,
+                else if (default_panel_ && cache_gw_host_ && stage_words)
+                    rounds=plan_exchanges(stg,streams,local_panels,stage_words,
                         [&](int i) { return op_shapes[i].reads(ops[i]); },
                         [&](int i,const Key& k) {
                             const std::size_t signs=1+(partner && i==varying);
@@ -1968,10 +2037,10 @@ private:
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
-                    closures.transfers.init(ranks_, gw_cache_words_);
+                    closures.transfers.init(ranks_, stage_words);
                 }
                 if (!rounds && cache_gw_host_ && batches > 1)
-                    local.transfers.init(ranks_, gw_cache_words_);
+                    local.transfers.init(ranks_, stage_words);
                 if (batches) {
                     splits.reserve(streams.size());
                     for (const auto& s : streams) splits.emplace_back(s.size(), batches);
@@ -2003,20 +2072,6 @@ private:
                               other_input, other_target, pool, inputs.transfers, inputs.retained, verdict);
             }
         };
-
-        // Keep the full plan and owner map reusable for different input
-        // values, single signs and fallbacks. Only filter final closures.
-        Store result_store{std::move(out_owner), {}};
-        const auto& gw=patterns.front();
-        std::set<Key> skipped;
-        if ((cpu_transpose_ && can_mirror(gw,partner)) || single_mirror) {
-            verdict.run([&] {
-                plan_gw_mirrors(result_store.owner,period_,ranks_,
-                                single_mirror ? MirrorOrder::Balance : MirrorOrder::Translation,
-                                skipped);
-            });
-            verdict.agree();
-        }
 
         auto ensure_interm = [&](int id) {
             if (id < 0 || interm_stores[id]) return;
@@ -2122,6 +2177,20 @@ private:
             release_interm(p.left_id);
             release_interm(p.right_id);
             release_interm(p.pair_id);
+        }
+        if (exchange) {
+            copies.clear();
+            // Sum complete local contributions before reconstructing a mirror.
+            // No partial or trial-density values survive the invocation.
+            exchange_tiles(comm_->value, verdict, exchange->result, out_shape,
+                           result_store.local, result_store.local, true);
+            verdict.run([&] {
+                for (auto it = result_store.local.begin(); it != result_store.local.end();) {
+                    if (result_store.owner.at(it->first) != rank_) it = result_store.local.erase(it);
+                    else ++it;
+                }
+            });
+            verdict.agree();
         }
         if (!skipped.empty()) {
             // Return the transposes to the original owners, even if the
@@ -2261,7 +2330,10 @@ private:
         verdict.run([&] {
             auto get = [&](int idx, const Key& k, bool other = false) -> const Tile& {
                 const bool second = other && idx == varying;
-                if (ops[idx]->owner.at(k) != rank_) return remote(second, {idx, k});
+                if (ops[idx]->owner.at(k) != rank_) {
+                    if (op_shapes[idx].copies) return op_shapes[idx].copies->at(k);
+                    return remote(second, {idx, k});
+                }
                 return second ? other_input->at(k) : ops[idx]->local.at(k);
             };
             // One bounded, read-only copy across all local compute panels.
@@ -2857,6 +2929,8 @@ private:
         periodic_detail::PeriodicPlanKey inputs;
         Directory out;
         std::vector<Directory> intermediates;
+        // A solver can alternate general and Hermitian D on the same support.
+        std::array<std::optional<periodic_detail::CpuExchangePlan>, 2> exchange;
     };
     periodic_detail::PeriodicPlanStats plan_stats_;
     std::unique_ptr<GwHostPlan> gw_host_plan_;

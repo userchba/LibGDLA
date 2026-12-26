@@ -1,0 +1,72 @@
+// Owner-local CPU closures for a single four-attachment exchange.
+#ifndef GDLA_PERIODIC_LOCAL_EXCHANGE_HPP
+#define GDLA_PERIODIC_LOCAL_EXCHANGE_HPP
+
+#include "periodic_loop3_core.hpp"
+
+namespace gdla::contractions::periodic_detail {
+
+// A rank needs a D block at most once across LeftCG, RightCG and Pair11.
+// Conversely, it sends one sum per K block across all four closures.
+// The plan owns only keys. D, partial K and packing buffers live for one call.
+struct CpuExchangePlan {
+    struct Packet {
+        std::vector<Key> keys;
+        std::size_t words = 0;
+    };
+    struct Round {
+        std::map<int, Packet> send, receive;
+    };
+    using Route = std::vector<Round>;
+    Route density, result;
+    std::size_t stage_words = 0;
+    bool shared_left = false;
+};
+
+CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
+                                  const Directory& c, const Directory& v, const Directory& d,
+                                  const Directory& left, const Directory& right, const Directory& pair,
+                                  const Directory& out, const std::set<Key>& skipped,
+                                  std::size_t workspace);
+
+// Both ends traverse the same key order. Validate and allocate before
+// posting any messages, then unpack in source-rank order.
+template<class T, class Shape>
+void exchange_tiles(MPI_Comm comm, Verdict& verdict, const CpuExchangePlan::Route& route,
+                    const Shape& shape, const std::map<Key, RI::Tensor<T>>& source,
+                    std::map<Key, RI::Tensor<T>>& target, bool sum) {
+    for (const auto& round : route) {
+        std::map<int, std::vector<T>> send, receive;
+        verdict.run([&] {
+            for (const auto& [peer, packet] : round.send) {
+                auto& buf = send[peer];
+                buf.reserve(packet.words);
+                for (const auto& k : packet.keys) {
+                    const auto& tile = source.at(k);
+                    buf.insert(buf.end(), tile.ptr(), tile.ptr() + count(tile.shape));
+                }
+                if (buf.size() != packet.words) throw std::logic_error("Inconsistent CPU exchange packet");
+            }
+            for (const auto& [peer, packet] : round.receive) receive[peer].resize(packet.words);
+        });
+        exchange_packed(comm, verdict, send, receive, sum ? 5 : 4);
+        verdict.run([&] {
+            for (const auto& [peer, packet] : round.receive) {
+                const auto* src = receive.at(peer).data();
+                for (const auto& k : packet.keys) {
+                    auto [it, fresh] = target.try_emplace(k, shape(k));
+                    auto* dst = it->second.ptr();
+                    const int n = count(it->second.shape);
+                    if (fresh) std::copy_n(src, n, dst);
+                    else if (sum) for (int i = 0; i < n; ++i) dst[i] += src[i];
+                    else throw std::logic_error("Duplicate CPU density delivery");
+                    src += n;
+                }
+            }
+        });
+        verdict.agree();
+    }
+}
+
+} // namespace gdla::contractions::periodic_detail
+#endif

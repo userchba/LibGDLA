@@ -595,6 +595,38 @@ void parallel_tiles(std::size_t n,F f) {
     if (failure) std::rethrow_exception(failure);
 }
 
+// Complete a packed exchange on the private communicator. Post nothing
+// until all ranks have successfully allocated both buffers and requests.
+template<class T>
+void exchange_packed(MPI_Comm comm, Verdict& verdict, std::map<int,std::vector<T>>& sends,
+                     std::map<int,std::vector<T>>& recvs, int tag) {
+    std::vector<MPI_Request> reqs;
+    verdict.run([&] {
+        auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+        std::size_t total_reqs=0;
+        for (const auto& [peer,buf]:recvs) total_reqs+=chunks(buf.size());
+        for (const auto& [peer,buf]:sends) total_reqs+=chunks(buf.size());
+        reqs.reserve(total_reqs);
+    });
+    verdict.agree();
+    auto post=[&](T* ptr,std::size_t n,int peer,bool is_recv) {
+        while (n) {
+            const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
+            auto& req=reqs.emplace_back();
+            if (is_recv) MPI_Irecv(ptr,c,datatype<T>(),peer,tag,comm,&req);
+            else MPI_Isend(ptr,c,datatype<T>(),peer,tag,comm,&req);
+            ptr+=c; n-=static_cast<std::size_t>(c);
+        }
+    };
+    for (auto& [peer,buf]:recvs) post(buf.data(),buf.size(),peer,true);
+    for (auto& [peer,buf]:sends) post(buf.data(),buf.size(),peer,false);
+    for (std::size_t i=0; i<reqs.size();) {
+        const int n=static_cast<int>(std::min<std::size_t>(reqs.size()-i,INT_MAX));
+        MPI_Waitall(n,reqs.data()+i,MPI_STATUSES_IGNORE);
+        i+=static_cast<std::size_t>(n);
+    }
+}
+
 // A block present in keep stays even when it falls below the threshold.
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
@@ -706,33 +738,6 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         return result;
     }
     Directory first;
-    auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
-        std::vector<MPI_Request> reqs;
-        verdict.run([&] {
-            auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
-            std::size_t total_reqs=0;
-            for (const auto& [peer,buf]:recvs) total_reqs+=chunks(buf.size());
-            for (const auto& [peer,buf]:sends) total_reqs+=chunks(buf.size());
-            reqs.reserve(total_reqs);
-        });
-        verdict.agree();
-        auto post=[&](T* ptr,std::size_t n,int peer,bool is_recv) {
-            while (n) {
-                const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
-                auto& req=reqs.emplace_back();
-                if (is_recv) MPI_Irecv(ptr,c,datatype<T>(),peer,tag,comm,&req);
-                else MPI_Isend(ptr,c,datatype<T>(),peer,tag,comm,&req);
-                ptr+=c; n-=static_cast<std::size_t>(c);
-            }
-        };
-        for (auto& [peer,buf]:recvs) post(buf.data(),buf.size(),peer,true);
-        for (auto& [peer,buf]:sends) post(buf.data(),buf.size(),peer,false);
-        for (std::size_t i=0; i<reqs.size();) {
-            const int n=static_cast<int>(std::min<std::size_t>(reqs.size()-i,INT_MAX));
-            MPI_Waitall(n,reqs.data()+i,MPI_STATUSES_IGNORE);
-            i+=static_cast<std::size_t>(n);
-        }
-    };
     std::map<int,std::vector<T>> send_bufs,recv_bufs;
     verdict.run([&] {
         keys.clear();
@@ -777,7 +782,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
             }
         });
     });
-    post_coalesced(send_bufs,recv_bufs,0);
+    exchange_packed(comm,verdict,send_bufs,recv_bufs,0);
     std::map<Key,Tile> combined;
     verdict.run([&] {
         // Find every owned tile's contributions in contributor order, sum the
@@ -868,7 +873,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
             recv_bufs[peer].resize(tot);
         }
     });
-    post_coalesced(send_bufs,recv_bufs,1);
+    exchange_packed(comm,verdict,send_bufs,recv_bufs,1);
     verdict.run([&] {
         for (const auto& [peer,items] : recv_items) {
             const auto& buf = recv_bufs.at(peer);
