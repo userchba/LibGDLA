@@ -41,6 +41,41 @@ void pack(CpuExchangePlan::Route& rounds, const std::vector<Delivery>& edges, in
 
 } // namespace
 
+void CpuLocalStage::capture(int nop, const std::vector<Term>& terms, std::size_t limit) {
+    attempted = true;
+    if (terms.size() > limit / sizeof(Step) || terms.size() > UINT32_MAX) return;
+    limit -= terms.size() * sizeof(Step);
+    CpuLocalStage next;
+    next.steps.resize(terms.size());
+    for (int slot = 0; slot < 4; ++slot) {
+        if (slot == nop && nop < 3) continue;
+        auto& keys = next.keys[slot];
+        std::unordered_map<Key, std::uint32_t, KeyHash> index;
+        for (std::size_t i = 0; i < terms.size(); ++i) {
+            const auto& k = slot == 3 ? terms[i].out : terms[i].input[slot];
+            const auto [it, fresh] = index.try_emplace(k, static_cast<std::uint32_t>(keys.size()));
+            if (fresh) {
+                if (limit < sizeof(Key)) return;
+                limit -= sizeof(Key);
+                keys.push_back(k);
+            }
+            next.steps[i][slot] = it->second;
+        }
+        keys.shrink_to_fit();
+    }
+    next.attempted = next.ready = true;
+    *this = std::move(next);
+}
+
+void CpuLocalStage::expand(int nop, std::vector<Term>& terms) const {
+    terms.reserve(steps.size());
+    for (const auto& s : steps) {
+        Term t{keys[3][s[3]], {}};
+        for (int i = 0; i < nop; ++i) t.input[i] = keys[i][s[i]];
+        terms.push_back(t);
+    }
+}
+
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
                                   const Directory& c, const Directory& v, const Directory& d,
                                   const Directory& left, const Directory& right, const Directory& pair,

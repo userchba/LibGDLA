@@ -932,6 +932,7 @@ private:
             if (!selected.count(input.get())) input->halo.reset();
         for (auto& [input, halo] : selected)
             if (halo) input->halo = std::move(halo);
+        if (gw_host_plan_ && words != cpu_halo_words_) gw_host_plan_->exchange = {};
         cpu_halo_budget_ = std::move(budget);
         cpu_halo_words_ = words;
         cpu_halo_fields_.swap(keys);
@@ -1865,7 +1866,7 @@ private:
 
         // The full host plan already keys on C, V and D support and ownership.
         // A new density with identical keys can still change mirror eligibility.
-        const CpuExchangePlan* exchange = nullptr;
+        CpuExchangePlan* exchange = nullptr;
         Local copies;
         if (local_exx) {
             // A sparse right product may have a different directory even
@@ -1963,6 +1964,10 @@ private:
                     op_shapes[varying].copies = &copies;
                 }
             }
+            auto* schedule = exchange && cpu_halo_budget_
+                ? &exchange->stages[static_cast<std::size_t>(stg)] : nullptr;
+            if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
+                                               target_shape, patterns.front().b->direct, verdict)) return;
             int resident = 0;
             std::size_t batches = 0;
             std::vector<int> chunks;
@@ -2059,6 +2064,12 @@ private:
                         other_input != nullptr));
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
+                }
+                // Bound optional schedule metadata per mirror mode by
+                // one workspace or 1/4 of the C/V limit, whichever is less.
+                if (schedule && !schedule->attempted) {
+                    const auto bytes = std::min(gw_cache_words_, cpu_halo_words_/4) * sizeof(T);
+                    schedule->capture(nop, streams[rank_], bytes / gw_stages.size());
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
@@ -2381,6 +2392,67 @@ private:
             for (auto& sign : received)
                 for (auto& [ref, tile] : sign) pool.release(std::move(tile.data));
         });
+    }
+
+    // A warm action only needs its own products. Rebind every distinct
+    // input key, including a freshly screened D. If even one rank needs
+    // a new C/V tile the original collective planner supplies the misses.
+    template<class TargetShape>
+    bool replay_local_stage(const periodic_detail::CpuLocalStage& schedule, Stage stage, int nop,
+                            const std::array<const Store*, 3>& ops, const std::array<OpShape, 3>& shapes,
+                            Store& target, const TargetShape& out_shape, const std::set<Key>& direct,
+                            periodic_detail::Verdict& verdict) {
+        using namespace periodic_detail;
+        std::array<std::unordered_map<Key, const Tile*, KeyHash>,3> inputs;
+        int covered = schedule.ready;
+        verdict.run([&] {
+            for (int i = 0; i < nop && covered; ++i) {
+                inputs[i].reserve(schedule.keys[i].size());
+                for (const auto& k : schedule.keys[i]) {
+                    const auto& op = *ops[i];
+                    const auto& shape = shapes[i];
+                    const auto it = op.local.find(k);
+                    const Tile* tile = it == op.local.end() ? nullptr : &it->second;
+                    if (!tile && shape.copies) tile = &shape.copies->at(k);
+                    if (!tile && shape.halo) tile = shape.halo->find(k);
+                    if (!tile) { covered = 0; break; }
+                    inputs[i].emplace(k, tile);
+                }
+            }
+        });
+        verdict.agree();
+        MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
+        if (!covered) return false;
+        verdict.run([&] {
+            auto get = [&](int slot, const Key& k, bool = false) -> const Tile& {
+                return *std::as_const(inputs)[slot].at(k);
+            };
+            std::vector<Term> terms;
+            schedule.expand(nop, terms);
+            const auto real_c = std::is_same_v<T,std::complex<double>> && coefficient_stage(stage)
+                ? pack_real_coefficients(terms, 0, terms.size(), get) : RealCoefficients{};
+            const bool wx = operands(stage).reuse == Reuse::WX;
+            const auto width = gw_local_panel(stage, terms.size());
+            for (std::size_t begin = 0; begin < terms.size();) {
+                auto end = std::min(terms.size(), begin + width);
+                if (wx) {
+                    // A fixed term count can leave only one or two independent
+                    // W*X products for the team. Group whole W runs, still
+                    // respecting the 32 MiB limit on packed products.
+                    std::size_t runs = 0;
+                    for (end = begin; end < terms.size(); ++end) {
+                        if (end != begin && terms[end-1].input[1] == terms[end].input[1]) continue;
+                        if (++runs > 64) break;
+                    }
+                    end = wx_panel_end<T>(stage, terms, begin, end, 1, get);
+                }
+                compute_panel_cpu(stage, nop, terms, begin, end, target, out_shape,
+                                  nullptr, direct, real_c, true, get);
+                begin = end;
+            }
+        });
+        verdict.agree();
+        return true;
     }
 
     static bool coefficient_stage(Stage stage) {

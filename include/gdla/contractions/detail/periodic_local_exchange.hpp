@@ -6,6 +6,17 @@
 
 namespace gdla::contractions::periodic_detail {
 
+// Retain this rank's ordered stream as indices into per-slot key tables.
+// No tensor pointers survive an invocation. Index 3 is the output slot.
+struct CpuLocalStage {
+    using Step = std::array<std::uint32_t, 4>;
+    std::array<std::vector<Key>, 4> keys;
+    std::vector<Step> steps;
+    bool attempted = false, ready = false;
+    void capture(int nop, const std::vector<Term>& terms, std::size_t limit);
+    void expand(int nop, std::vector<Term>& terms) const;
+};
+
 // A rank needs a D block at most once across LeftCG, RightCG and Pair11.
 // Conversely, it sends one sum per K block across all four closures.
 // The plan owns only keys. D, partial K and packing buffers live for one call.
@@ -20,6 +31,7 @@ struct CpuExchangePlan {
     };
     using Route = std::vector<Round>;
     Route density, result;
+    std::array<CpuLocalStage, gw_stages.size()> stages;
     std::size_t stage_words = 0;
     bool shared_left = false;
 };

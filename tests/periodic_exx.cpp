@@ -402,6 +402,23 @@ void check_cpu_policy(int rank, int ranks) {
                          << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
 }
 
+void check_local_schedule() {
+    std::vector<Term> input;
+    for (int i = 0; i < 8; ++i)
+        input.push_back({key(i,0,{}), {key(0,i,{}), key(i,2,{}), key(3,i,{})}});
+    CpuLocalStage small, full;
+    small.capture(3, input, input.size()*sizeof(CpuLocalStage::Step));
+    full.capture(3, input, 4096);
+    if (small.ready || !small.steps.empty() || !full.ready)
+        throw std::runtime_error("EXX local schedule did not respect its limit");
+    std::vector<Term> output;
+    full.expand(3, output);
+    if (output.size() != input.size()) throw std::runtime_error("Incomplete CPU EXX schedule");
+    for (std::size_t i = 0; i < input.size(); ++i)
+        if (output[i].out != input[i].out || output[i].input != input[i].input)
+            throw std::runtime_error("CPU EXX schedule changed a product");
+}
+
 // Two active ranks, other ranks idle. The non-owner holds 25 remote
 // D scalars and 25 partial sums. Only three words remain for packing.
 void check_exchange_rounds(int rank, int ranks) {
@@ -549,14 +566,28 @@ void check_local_exchange(int rank, int ranks) {
             }
         }
     };
-    for (int step = 0; step < 4; ++step) {
+    for (int step = 0; step < 8; ++step) {
         if (step == 1)
             for (auto& [a,row] : d) for (auto& [b,t] : row) t.ptr()[0] += .625;
-        if (step == 2) d.erase(1); // Replace the support and the owner map.
+        // Keep the directories but replace the underlying geometry tiles.
+        // A cached task stream must bind fresh pointers after each setter.
+        if (step == 2) {
+            for (auto& [a,row] : c) for (auto& [b,t] : row) t.ptr()[0] += .125;
+            reference.set_Cs(c);
+            solver.set_Cs(c);
+        }
+        if (step == 4) {
+            for (auto& [a,row] : v) for (auto& [b,t] : row) t.ptr()[0] -= .25;
+            reference.set_Vs(v);
+            solver.set_Vs(v);
+        }
+        if (step == 6) d.erase(1); // Replace the support and the owner map.
         auto expected = reference.apply(d);
         panel_sends = density_words = partial_words = 0;
         auto actual = solver.apply(d);
         compare_local(actual, expected);
+        if ((step == 3 || step == 5 || step == 7) && panel_sends)
+            throw std::runtime_error("Unnecessary warm geometry transfer");
         if (step != 1) continue;
         std::array<int,3> words{panel_sends, density_words, partial_words};
         MPI_Allreduce(MPI_IN_PLACE, words.data(), 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -797,6 +828,7 @@ int main(int argc, char** argv) {
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
             check_cpu_halo_coverage();
+            check_local_schedule();
             check_exchange_rounds(rank, ranks);
             check_node_exchange(rank, ranks);
             check_local_exchange(rank, ranks);
