@@ -1257,7 +1257,7 @@ private:
         Directory out_owner;
         std::set<Key> outputs;
 
-        auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
+        auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::HostGrid;
 #if DDLA_HAS_GPU
         // Query once on a compact plan miss. Never enter a collective
         // inside the allocation/graph traversal guarded by verdict.run.
@@ -1765,7 +1765,7 @@ private:
         auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // A local rank already has every operand.
             if (ranks_ == 1 && short_panels && default_panel_) return true;
-            // A single density counts the blocks that it reads instead.
+            // A single density always counts the blocks that it reads.
             if (!partner) return false;
             if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
@@ -1783,55 +1783,6 @@ private:
                 }
             }
             return true;
-        };
-
-        // A single density splits a stage into the fewest exchanges, by powers
-        // of two, that each satisfy the same bounds on every rank. Consecutive
-        // walk terms share operands, except that in Close22 nearly every W
-        // reads all X blocks. There the split follows the cell of X, so that
-        // each exchange also has the same mix of atom pairs on every rank.
-        // Return zero to keep the short panels in walk order.
-        auto exchange_rounds = [&](Stage stage, const auto& ops, const auto& shapes,
-                                   std::vector<std::vector<Term>>& streams, std::size_t panels) {
-            auto fits = [&](const std::vector<std::vector<Term>>& terms, std::size_t rounds) {
-                std::vector<std::vector<std::size_t>> sends(rounds,std::vector<std::size_t>(ranks_));
-                for (int target=0;target<ranks_;++target) {
-                    EvenSplit split(terms[target].size(),rounds);
-                    for (std::size_t b=0,pos=0;b<rounds;++b) {
-                        StageReads reads(stage,[&](int i) { return &ops[i]->owner; });
-                        std::set<StageTransfers::Ref> seen;
-                        std::size_t left=gw_cache_words_;
-                        bool full=false;
-                        for (const auto end=split.advance();pos<end && !full;++pos)
-                            reads.visit(terms[target][pos],target,[&](int i,const Key& k,int source,int) {
-                                if (full || source==target || !seen.insert({i,k}).second) return;
-                                const auto cost=std::max(std::size_t(count(shapes[i](k))),4096/sizeof(T));
-                                if (cost>left || seen.size()>32768 || ++sends[b][source]>32768) full=true;
-                                else left-=cost;
-                            });
-                        if (full) return false;
-                    }
-                }
-                return true;
-            };
-            if (partner || !default_panel_ || !cache_gw_host_ || !gw_cache_words_) return std::size_t(0);
-            if (fits(streams,1)) return std::size_t(1);
-            std::vector<std::vector<Term>> by_x;
-            if (stage==Stage::Close22) {
-                by_x=streams;
-                for (auto& s:by_x)
-                    std::stable_sort(s.begin(),s.end(),
-                                     [](const Term& a,const Term& b) {
-                                         const Key &x=a.input[0], &y=b.input[0];
-                                         return std::make_pair(cell(x),x)<std::make_pair(cell(y),y);
-                                     });
-            }
-            for (std::size_t rounds=2;rounds<=panels;rounds*=2)
-                if (fits(by_x.empty() ? streams : by_x,rounds)) {
-                    if (!by_x.empty()) streams=std::move(by_x);
-                    return rounds;
-                }
-            return std::size_t(0);
         };
 
         // Consecutive CWCG closures with the same X use exactly the
@@ -1860,6 +1811,7 @@ private:
             std::vector<std::vector<Term>> streams;
             std::vector<EvenSplit> splits;
             std::size_t rounds=0; // Exchanges on wide local panels, or zero for short panels.
+            bool whole=false;     // The complete operand directories fit in one exchange.
             const int nop=operands(stg).count, varying=operands(stg).varying;
             std::size_t batches = 0;
             std::vector<int> chunks;
@@ -1875,12 +1827,28 @@ private:
                     if (it != target.owner.end())
                         streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
+                // The walk visits all cells of one atom pair before the next.
+                // Ranks that own different pairs would then compute unequal
+                // products between two exchanges. Follow the cells instead.
+                if (stg == Stage::Close22)
+                    for (auto& s:streams)
+                        std::stable_sort(s.begin(),s.end(),[](const Term& a,const Term& b) {
+                            return std::make_pair(cell(a.out),a.out)<std::make_pair(cell(b.out),b.out);
+                        });
                 std::size_t longest=0;
                 for (const auto& s:streams) longest=std::max(longest,s.size());
                 const auto width=gw_local_panel(stg,longest);
                 const auto local_panels=(longest+width-1)/width;
-                rounds=stage_fits(stg,nop,ops,op_shapes,varying) ? 1
-                    : exchange_rounds(stg,ops,op_shapes,streams,local_panels);
+                whole=stage_fits(stg,nop,ops,op_shapes,varying);
+                if (whole) rounds=1;
+                else if (default_panel_ && cache_gw_host_ && gw_cache_words_)
+                    rounds=plan_exchanges(stg,streams,local_panels,gw_cache_words_,
+                        [&](int i,const Key& k) { return ops[i]->owner.at(k); },
+                        [&](int i,const Key& k) {
+                            const std::size_t signs=1+(partner && i==varying);
+                            const auto words=std::size_t(count(op_shapes[i](k)))*signs;
+                            return std::make_pair(std::max(words,4096/sizeof(T)),signs);
+                        });
                 // Every exchange has the same number of panels.
                 batches=rounds && default_panel_ ? (local_panels+rounds-1)/rounds*rounds
                                                  : (longest+panel_terms_-1)/panel_terms_;
@@ -1911,7 +1879,7 @@ private:
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
                 }
-                if (rounds == 1 && cpu_transpose_ && partner && ranks_ > 1 && stg == Stage::Close22) {
+                if (whole && cpu_transpose_ && partner && ranks_ > 1 && stg == Stage::Close22) {
                     closure_ops = ops;
                     closures.transfers.init(ranks_, gw_cache_words_);
                 }
@@ -1938,13 +1906,13 @@ private:
             }
             // Released with the stage, so it never holds another stage's tile shapes.
             ReceivePool<T> pool;
-            auto& inputs = rounds == 1 && partner && ops == closure_ops ? closures : local;
+            auto& inputs = whole && partner && ops == closure_ops ? closures : local;
             const auto panels=rounds ? batches/rounds : 1;
             for (std::size_t b = 0; b < batches; b+=panels) {
                 // Idle buffers of an earlier exchange must not add to its budget.
                 if (rounds) pool={};
-                run_batch_cpu(stg, nop, streams, splits, panels, varying, short_panels, patterns.front().b->direct,
-                              ops, op_shapes, target, target_shape,
+                run_batch_cpu(stg, nop, streams, splits, panels, varying, short_panels, rounds > 0,
+                              patterns.front().b->direct, ops, op_shapes, target, target_shape,
                               other_input, other_target, pool, inputs.transfers, inputs.retained, verdict);
             }
         };
@@ -2099,7 +2067,7 @@ private:
     template<class TargetShape>
     void run_batch_cpu(Stage stage, int nop, const std::vector<std::vector<Term>>& streams,
                        std::vector<periodic_detail::EvenSplit>& splits, std::size_t panels,
-                       int varying, bool short_panels, const std::set<Key>& direct,
+                       int varying, bool short_panels, bool staged, const std::set<Key>& direct,
                        const std::array<const Store*, 3>& ops,
                        const std::array<OpShape, 3>& op_shapes,
                        Store& result, const TargetShape& out_shape,
@@ -2185,9 +2153,9 @@ private:
             i += static_cast<std::size_t>(n);
         }
         // A send can complete locally while its last fragments still need the
-        // sender to progress MPI. For a single density, let every rank finish
-        // receiving before a long computation starts.
-        if (panels>1 && !other_input) MPI_Barrier(comm_->value);
+        // sender to progress MPI. Let every rank finish receiving before a
+        // long computation starts.
+        if (panels>1) MPI_Barrier(comm_->value);
         verdict.run([&] {
             auto get = [&](int idx, const Key& k, bool other = false) -> const Tile& {
                 const bool second = other && idx == varying;
@@ -2202,11 +2170,12 @@ private:
                 auto begin=local.end();
                 const auto end=local.advance();
                 while (begin<end) {
-                    const auto next=cpu_transpose_ && other_target && default_panel_ &&
-                                    cache_gw_host_ && operands(stage).reuse==Reuse::WX
-                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,get) : end;
+                    // Uncut, a panel above the packing limit would form W*X
+                    // again for every output.
+                    const auto next=default_panel_ && cache_gw_host_ && operands(stage).reuse==Reuse::WX
+                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,other_target ? 2 : 1,get) : end;
                     compute_panel_cpu(stage,nop,streams[rank_],begin,next,result,out_shape,
-                                      other_target,direct,real_c,short_panels,get);
+                                      other_target,direct,real_c,short_panels || staged,get);
                     begin=next;
                 }
             }
@@ -2246,11 +2215,10 @@ private:
         const bool split = false;
 #endif
         const bool reverse = stage == Stage::Close12;
-        // After transpose reduction a panel can have fewer outputs than
-        // workers while still sharing W*X across several of those outputs.
-        const bool share_wx = split || (cpu_transpose_ && other_target);
+        // A panel can have fewer outputs than workers while still sharing
+        // W*X across several of those outputs.
         const auto wx = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
-                                           cache_gw_host_ && share_wx && tasks.size() > 1);
+                                           cache_gw_host_ && tasks.size() > 1);
         std::exception_ptr worker_error;
         #pragma omp parallel if(split || !wx.empty())
         {
