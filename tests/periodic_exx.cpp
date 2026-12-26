@@ -1,7 +1,25 @@
 #include <gdla/contractions/periodic_exx.hpp>
 #include <RI/physics/Exx.h>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
+
+namespace {
+thread_local int panel_sends = 0;
+thread_local int density_sends = 0;
+}
+
+// Count the Loop3 exchanges, excluding the input distribution and trace.
+extern "C" int MPI_Isend(const void* buf, int n, MPI_Datatype type, int to, int tag,
+                         MPI_Comm comm, MPI_Request* req) {
+    if (tag == 3) {
+        ++panel_sends;
+        if (n == 4) ++density_sends;
+    }
+    return PMPI_Isend(buf, n, type, to, tag, comm, req);
+}
 
 namespace {
 using namespace gdla::contractions;
@@ -86,7 +104,7 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     check();
 
     // The same screened directory has the same four attachments for the
-    // SCF Hamiltonian and for a trial density. Reuse only the plan.
+    // SCF Hamiltonian and for a trial density. G and X must remain private.
     const auto trial = field<T>(G, 5, rank, ranks);
     const auto bytes = solver.local_input_bytes();
     compare(solver.apply(trial, .22), ref.Hs, err);
@@ -164,8 +182,7 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     solver.set_Ds(field<T>(G, 10, rank, ranks), 0);
     solver.cal_Hs();
     check();
-    // Reuse every derivative with a different density after its remote
-    // copies have been released. This exercises the second spin channel.
+    // Reuse every derivative with a different density for the second spin.
     check_derivatives();
     solver.cal_Hs();
     if (!gpu && (!solver.last_plan().reused || !solver.placement_cost()))
@@ -174,6 +191,279 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     if (!rank) std::cout << "EXX H/energy/delta/force/stress scalar=" << sizeof(T)
                          << " ranks=" << ranks << " gpu=" << gpu << " error=" << err << std::endl;
     if (!(err < 1e-10)) throw std::runtime_error("EXX reference mismatch");
+}
+
+struct Setting {
+    const char* name;
+    std::optional<std::string> saved;
+    explicit Setting(const char* key) : name(key) {
+        if (auto value = std::getenv(name)) saved = value;
+    }
+    void set(const char* value) const { setenv(name, value, 1); }
+    ~Setting() { if (saved) set(saved->c_str()); else unsetenv(name); }
+};
+
+// An atom grid need not replicate a complete field. A change of the
+// consumer's keys or of its operand slot must invalidate a partial hit.
+void check_cpu_halo_coverage() {
+    using Halo = CpuHalo<double>;
+    const Key here = key(0, 0, {});
+    const Key cached = key(0, 1, {});
+    const Key missing = key(1, 0, {});
+    Store<double> field;
+    field.owner = {{here, 0}, {cached, 1}, {missing, 1}};
+    field.local.emplace(here, RI::Tensor<double>({1}));
+    auto budget = std::make_shared<Halo::Budget>(2, Halo::Credit{1, 1});
+    Halo halo(budget);
+    std::vector<Term> terms(3);
+    terms[0].input[1] = here;
+    terms[1].input[1] = cached;
+    terms[2].input[1] = cached;
+    terms[0].input[2] = missing;
+    if (!halo.covers(field, {}, 1) || halo.covers(field, terms, 1) ||
+        !halo.receive(1, cached, 1, {1}) ||
+        !halo.covers(field, terms, 1) || halo.covers(field, terms, 2))
+        throw std::runtime_error("Incorrect rank-local EXX coverage");
+    terms.back().input[1] = missing;
+    if (halo.covers(field, terms, 1))
+        throw std::runtime_error("New exchange keys inherited stale coverage");
+}
+
+// Replace one field at a time, keeping the keys and placement unchanged.
+// An unrelated setter must not evict the other fields or retain a stale tile.
+void check_cpu_halos(int rank, int ranks) {
+    if (ranks < 2) return;
+    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    for (const auto* value : {"-1", "1"}) {
+        cache.set(rank ? "0" : value);
+        PeriodicEXX<> s(ao, aux);
+        bool rejected = false;
+        try { s.set_parallel(MPI_COMM_WORLD, positions, lattice, period); }
+        catch (const std::exception&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Inconsistent CPU EXX cache limit accepted");
+    }
+    auto input = [&](Field f, int seed, double scale) {
+        auto data = field<double>(f, seed, rank, ranks);
+        for (auto& [i, row] : data) for (auto& [jr, t] : row)
+            for (int j = 0; j < count(t.shape); ++j) t.ptr()[j] *= scale;
+        return data;
+    };
+    auto gradient = [&](Field f, int seed, double scale) {
+        PeriodicEXX<>::Gradient data;
+        for (int i = 0; i < 3; ++i) data[i] = input(f, seed + i, scale);
+        return data;
+    };
+    auto run = [&](const char* mib, std::vector<double>& values) {
+        cache.set(mib);
+        PeriodicEXX<> s(ao, aux);
+        auto setup = [&] {
+            s.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            s.set_Cs(input(C, 2, 1.));
+            s.set_Vs(input(W, 4, 1.));
+        };
+        auto apply = [&](double scale) {
+            panel_sends = 0;
+            const auto h = s.apply(input(G, 5, scale));
+            for (const auto& [i, row] : h) for (const auto& [jr, t] : row)
+                values.insert(values.end(), t.ptr(), t.ptr() + count(t.shape));
+            return panel_sends;
+        };
+        auto force = [&] {
+            panel_sends = 0;
+            s.cal_force();
+            for (const auto& axis : s.force) for (const auto& [i, v] : axis) values.push_back(v);
+            return panel_sends;
+        };
+        std::array<int, 11> sends{};
+        setup();
+        sends[0] = apply(1.);
+        sends[1] = apply(-.5);
+        s.set_Cs(input(C, 2, 2.));
+        sends[2] = apply(1.);
+        s.set_Vs(input(W, 4, -.25));
+        sends[3] = apply(1.);
+        s.set_Ds(input(G, 5, 1.));
+        s.set_dCs(gradient(C, 7, 1.));
+        s.set_dVs(gradient(W, 10, 1.));
+        force();
+        sends[9] = force();
+        // An LR consumer joins an already prepared KS geometry.
+        auto policy = s.cpu_cache();
+        if (!policy.C || !policy.V || policy.dC || policy.dV || policy.dCR || policy.dVR)
+            throw std::runtime_error("Unexpected CPU EXX cache defaults");
+        policy.dC = policy.dV = true;
+        s.set_cpu_cache(policy);
+        sends[10] = apply(1.);
+        sends[4] = force();
+        sends[5] = force();
+        s.set_dCs(gradient(C, 7, -.5));
+        sends[6] = force();
+        s.set_dVs(gradient(W, 10, 2.));
+        sends[7] = force();
+        setup();
+        sends[8] = apply(1.);
+        MPI_Allreduce(MPI_IN_PLACE, sends.data(), int(sends.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return sends;
+    };
+    std::vector<double> ref, got;
+    const auto off = run("0", ref);
+    const auto on = run("1", got);
+    if (!rank) {
+        std::cout << "CPU EXX sends (off/cold/warm/replace C/replace V) " << off[0];
+        for (int i = 0; i < 4; ++i) std::cout << ' ' << on[i];
+        std::cout << " force (off/cold/warm/replace dC/replace dV) " << off[4];
+        for (int i = 4; i < 8; ++i) std::cout << ' ' << on[i];
+        std::cout << " reset " << on[8] << std::endl;
+    }
+    if (ref != got || on[8] != on[0] || on[10] != on[1] || on[9] <= on[5])
+        throw std::runtime_error("EXX halo lifetime or value mismatch");
+    for (int i : {0, 4}) {
+        if (off[i] != off[i+1] || on[i] > off[i] || on[i+1] >= on[i+2] || on[i+1] >= on[i+3] ||
+            on[i+2] >= on[i] || on[i+3] >= on[i] || on[i+2] + on[i+3] > on[i] + on[i+1])
+            throw std::runtime_error("EXX halo did not reuse both fields independently");
+    }
+}
+
+// Exercise policy changes without reinstalling or redistributing the inputs.
+void check_cpu_policy(int rank, int ranks) {
+    if (ranks < 2) return;
+    Setting limit("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    limit.set("0");
+    PeriodicEXX<> s(ao, aux);
+    PeriodicEXX<>::CpuCache policy;
+    policy.mib = 4; // The explicit setting takes precedence.
+    s.set_cpu_cache(policy);
+    s.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+    s.set_Cs(field<double>(C, 2, rank, ranks));
+    s.set_Vs(field<double>(W, 4, rank, ranks));
+    const auto d = field<double>(G, 5, rank, ranks);
+    s.set_Ds(d);
+    PeriodicEXX<>::Strain dc, dv;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        dc[i][j] = field<double>(C, 14+3*i+j, rank, ranks);
+        dv[i][j] = field<double>(W, 25+3*i+j, rank, ranks);
+    }
+    s.set_dCRs(dc);
+    s.set_dVRs(dv);
+    auto traffic = [&](bool strain) {
+        s.set_cpu_cache(policy);
+        panel_sends = 0;
+        if (strain) s.cal_stress();
+        else s.apply(d);
+        int n = panel_sends;
+        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return n;
+    };
+    const int cold = traffic(false);
+    const int hot = traffic(false);
+    policy.C = false;
+    const int only_v = traffic(false);
+    policy.C = true;
+    policy.V = false;
+    traffic(false);
+    const int only_c = traffic(false);
+    if (!(hot < only_v && hot < only_c && hot < cold))
+        throw std::runtime_error("Individual EXX input selection ignored");
+    policy.V = true;
+    traffic(true);
+    const int neither = traffic(true);
+    const auto expected = s.stress;
+    policy.dCR = true;
+    traffic(true);
+    const int only_dc = traffic(true);
+    policy.dVR = true;
+    traffic(true);
+    const int both = traffic(true);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+        if (s.stress(i,j) != expected(i,j)) throw std::runtime_error("Stress changed with CPU cache policy");
+    for (int invalid : {-1, 4}) {
+        auto bad = policy;
+        bad.mib = invalid;
+        bad.dCR = rank != 0;
+        bool rejected = false;
+        try { s.set_cpu_cache(bad); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Invalid CPU EXX cache update accepted");
+    }
+    if (traffic(true) != both) throw std::runtime_error("Failed policy change discarded warm tiles");
+    policy.dCR = false;
+    const int only_dv = traffic(true);
+    policy.mib = 0;
+    const int off = traffic(true);
+    if (!(both < only_dc && both < only_dv && only_dc < neither && only_dv < neither && neither < off))
+        throw std::runtime_error("Stress derivative selection or CPU cache resize ignored");
+    if (!rank) std::cout << "EXX stress sends (off/CV/+dCR/+dVR/+both) "
+                         << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
+}
+
+// Seven translations fit a single 32-term panel on two or more ranks.
+// Only D has four entries per tile. Count those sends to distinguish
+// skipping RightCG from sharing the remote X of Close22 and Close21.
+template<class T>
+void check_cpu_closures(int rank, int ranks) {
+    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
+    Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+    Setting mirror("LIBGDLA_PERIODIC_CPU_HERMITIAN");
+    cache.set("1");
+    Native<T> c, v, d;
+    for (int r = rank; r < 7; r += ranks) {
+        const int x = r - 3;
+        const auto jr = std::make_pair(0, Cell{x,0,0});
+        RI::Tensor<T> a({3,2,2}), w({3,3}), g({2,2});
+        for (int i = 0; i < 12; ++i) a.ptr()[i] = (1 + x + i) / 32.;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+            w(i,j) = (4 + i + j + x * (i - j)) / 16.;
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) {
+            g(i,j) = (5 + i + j + x * (i - j)) / 16.;
+            if constexpr (std::is_same_v<T, std::complex<double>>)
+                g(i,j) += T(0, (x + i - j) / 16.);
+        }
+        c[0][jr] = a;
+        v[0][jr] = w;
+        d[0][jr] = g;
+    }
+    using Values = std::array<T, 3 * 7 * 4>;
+    auto run = [&](const char* mib, const char* hermitian, Values& values) {
+        scratch.set(mib);
+        mirror.set(hermitian);
+        PeriodicEXX<T> s({{0,2}}, {{0,3}});
+        s.set_parallel(MPI_COMM_WORLD, {{0,{}}}, lattice, {7,1,1});
+        s.set_Cs(c);
+        s.set_Vs(v);
+        s.apply(d); // Populate the geometry cache and plan.
+        std::array<int, 6> sends{};
+        for (int step = 0; step < 3; ++step) {
+            // Break and restore symmetry without changing a single key.
+            if (rank == 3 % ranks && step)
+                d.at(0).at({0,{}})(0,1) += step == 1 ? .25 : -.25;
+            panel_sends = density_sends = 0;
+            const auto h = s.apply(d);
+            if (!s.last_plan().reused) throw std::runtime_error("EXX closure plan lost");
+            sends[step] = panel_sends;
+            sends[step+3] = density_sends;
+            for (const auto& [i, row] : h) for (const auto& [jr, t] : row) {
+                const auto offset = 4 * (7 * step + jr.second[0] + 3);
+                std::copy_n(t.ptr(), 4, values.data() + offset);
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, values.data(), int(values.size()), datatype<T>(), MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sends.data(), int(sends.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return sends;
+    };
+    Values ref{}, shared{}, checked{};
+    const auto direct = run("0", "0", ref);
+    const auto cached = run("1", "0", shared);
+    const auto reduced = run("1", "1", checked);
+    if (!rank) std::cout << "EXX closure sends " << direct[0] << " -> " << cached[0]
+                         << " D sends " << reduced[3] << '/' << reduced[4] << '/' << reduced[5] << std::endl;
+    for (std::size_t i = 0; i < ref.size(); ++i)
+        if (!(std::abs(shared[i] - ref[i]) < 1.e-11 && std::abs(checked[i] - ref[i]) < 1.e-11))
+            throw std::runtime_error("Incorrect EXX closure reuse");
+    const bool skip_right = std::is_same_v<T, double> && ranks > 1;
+    if ((ranks > 1 && cached[0] >= direct[0]) || reduced[1] != cached[1] ||
+        reduced[3] != reduced[5] || reduced[4] != cached[4] ||
+        (skip_right ? reduced[3] >= cached[3] : reduced[3] != cached[3]))
+        throw std::runtime_error("Incorrect EXX closure traffic");
 }
 
 // On-site C = identity and V(R) = 1 give K[D](R) = 4 D(R). A reflection
@@ -299,6 +589,13 @@ int main(int argc, char** argv) {
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        if (!gpu) {
+            check_cpu_halo_coverage();
+            check_cpu_halos(rank, ranks);
+            check_cpu_policy(rank, ranks);
+            check_cpu_closures<double>(rank, ranks);
+            check_cpu_closures<std::complex<double>>(rank, ranks);
+        }
         response_stars(rank, ranks, gpu);
         finite_difference(rank, gpu);
         verify<double>(rank, ranks, gpu);

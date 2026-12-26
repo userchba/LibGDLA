@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <valarray>
 
 namespace gdla::contractions::periodic_detail {
@@ -251,6 +253,67 @@ struct StageTransfers {
         return !incoming.empty() &&
                (from == rank ? outgoing[to] : incoming[from]).retained.count(ref);
     }
+};
+
+// One immutable Loop3 field, including aliased coefficient roles. Unlike a
+// StageTransfers::Ref, a key here is independent of the operand slot.
+// Source and destination visit the same sorted misses on each directed
+// link. They charge the same shared allowance without exchanging requests.
+template<class T>
+class CpuHalo {
+public:
+    struct Credit {
+        std::size_t send = 0, receive = 0;
+    };
+    using Budget = std::vector<Credit>;
+    using Local = std::map<Key, RI::Tensor<T>>;
+
+    explicit CpuHalo(const std::shared_ptr<Budget>& budget)
+        : budget_(budget), used_(budget->size()) {}
+    CpuHalo(const CpuHalo&) = delete;
+    CpuHalo& operator=(const CpuHalo&) = delete;
+    ~CpuHalo() { clear(); }
+
+    void clear() noexcept {
+        for (std::size_t i = 0; i < used_.size(); ++i) {
+            (*budget_)[i].send += used_[i].send;
+            (*budget_)[i].receive += used_[i].receive;
+            used_[i] = {};
+        }
+        sent_.clear();
+        received_.clear();
+    }
+
+    bool covers(const Store<T>& input, const std::vector<Term>& terms, int slot) const;
+    bool has(int from, int to, int rank, const Key& k) const {
+        return from == rank ? sent_.count({to, k}) : received_.count(k);
+    }
+    bool send(int to, const Key& k, std::size_t words) {
+        auto& left = (*budget_)[to].send;
+        if (words > left) return false;
+        sent_.emplace(to, k);
+        left -= words;
+        used_[to].send += words;
+        return true;
+    }
+    bool receive(int from, const Key& k, std::size_t words, const RI::Shape_Vector& dims) {
+        auto& left = (*budget_)[from].receive;
+        if (words > left) return false;
+        received_.try_emplace(k, dims);
+        left -= words;
+        used_[from].receive += words;
+        return true;
+    }
+    RI::Tensor<T>* find(const Key& k) {
+        const auto it = received_.find(k);
+        return it == received_.end() ? nullptr : &it->second;
+    }
+
+private:
+    std::shared_ptr<Budget> budget_;
+    Budget used_;
+    std::set<std::pair<int, Key>> sent_;
+    Local received_;
 };
 
 using Pattern = RI::Label::ab_ab;
@@ -519,6 +582,7 @@ public:
     void visit(const Term& term,int destination,Read read) {
         for (int i=0;i<count_;++i) {
             auto& input=inputs_[i];
+            if (!input.owners) continue; // Already present on every consuming rank.
             const auto& k=term.input[i];
             if (!input.last || input.last->first!=k) {
                 const auto it=input.owners->find(k);
@@ -542,6 +606,20 @@ struct KeyHash {
     }
 };
 
+// An atom grid can keep entire rows on other ranks. Only the keys
+// used by this rank in this stage need to be present. Check the new
+// stream every time, including after changes to screening or symmetry.
+template<class T>
+bool CpuHalo<T>::covers(const Store<T>& input, const std::vector<Term>& terms, int slot) const {
+    if (received_.size() + input.local.size() == input.owner.size()) return true;
+    std::unordered_set<Key, KeyHash> seen;
+    for (const auto& term : terms) {
+        const auto& k = term.input[slot];
+        if (seen.insert(k).second && !input.local.count(k) && !received_.count(k)) return false;
+    }
+    return true;
+}
+
 // Remote blocks that one rank reads in a stage, numbered once. Comparing
 // many splits of its terms then costs one array lookup per operand.
 class RemoteReads {
@@ -552,16 +630,21 @@ class RemoteReads {
 public:
     static constexpr std::size_t max_requests = 32768;
     // cost(i, k) returns the words and the messages of one block.
-    template<class Owner, class Cost>
-    RemoteReads(int operands, const std::vector<Term>& terms, int rank, Owner owner, Cost cost) {
+    template<class Bind, class Cost>
+    RemoteReads(int operands, const std::vector<Term>& terms, int rank, Bind bind, Cost cost) {
         std::array<std::unordered_map<Key, int, KeyHash>, 3> ids;
+        // Bind the same readable directories as StageReads. Skip a resident
+        // field before hashing its keys or charging the exchange budget.
+        std::array<const Directory*, 3> owners{};
+        for (int i = 0; i < operands; ++i) owners[i] = bind(i);
         reads_.reserve(terms.size());
         for (const auto& t : terms) {
             auto& read = reads_.emplace_back(std::array<int, 3>{-1, -1, -1});
             for (int i = 0; i < operands; ++i) {
+                if (!owners[i]) continue;
                 const auto [it, fresh] = ids[i].try_emplace(t.input[i], -1);
                 if (fresh) {
-                    const int source = owner(i, t.input[i]);
+                    const int source = owners[i]->at(t.input[i]);
                     if (source != rank) {
                         const auto [words, copies] = cost(i, t.input[i]);
                         it->second = int(blocks_.size());
@@ -603,14 +686,14 @@ public:
 // exchanges receive the least. In Close22 nearly every W reads all X blocks.
 // There, tile the terms by groups of W and by the cell of X, and keep the
 // tiling that receives the least. The streams then follow the exchanges.
-template<class Owner, class Cost>
+template<class Bind, class Cost>
 std::size_t plan_exchanges(Stage stage, std::vector<std::vector<Term>>& streams, std::size_t panels,
-                           std::size_t budget, Owner owner, Cost cost) {
+                           std::size_t budget, Bind bind, Cost cost) {
     const auto ranks = streams.size();
     std::vector<RemoteReads> reads;
     std::vector<std::vector<std::uint32_t>> order(ranks);
     for (std::size_t r = 0; r < ranks; ++r) {
-        reads.emplace_back(operands(stage).count, streams[r], int(r), owner, cost);
+        reads.emplace_back(operands(stage).count, streams[r], int(r), bind, cost);
         order[r].resize(streams[r].size());
         std::iota(order[r].begin(), order[r].end(), 0u);
     }
@@ -635,8 +718,11 @@ std::size_t plan_exchanges(Stage stage, std::vector<std::vector<Term>>& streams,
     std::vector<std::vector<std::uint32_t>> run(ranks); // Each W is one run of terms.
     for (std::size_t r = 0; r < ranks; ++r) {
         const auto& s = streams[r];
-        std::stable_sort(by_x[r].begin(), by_x[r].end(), [&](std::uint32_t a, std::uint32_t b) {
+        // Equal X keys keep their original stream order without allocating
+        // optional scratch space whose allocation failure can go unreported.
+        std::sort(by_x[r].begin(), by_x[r].end(), [&](std::uint32_t a, std::uint32_t b) {
             const Key &x = s[a].input[0], &y = s[b].input[0];
+            if (x == y) return a < b;
             return std::make_pair(cell(x), x) < std::make_pair(cell(y), y);
         });
         run[r].resize(s.size());

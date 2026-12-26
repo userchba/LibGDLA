@@ -2,6 +2,7 @@
 // normalization belong to the application, as for raw_exchange().
 #pragma once
 #include "periodic_cwcg.hpp"
+#include <optional>
 
 namespace gdla::contractions {
 
@@ -50,6 +51,50 @@ public:
 
     explicit PeriodicEXX(Basis ao, Basis aux) : Core(std::move(ao), std::move(aux)) {}
 
+    // Reuse remote CPU inputs across calls. An explicit per-rank MiB limit
+    // overrides LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB (default 4096, zero disables).
+    // Force and stress derivatives cover all 3 or 9 components respectively.
+    struct CpuCache {
+        bool C = true, V = true;
+        bool dC = false, dV = false;
+        bool dCR = false, dVR = false;
+        std::optional<int> mib;
+    };
+
+    CpuCache cpu_cache() const { return cache_; }
+
+    // Collective after set_parallel. Keeping the same limit preserves the
+    // intersection of old and new fields, even for already installed inputs.
+    // A limit change drops all remote copies. Owned tensors are unaffected.
+    void set_cpu_cache(const CpuCache& config) {
+        if (Core::comm_handle() != MPI_COMM_NULL && !Core::using_gpu()) {
+            const auto handle = comm();
+            Verdict verdict(handle);
+            int mib = 0;
+            verdict.run([&] {
+                mib = config.mib ? *config.mib : Core::read_budget("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB", 4096);
+            });
+            verdict.agree();
+            const std::array<int, 7> spec{mib, config.C, config.V, config.dC, config.dV, config.dCR, config.dVR};
+            auto root = spec;
+            MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, handle);
+            periodic_detail::require(handle, mib >= 0 && spec == root, "Invalid or inconsistent CPU EXX cache policy");
+            const auto words = std::size_t(mib) * ((1u << 20) / sizeof(T));
+            Core::set_cpu_halos(words, [&](auto retain) {
+                auto select = [&](const std::string& tag, bool c, bool v) {
+                    if (c) retain(periodic_detail::Link::a, tag);
+                    if (v) retain(periodic_detail::Link::a0b0, tag);
+                };
+                select("", config.C, config.V);
+                for (int i = 0; i < 3; ++i) {
+                    select(component(i), config.dC, config.dV);
+                    for (int j = 0; j < 3; ++j) select(component(i, j), config.dCR, config.dVR);
+                }
+            });
+        }
+        cache_ = config;
+    }
+
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>&, Cell period) {
         Core::setup(comm, positions, period, /*allow_pair=*/false);
@@ -62,6 +107,7 @@ public:
         dHs = {};
         dHRs = {};
         valid_ = pending_ = have_density_ = false;
+        set_cpu_cache(cache_);
     }
 
     void set_Cs(const Native& c, double threshold = 0) {
@@ -173,7 +219,8 @@ private:
             add(h, {p11, p21}, -1, "", tag, "");
             add(h, {p12, p22},  1, "", tag, "");
             inner(h, outer, &result[i], 1);
-            Core::release_CW_halos(tag);
+            // The CPU policy controls retention separately for each field.
+            if (Core::using_gpu()) Core::release_CW_halos(tag);
             if (save) saved[i][1].swap(h);
         }
         force.swap(result);
@@ -197,7 +244,7 @@ public:
             add(h, {p11, p21}, 1, "", tag, "");
             result(i, j) = inner(h, raw_);
             if (upper_only && j != i) result(j, i) = result(i, j);
-            Core::release_CW_halos(tag);
+            if (Core::using_gpu()) Core::release_CW_halos(tag);
             if (save) saved[i][j].swap(h);
         }
         stress = std::move(result);
@@ -212,6 +259,7 @@ public:
     Strain dHRs;
 
 private:
+    CpuCache cache_;
     Store raw_;
     Native effective_;
     bool valid_ = false, pending_ = false, have_density_ = false;

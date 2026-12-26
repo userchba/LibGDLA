@@ -64,12 +64,28 @@ public:
     }
 
 protected:
+    static int read_budget(const char* name, int mib) {
+        const char* value = std::getenv(name);
+        if (!value) return mib;
+        const auto end = value + std::char_traits<char>::length(value);
+        const auto parsed = std::from_chars(value, end, mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0)
+            throw std::invalid_argument(std::string(name) + " must be a nonnegative integer");
+        return mib;
+    }
+
+    template<class Select>
+    void set_cpu_halos(std::size_t words, Select select) {
+        engine_.set_cpu_halos(words, select);
+    }
+
     // Single-density users need neither the signed-pair probes nor the
     // two-field communication cost model.
     void setup(MPI_Comm comm, const std::map<int, Position>& positions, Cell period, bool allow_pair) {
         using namespace periodic_detail;
         Verdict verdict(comm);
         int cache_mib = 512;
+        const bool cpu_exx = !allow_pair && !engine_.using_gpu();
         bool transpose = false;
         bool hermitian = false;
         verdict.run([&] {
@@ -88,12 +104,7 @@ protected:
                         throw std::invalid_argument("LIBGDLA_PERIODIC_CPU_HERMITIAN must be 0 or 1");
                     hermitian = option == "1";
                 }
-                if (const char* value = std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB")) {
-                    const auto end = value + std::char_traits<char>::length(value);
-                    const auto parsed = std::from_chars(value, end, cache_mib);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || cache_mib < 0)
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB must be a nonnegative integer");
-                }
+                cache_mib = read_budget("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB", cache_mib);
             }
         });
         verdict.agree();
@@ -112,12 +123,14 @@ protected:
         // the same limit but can choose different MPI exchanges.
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
         std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
-                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian), cache_mib};
+                                 8 * int(transpose) + 16 * int(automatic) + 32 * int(hermitian) +
+                                 64 * int(cpu_exx), cache_mib};
         auto root = flags;
-        MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
+        MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic CWCG setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);
         engine_.cache_gw_host_ = !engine_.using_gpu();
+        engine_.cpu_exx_ = cpu_exx;
         engine_.cpu_transpose_ = transpose && paired && std::is_same_v<T, double>;
         engine_.cpu_hermitian_ = hermitian;
         engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));

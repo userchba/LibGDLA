@@ -777,13 +777,13 @@ void exchange_plan() {
     std::vector<std::vector<Term>> walk(2);
     visit_loop3(Loop3Stage::Close22,all,all,all,all,all,{},period,
                 [&](const Term& t) { walk[all.at(t.out)].push_back(t); });
-    auto owner=[&](int,const Key& k) { return all.at(k); };
+    auto bind=[&](int) { return &all; };
     const std::array<std::size_t,3> words{4,3,1}; // X (both signs), W, C
     auto cost=[&](int i,const Key&) { return std::make_pair(words[i],std::size_t(i==0 ? 2 : 1)); };
     std::size_t last=0;
     for (std::size_t budget:{1000,130,60,1}) {
         auto streams=walk;
-        const auto rounds=plan_exchanges(Loop3Stage::Close22,streams,64,budget,owner,cost);
+        const auto rounds=plan_exchanges(Loop3Stage::Close22,streams,64,budget,bind,cost);
         if (budget==1 ? rounds!=0 : rounds<=last) throw std::runtime_error("Wrong number of CPU exchanges");
         last=rounds;
         for (int r:{0,1}) {
@@ -809,6 +809,12 @@ void exchange_plan() {
             }
         }
     }
+    // All remote X blocks fit in 128 words once W and C are resident.
+    // The same budget needs more than one exchange without the cache.
+    auto x_only=[&](int i) { return i==0 ? &all : nullptr; };
+    auto streams=walk;
+    if (plan_exchanges(Loop3Stage::Close22,streams,64,128,x_only,cost)!=1)
+        throw std::runtime_error("Resident inputs consumed exchange budget");
 }
 
 // EvenSplit must reproduce floor(n*(b+1)/parts) even where n*(b+1) or the
@@ -1972,6 +1978,10 @@ void check_wx_panels() {
         // One density packs half as much, so all three W fit.
         wx_panel_end<double>(Stage::Close21,terms,0,6,1,get)!=6)
         throw std::runtime_error("Incorrect paired W*X panel boundary");
+    // A W run is indivisible even when it is too large for one density.
+    if (wx_panel_end<double>(Stage::Close12,terms,0,6,1,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,1,get)!=4)
+        throw std::runtime_error("Incorrect single-density W*X panel boundary");
 }
 
 void check_common_gw_plan() {

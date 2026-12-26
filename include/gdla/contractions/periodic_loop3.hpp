@@ -28,6 +28,7 @@ class PeriodicLoop3 {
     using Directory = periodic_detail::Directory;
     using Term = periodic_detail::Term;
     using Tile = RI::Tensor<T>;
+    using Halo = periodic_detail::CpuHalo<T>;
     using Local = decltype(Store::local);
     using Stage = periodic_detail::Loop3Stage;
     using Topology = periodic_detail::Loop3Topology;
@@ -55,6 +56,11 @@ class PeriodicLoop3 {
     struct OpShape {
         const std::function<RI::Shape_Vector(const Key&)>* fn = nullptr;
         bool swap01 = false;
+        Halo* halo = nullptr;
+        bool resident = false;
+        const Directory* reads(const Store* store) const {
+            return resident ? nullptr : &store->owner;
+        }
         RI::Shape_Vector operator()(const Key& k) const {
             auto s = (*fn)(k);
             if (swap01 && s.size() == 3) std::swap(s[0], s[1]);
@@ -73,12 +79,16 @@ class PeriodicLoop3 {
     struct Input {
         std::uint64_t id = 0;
         Store store;
+        std::unique_ptr<Halo> halo;
         std::set<Key> direct; // Large C blocks keep the XW association.
         bool padded = false;
         bool real=false,adjoint=false;  // Checked after folding and screening.
         bool sector_real=false;         // Consumed only while output sectors are active.
         bool exact_real=false;          // Complex C or W without any imaginary part.
         std::function<RI::Shape_Vector(const Key&)> shape_fn;
+        OpShape operand(int axis = 0) const {
+            return {&shape_fn, axis == 1, axis == 0 ? halo.get() : nullptr};
+        }
 #if DDLA_HAS_GPU
         std::unique_ptr<periodic_detail::Loop3Arena<T>> device;
 #endif
@@ -246,6 +256,9 @@ private:
         gw_stars_ = {};
         plan_stats_ = {};
         cache_gw_host_ = false;
+        cpu_halo_budget_.reset();
+        cpu_halo_words_ = 0;
+        cpu_halo_fields_.clear();
         gw_model_pair_ = paired;
         gw_host_plan_.reset();
         gw_weights_.reset();
@@ -309,13 +322,11 @@ public:
     // Discard only the remote copies. Aliased roles share one arena.
     // A subsequent execution exchanges it again even if the plan is reused.
     void release_halo(Link role, std::string_view name) {
-#if DDLA_HAS_GPU
         const auto it = fields_.find(RoleKeyView{role, name});
-        if (it != fields_.end() && it->second && it->second->device)
-            invalidate_arena(it->second->device.get());
-#else
-        (void)role;
-        (void)name;
+        if (it == fields_.end() || !it->second) return;
+        if (it->second->halo) it->second->halo->clear();
+#if DDLA_HAS_GPU
+        if (it->second->device) invalidate_arena(it->second->device.get());
 #endif
     }
 
@@ -537,7 +548,7 @@ private:
         return out;
     }
 
-    bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false;
+    bool check_spinor_=false, cpu_transpose_=false, cpu_hermitian_=false, cpu_exx_=false;
     std::size_t restored_sigma_=0;
     static bool finite_real(const Store& store) {
         for (const auto& [k,t]:store.local)
@@ -857,6 +868,46 @@ private:
         require(comm_->value, ok, "Shared periodic Loop3 roles must have identical tensor rank and bases");
     }
 
+    // The caller has agreed on the budget and field selection collectively.
+    // A role and suffix select an input, including all its aliases. Preserve
+    // existing tiles when a new consumer adds fields at the same limit.
+    template<class Select>
+    void set_cpu_halos(std::size_t words, Select select) {
+        if (ranks_ == 1 || using_gpu()) return;
+        periodic_detail::Verdict verdict(comm_->value);
+        decltype(cpu_halo_fields_) keys;
+        std::shared_ptr<typename Halo::Budget> budget;
+        std::map<Input*, std::unique_ptr<Halo>> selected;
+        verdict.run([&] {
+            if (!words) return;
+            select([&](Link role, const std::string& name) { keys.emplace(role, name); });
+            if (keys.empty()) return;
+            if (cpu_halo_budget_ && words == cpu_halo_words_) {
+                budget = cpu_halo_budget_;
+            } else {
+                const auto share = words / (ranks_ - 1);
+                const typename Halo::Credit link{share, share};
+                budget = std::make_shared<typename Halo::Budget>(ranks_, link);
+            }
+            for (const auto& key : keys) {
+                auto it = fields_.find(key);
+                if (it == fields_.end()) continue;
+                auto* input = it->second.get();
+                auto [slot, fresh] = selected.try_emplace(input);
+                if (fresh && (!input->halo || budget != cpu_halo_budget_))
+                    slot->second = std::make_unique<Halo>(budget);
+            }
+        });
+        verdict.agree();
+        for (auto& [key, input] : fields_)
+            if (!selected.count(input.get())) input->halo.reset();
+        for (auto& [input, halo] : selected)
+            if (halo) input->halo = std::move(halo);
+        cpu_halo_budget_ = std::move(budget);
+        cpu_halo_words_ = words;
+        cpu_halo_fields_.swap(keys);
+    }
+
     // Prepare map nodes off to the side so a failed allocation on one rank
     // leaves the previous input and its cached device halo valid everywhere.
     void commit_fields(std::initializer_list<Link> roles, const std::string& name,
@@ -864,7 +915,11 @@ private:
         periodic_detail::Verdict verdict(comm_->value);
         decltype(fields_) staged;
         verdict.run([&] {
-            for (Link r : roles) staged.try_emplace(RoleKey{r, name}, shared);
+            for (Link r : roles) {
+                if (!shared->halo && cpu_halo_fields_.count(RoleKeyView{r, name}))
+                    shared->halo = std::make_unique<Halo>(cpu_halo_budget_);
+                staged.try_emplace(RoleKey{r, name}, shared);
+            }
         });
         verdict.agree();
         for (Link r : roles) erase_field(RoleKeyView{r, name});
@@ -1602,10 +1657,14 @@ private:
         }
 #endif
         planned(out_owner.size());
-        // With the same transpose check as the output, RightCG and LeftCG
-        // agree up to the input tolerance. Remap this call after caching the
-        // independent directories. A later G can break the symmetry.
-        if (cwcg && cpu_transpose_ && can_mirror(patterns.front(), partner)) {
+        // RightCG uses an ordinary transpose. A complex Hermitian density
+        // cannot generally alias LeftCG. Keep both directories in the plan:
+        // the next density can break symmetry without changing any keys.
+        const bool single_mirror = !partner && out_host != nullptr &&
+                                   can_mirror_single(patterns, operation, accumulate_into_result);
+        const bool reuse_left = (cpu_transpose_ && can_mirror(patterns.front(), partner)) ||
+                                (cpu_exx_ && single_mirror && std::is_same_v<T, double>);
+        if (cwcg && reuse_left) {
             const int left = patterns.front().left_id;
             for (auto& p : patterns) {
                 if (p.cp.topology != Topology::Close12 || left < 0) continue;
@@ -1616,7 +1675,7 @@ private:
             }
         }
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), operation);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1721,7 +1780,7 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out, bool restricted, Operation operation) {
+                     const Input* partner, Native* other_out, bool restricted, bool single_mirror) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1762,16 +1821,19 @@ private:
         // When the entire operand directory fits, exchange the required
         // subset once. Bound both incoming bytes and outstanding requests
         // (including a hot sender). All ranks see the same directories.
+        std::array<const Store*, 3> closure_ops{};
         auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // A local rank already has every operand.
             if (ranks_ == 1 && short_panels && default_panel_) return true;
-            // A single density always counts the blocks that it reads.
-            if (!partner) return false;
+            // Only carry a single-density closure across stages if their
+            // whole operand union fits. Otherwise count actual reads below.
+            if (!partner && !(cpu_exx_ && (stage == Stage::Close22 || ops == closure_ops))) return false;
             if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
             std::vector<std::size_t> sends(ranks_);
             for (int i=0;i<nop;++i) {
+                if (shapes[i].resident) continue;
                 const auto signs=1u+(partner && i==varying);
                 for (const auto& [k,r]:ops[i]->owner) {
                     const auto cost=std::max(std::size_t(count(shapes[i](k)))*signs,4096/sizeof(T));
@@ -1793,7 +1855,6 @@ private:
             std::array<std::map<StageTransfers::Ref, Tile>, 2> retained;
         };
         Inputs closures;
-        std::array<const Store*, 3> closure_ops{};
         // Consecutive walk terms often share one output owner. Each batch takes an
         // equal slice of every owner's terms, so every owner with terms left
         // computes in each batch. Each owner's terms are normally dealt
@@ -1803,7 +1864,7 @@ private:
         // one packed W-X product.
         auto evaluate_stage_cpu = [&](Stage stg,
                                       const std::array<const Store*, 3>& ops,
-                                      const std::array<OpShape, 3>& op_shapes,
+                                      std::array<OpShape, 3> op_shapes,
                                       Store& target, const auto& target_shape,
                                       const Local* other_input, Local* other_target,
                                       auto walk_fn) {
@@ -1813,6 +1874,7 @@ private:
             std::size_t rounds=0; // Exchanges on wide local panels, or zero for short panels.
             bool whole=false;     // The complete operand directories fit in one exchange.
             const int nop=operands(stg).count, varying=operands(stg).varying;
+            int resident = 0;
             std::size_t batches = 0;
             std::vector<int> chunks;
             int local_chunk = 1;
@@ -1827,23 +1889,48 @@ private:
                     if (it != target.owner.end())
                         streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
+                if (!cpu_halo_budget_) return;
+                // Omit an operand from planning and routing only if all
+                // consumers already hold every block they will read.
+                for (int i = 0; i < nop; ++i) {
+                    // A paired varying slot has two values per key. Likewise,
+                    // two slots must never post receives into the same tile.
+                    if (partner && i == varying) op_shapes[i].halo = nullptr;
+                    for (int j = 0; j < i; ++j)
+                        if (op_shapes[i].halo == op_shapes[j].halo) op_shapes[i].halo = nullptr;
+                    const auto* halo = op_shapes[i].halo;
+                    if (halo && halo->covers(*ops[i], streams[rank_], i))
+                        resident |= 1 << i;
+                }
+            });
+            if (cpu_halo_budget_) {
+                MPI_Allreduce(MPI_IN_PLACE, &resident, 1, MPI_INT, MPI_BAND, comm_->value);
+                for (int i = 0; i < nop; ++i) op_shapes[i].resident = resident & (1 << i);
+            }
+            verdict.run([&] {
                 // The walk visits all cells of one atom pair before the next.
                 // Ranks that own different pairs would then compute unequal
                 // products between two exchanges. Follow the cells instead.
-                if (stg == Stage::Close22)
+                // A single cell is already ordered. For each W the walk
+                // emits C in key order. Break ties explicitly to preserve
+                // that order without stable_sort's optional scratch buffer.
+                if (stg == Stage::Close22 && period_ != Cell{1,1,1})
                     for (auto& s:streams)
-                        std::stable_sort(s.begin(),s.end(),[](const Term& a,const Term& b) {
+                        std::sort(s.begin(),s.end(),[](const Term& a,const Term& b) {
+                            if (a.out == b.out) return a.input[2] < b.input[2];
                             return std::make_pair(cell(a.out),a.out)<std::make_pair(cell(b.out),b.out);
                         });
                 std::size_t longest=0;
                 for (const auto& s:streams) longest=std::max(longest,s.size());
                 const auto width=gw_local_panel(stg,longest);
                 const auto local_panels=(longest+width-1)/width;
+                // Even a matching closure can read different C or W keys.
+                // Recheck its nonresident fields before sharing transfers.
                 whole=stage_fits(stg,nop,ops,op_shapes,varying);
                 if (whole) rounds=1;
                 else if (default_panel_ && cache_gw_host_ && gw_cache_words_)
                     rounds=plan_exchanges(stg,streams,local_panels,gw_cache_words_,
-                        [&](int i,const Key& k) { return ops[i]->owner.at(k); },
+                        [&](int i) { return op_shapes[i].reads(ops[i]); },
                         [&](int i,const Key& k) {
                             const std::size_t signs=1+(partner && i==varying);
                             const auto words=std::size_t(count(op_shapes[i](k)))*signs;
@@ -1879,7 +1966,7 @@ private:
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
                 }
-                if (whole && cpu_transpose_ && partner && ranks_ > 1 && stg == Stage::Close22) {
+                if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
                     closures.transfers.init(ranks_, gw_cache_words_);
                 }
@@ -1906,7 +1993,7 @@ private:
             }
             // Released with the stage, so it never holds another stage's tile shapes.
             ReceivePool<T> pool;
-            auto& inputs = whole && partner && ops == closure_ops ? closures : local;
+            auto& inputs = whole && ops == closure_ops ? closures : local;
             const auto panels=rounds ? batches/rounds : 1;
             for (std::size_t b = 0; b < batches; b+=panels) {
                 // Idle buffers of an earlier exchange must not add to its budget.
@@ -1922,8 +2009,6 @@ private:
         Store result_store{std::move(out_owner), {}};
         const auto& gw=patterns.front();
         std::set<Key> skipped;
-        const bool single_mirror = !partner && out_host != nullptr &&
-                                   can_mirror_single(patterns, operation, accumulate_into_result);
         if ((cpu_transpose_ && can_mirror(gw,partner)) || single_mirror) {
             verdict.run([&] {
                 plan_gw_mirrors(result_store.owner,period_,ranks_,
@@ -1950,12 +2035,12 @@ private:
                 std::array<const Store*, 3> ops{};
                 std::array<OpShape, 3> op_shapes{};
                 ops[0] = &c_store;
-                op_shapes[0] = {&spec.c_in->shape_fn, spec.axis_c == 1};
+                op_shapes[0] = spec.c_in->operand(spec.axis_c);
                 ops[1] = &spec.m_in->store;
-                op_shapes[1] = {&spec.m_in->shape_fn, false};
+                op_shapes[1] = spec.m_in->operand();
                 if (spec.stage == Stage::Pair11) {
                     ops[2] = &spec.g_in->store;
-                    op_shapes[2] = {&spec.g_in->shape_fn, false};
+                    op_shapes[2] = spec.g_in->operand();
                 }
                 const OpShape out_sf{&spec.shape_fn, false};
                 const Local* other_g = partner ? &partner->store.local : nullptr;
@@ -2010,7 +2095,7 @@ private:
                 ops[0] = interm_stores[p.pair_id].get();
                 op_shapes[0] = {&interms[p.pair_id].shape_fn, false};
                 ops[1] = &get_3d_store(p.b, p.cp.axis_b);
-                op_shapes[1] = {&p.b->shape_fn, p.cp.axis_b == 1};
+                op_shapes[1] = p.b->operand(p.cp.axis_b);
                 tmp1 = &ops[0]->owner;
             } else {
                 const bool rev = (stg == Stage::Close12);
@@ -2018,11 +2103,11 @@ private:
                 ops[0] = interm_stores[id].get();
                 op_shapes[0] = {&interms[id].shape_fn, false};
                 ops[1] = &p.w->store;
-                op_shapes[1] = {&p.w->shape_fn, false};
+                op_shapes[1] = p.w->operand();
                 const Input* c_in = rev ? p.a : p.b;
                 const int ax = rev ? p.cp.axis_a : p.cp.axis_b;
                 ops[2] = &get_3d_store(c_in, ax);
-                op_shapes[2] = {&c_in->shape_fn, ax == 1};
+                op_shapes[2] = c_in->operand(ax);
                 tmp1 = &ops[0]->owner;
             }
             const int id = p.left_id >= 0 ? p.left_id : (p.right_id >= 0 ? p.right_id : p.pair_id);
@@ -2087,7 +2172,7 @@ private:
         // As in chi0, keep only transfers involving this rank. The ordered
         // refs preserve the same message sequence on both ends of each link.
         verdict.run([&] {
-            StageReads reads(stage,[&](int i) { return &ops[i]->owner; });
+            StageReads reads(stage,[&](int i) { return op_shapes[i].reads(ops[i]); });
             for (int target=0;target<ranks_;++target) {
                 const auto begin=splits[target].end();
                 for (std::size_t panel=0;panel<panels;++panel) splits[target].advance();
@@ -2097,6 +2182,8 @@ private:
                     const Term& t=streams[target][pos];
                     reads.visit(t,target,[&](int i,const Key& k,int source,int dest) {
                         if (source==dest || (source!=rank_ && dest!=rank_)) return;
+                        const auto* halo = op_shapes[i].halo;
+                        if (halo && halo->has(source, dest, rank_, k)) return;
                         Ref ref{i,k};
                         if (!transfers.has(source,dest,rank_,ref)) targets[ref].insert(dest);
                     });
@@ -2107,14 +2194,19 @@ private:
                 const int from = ops[ref.first]->owner.at(ref.second);
                 const int signs = copies(ref.first);
                 messages += destinations.size() * signs;
-                if (from == rank_ && transfers.outgoing.empty()) continue;
+                auto* halo = op_shapes[ref.first].halo;
+                if (from == rank_ && !halo && transfers.outgoing.empty()) continue;
                 const auto dims = op_shapes[ref.first](ref.second);
                 const auto n = std::size_t(count(dims));
                 // Charge at least 4 KiB per reference to bound the bookkeeping for tiny tiles.
                 const auto cost = std::max(n * signs, std::size_t(4096) / sizeof(T));
                 if (from == rank_) {
-                    for (int to : destinations) transfers.outgoing[to].admit(ref, cost);
+                    for (int to : destinations) {
+                        if (halo && halo->send(to, ref.second, cost)) continue;
+                        if (!transfers.outgoing.empty()) transfers.outgoing[to].admit(ref, cost);
+                    }
                 } else {
+                    if (halo && halo->receive(from, ref.second, cost, dims)) continue;
                     const bool keep = !transfers.incoming.empty() && transfers.incoming[from].admit(ref, cost);
                     for (int i = 0; i < signs; ++i) {
                         if (keep) retained[i].try_emplace(ref, dims);
@@ -2124,8 +2216,18 @@ private:
             }
             requests.reserve(messages);
         });
-        verdict.agree();
+        try {
+            verdict.agree();
+        } catch (...) {
+            // No messages were posted. Discard tentative admissions on
+            // both ends, including any tiles allocated but not filled.
+            for (auto& op : op_shapes) if (op.halo) op.halo->clear();
+            throw;
+        }
         auto remote = [&](int sign, const Ref& ref) -> Tile& {
+            if (auto* halo = op_shapes[ref.first].halo) {
+                if (auto* tile = halo->find(ref.second)) return *tile;
+            }
             const auto it = received[sign].find(ref);
             return it == received[sign].end() ? retained[sign].at(ref) : it->second;
         };
@@ -2760,6 +2862,9 @@ private:
     std::unique_ptr<GwHostPlan> gw_host_plan_;
     bool retain_screened_ = false;
     bool cache_gw_host_ = false, gw_model_pair_ = false;
+    std::shared_ptr<typename Halo::Budget> cpu_halo_budget_;
+    std::size_t cpu_halo_words_ = 0;
+    std::set<RoleKey, RoleKeyLess> cpu_halo_fields_;
     std::size_t gw_cache_words_ = 0;
     std::optional<periodic_detail::GwCostWeights> gw_weights_;
     std::optional<periodic_detail::GwCost> gw_cost_;
