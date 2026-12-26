@@ -1821,12 +1821,13 @@ private:
         // When the entire operand directory fits, exchange the required
         // subset once. Bound both incoming bytes and outstanding requests
         // (including a hot sender). All ranks see the same directories.
+        std::array<const Store*, 3> closure_ops{};
         auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // A local rank already has every operand.
             if (ranks_ == 1 && short_panels && default_panel_) return true;
             // Only carry a single-density closure across stages if their
             // whole operand union fits. Otherwise count actual reads below.
-            if (!partner && !(cpu_exx_ && stage == Stage::Close22)) return false;
+            if (!partner && !(cpu_exx_ && (stage == Stage::Close22 || ops == closure_ops))) return false;
             if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
@@ -1854,7 +1855,6 @@ private:
             std::array<std::map<StageTransfers::Ref, Tile>, 2> retained;
         };
         Inputs closures;
-        std::array<const Store*, 3> closure_ops{};
         // Consecutive walk terms often share one output owner. Each batch takes an
         // equal slice of every owner's terms, so every owner with terms left
         // computes in each batch. Each owner's terms are normally dealt
@@ -1874,24 +1874,7 @@ private:
             std::size_t rounds=0; // Exchanges on wide local panels, or zero for short panels.
             bool whole=false;     // The complete operand directories fit in one exchange.
             const int nop=operands(stg).count, varying=operands(stg).varying;
-            // Omit fully resident fields from both the round limits and
-            // routing. A partial halo still skips individual transfers;
-            // keep the conservative round count identical on every rank.
-            if (cpu_halo_budget_) {
-                int resident = 0;
-                for (int i = 0; i < nop; ++i) {
-                    // A paired varying slot has two values per key. Likewise,
-                    // two slots must never post receives into the same tile.
-                    if (partner && i == varying) op_shapes[i].halo = nullptr;
-                    for (int j = 0; j < i; ++j)
-                        if (op_shapes[i].halo == op_shapes[j].halo) op_shapes[i].halo = nullptr;
-                    const auto* halo = op_shapes[i].halo;
-                    if (halo && halo->size() + ops[i]->local.size() == ops[i]->owner.size())
-                        resident |= 1 << i;
-                }
-                MPI_Allreduce(MPI_IN_PLACE, &resident, 1, MPI_INT, MPI_BAND, comm_->value);
-                for (int i = 0; i < nop; ++i) op_shapes[i].resident = resident & (1 << i);
-            }
+            int resident = 0;
             std::size_t batches = 0;
             std::vector<int> chunks;
             int local_chunk = 1;
@@ -1906,6 +1889,25 @@ private:
                     if (it != target.owner.end())
                         streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
+                if (!cpu_halo_budget_) return;
+                // Omit an operand from planning and routing only if all
+                // consumers already hold every block they will read.
+                for (int i = 0; i < nop; ++i) {
+                    // A paired varying slot has two values per key. Likewise,
+                    // two slots must never post receives into the same tile.
+                    if (partner && i == varying) op_shapes[i].halo = nullptr;
+                    for (int j = 0; j < i; ++j)
+                        if (op_shapes[i].halo == op_shapes[j].halo) op_shapes[i].halo = nullptr;
+                    const auto* halo = op_shapes[i].halo;
+                    if (halo && halo->covers(*ops[i], streams[rank_], i))
+                        resident |= 1 << i;
+                }
+            });
+            if (cpu_halo_budget_) {
+                MPI_Allreduce(MPI_IN_PLACE, &resident, 1, MPI_INT, MPI_BAND, comm_->value);
+                for (int i = 0; i < nop; ++i) op_shapes[i].resident = resident & (1 << i);
+            }
+            verdict.run([&] {
                 // The walk visits all cells of one atom pair before the next.
                 // Ranks that own different pairs would then compute unequal
                 // products between two exchanges. Follow the cells instead.
@@ -1922,9 +1924,9 @@ private:
                 for (const auto& s:streams) longest=std::max(longest,s.size());
                 const auto width=gw_local_panel(stg,longest);
                 const auto local_panels=(longest+width-1)/width;
-                // Close22 checked the entire input union, including blocks
-                // not read until a later closure of this same intermediate.
-                whole=(cpu_exx_ && ops==closure_ops) || stage_fits(stg,nop,ops,op_shapes,varying);
+                // Even a matching closure can read different C or W keys.
+                // Recheck its nonresident fields before sharing transfers.
+                whole=stage_fits(stg,nop,ops,op_shapes,varying);
                 if (whole) rounds=1;
                 else if (default_panel_ && cache_gw_host_ && gw_cache_words_)
                     rounds=plan_exchanges(stg,streams,local_panels,gw_cache_words_,

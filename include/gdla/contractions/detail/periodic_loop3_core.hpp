@@ -10,6 +10,7 @@
 #include <numeric>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <valarray>
 
 namespace gdla::contractions::periodic_detail {
@@ -283,7 +284,7 @@ public:
         received_.clear();
     }
 
-    std::size_t size() const { return received_.size(); }
+    bool covers(const Store<T>& input, const std::vector<Term>& terms, int slot) const;
     bool has(int from, int to, int rank, const Key& k) const {
         return from == rank ? sent_.count({to, k}) : received_.count(k);
     }
@@ -604,6 +605,20 @@ struct KeyHash {
         return h;
     }
 };
+
+// An atom grid can keep entire rows on other ranks. Only the keys
+// used by this rank in this stage need to be present. Check the new
+// stream every time, including after changes to screening or symmetry.
+template<class T>
+bool CpuHalo<T>::covers(const Store<T>& input, const std::vector<Term>& terms, int slot) const {
+    if (received_.size() + input.local.size() == input.owner.size()) return true;
+    std::unordered_set<Key, KeyHash> seen;
+    for (const auto& term : terms) {
+        const auto& k = term.input[slot];
+        if (seen.insert(k).second && !input.local.count(k) && !received_.count(k)) return false;
+    }
+    return true;
+}
 
 // Remote blocks that one rank reads in a stage, numbered once. Comparing
 // many splits of its terms then costs one array lookup per operand.

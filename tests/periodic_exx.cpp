@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <optional>
 
 namespace {
@@ -201,6 +202,32 @@ struct Setting {
     void set(const char* value) const { setenv(name, value, 1); }
     ~Setting() { if (saved) set(saved->c_str()); else unsetenv(name); }
 };
+
+// An atom grid need not replicate a complete field. A change of the
+// consumer's keys or of its operand slot must invalidate a partial hit.
+void check_cpu_halo_coverage() {
+    using Halo = CpuHalo<double>;
+    const Key here = key(0, 0, {});
+    const Key cached = key(0, 1, {});
+    const Key missing = key(1, 0, {});
+    Store<double> field;
+    field.owner = {{here, 0}, {cached, 1}, {missing, 1}};
+    field.local.emplace(here, RI::Tensor<double>({1}));
+    auto budget = std::make_shared<Halo::Budget>(2, Halo::Credit{1, 1});
+    Halo halo(budget);
+    std::vector<Term> terms(3);
+    terms[0].input[1] = here;
+    terms[1].input[1] = cached;
+    terms[2].input[1] = cached;
+    terms[0].input[2] = missing;
+    if (!halo.covers(field, {}, 1) || halo.covers(field, terms, 1) ||
+        !halo.receive(1, cached, 1, {1}) ||
+        !halo.covers(field, terms, 1) || halo.covers(field, terms, 2))
+        throw std::runtime_error("Incorrect rank-local EXX coverage");
+    terms.back().input[1] = missing;
+    if (halo.covers(field, terms, 1))
+        throw std::runtime_error("New exchange keys inherited stale coverage");
+}
 
 // Replace one field at a time, keeping the keys and placement unchanged.
 // An unrelated setter must not evict the other fields or retain a stale tile.
@@ -563,6 +590,7 @@ int main(int argc, char** argv) {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
+            check_cpu_halo_coverage();
             check_cpu_halos(rank, ranks);
             check_cpu_policy(rank, ranks);
             check_cpu_closures<double>(rank, ranks);
