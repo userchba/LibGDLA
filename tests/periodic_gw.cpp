@@ -2137,6 +2137,122 @@ void check_single_density_hermitian(int rank,int ranks,bool active_sectors) {
                         <<(active_sectors ? ", active sectors" : ", unrestricted")<<", restored="<<r1<<")"<<std::endl;
 }
 
+#if DDLA_HAS_GPU
+template<class T>
+void check_batch_gemm(MPI_Comm comm) {
+    using namespace periodic_detail;
+    auto ctx = make_gpu_context(comm, true);
+    auto q = ctx->queue();
+    auto check_one=[&](const char* mode_env, const char* stream_env) {
+        if (mode_env) setenv("LIBGDLA_PERIODIC_GW_BATCH", mode_env, 1);
+        else unsetenv("LIBGDLA_PERIODIC_GW_BATCH");
+        if (stream_env) setenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS", stream_env, 1);
+        else unsetenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS");
+        for (bool ta : {false, true})
+            for (bool tb : {false, true})
+                for (int extra_stride : {0, 2})
+                    for (double beta : {0.0, 1.0}) {
+                        const std::vector<std::array<int, 3>> shapes = {
+                            {3, 4, 5}, {2, 3, 4}, {3, 4, 5}, {4, 2, 3},
+                            {2, 3, 4}, {3, 4, 5}, {2, 5, 3}, {4, 2, 3},
+                            {5, 2, 4}, {3, 2, 6}, {1, 4, 3}, {6, 3, 2},
+                            {2, 2, 2}, {3, 3, 3}};
+                        const int n = int(shapes.size());
+                        std::size_t oa_tot = 0, ob_tot = 0, oc_tot = 0;
+                        std::vector<std::size_t> oa(n), ob(n), oc(n);
+                        std::vector<int> lda(n), ldb(n);
+                        for (int i = 0; i < n; ++i) {
+                            const auto [m, cols, k] = shapes[i];
+                            lda[i] = ta ? m : k;
+                            ldb[i] = (tb ? k : cols) + extra_stride;
+                            oa[i] = oa_tot; oa_tot += std::size_t(ta ? k : m) * lda[i];
+                            ob[i] = ob_tot; ob_tot += std::size_t(tb ? cols : k) * ldb[i];
+                            oc[i] = oc_tot; oc_tot += std::size_t(m) * cols;
+                        }
+                        std::vector<T> ha(oa_tot), hb(ob_tot), hc(oc_tot), ref(oc_tot);
+                        for (std::size_t i = 0; i < oa_tot; ++i)
+                            if constexpr (std::is_same_v<T, std::complex<double>>)
+                                ha[i] = T(double(int(i * 7 % 19) - 9) * 0.1, double(int(i * 5 % 13) - 6) * 0.1);
+                            else ha[i] = double(int(i * 7 % 19) - 9) * 0.1;
+                        for (std::size_t i = 0; i < ob_tot; ++i)
+                            if constexpr (std::is_same_v<T, std::complex<double>>)
+                                hb[i] = T(double(int(i * 11 % 23) - 11) * 0.1, double(int(i * 3 % 17) - 8) * 0.1);
+                            else hb[i] = double(int(i * 11 % 23) - 11) * 0.1;
+                        for (std::size_t i = 0; i < oc_tot; ++i) {
+                            T val{};
+                            if constexpr (std::is_same_v<T, std::complex<double>>)
+                                val = T(double(int(i * 13 % 29) - 14) * 0.1, double(int(i * 2 % 11) - 5) * 0.1);
+                            else val = double(int(i * 13 % 29) - 14) * 0.1;
+                            hc[i] = ref[i] = val;
+                        }
+                        for (int i = 0; i < n; ++i) {
+                            const auto [m, cols, k] = shapes[i];
+                            for (int r = 0; r < m; ++r)
+                                for (int c = 0; c < cols; ++c) {
+                                    T acc = T(beta) * ref[oc[i] + r * cols + c];
+                                    for (int p = 0; p < k; ++p) {
+                                        const T av = ha[oa[i] + (ta ? p * lda[i] + r : r * lda[i] + p)];
+                                        const T bv = hb[ob[i] + (tb ? c * ldb[i] + p : p * ldb[i] + c)];
+                                        acc += av * bv;
+                                    }
+                                    ref[oc[i] + r * cols + c] = acc;
+                                }
+                        }
+                        ddla::vector<T> da(q), db(q), dc(q);
+                        da.resize(oa_tot); db.resize(ob_tot); dc.resize(oc_tot);
+                        gpu::upload(oa_tot, ha.data(), da.data(), q);
+                        gpu::upload(ob_tot, hb.data(), db.data(), q);
+                        gpu::upload(oc_tot, hc.data(), dc.data(), q);
+                        BatchGemm<T> bg(q);
+                        bg.prepare(n, ta, tb);
+                        for (int i = 0; i < n; ++i)
+                            bg.add(shapes[i][0], shapes[i][1], shapes[i][2],
+                                   da.data() + oa[i], db.data() + ob[i], dc.data() + oc[i],
+                                   extra_stride ? ldb[i] : 0);
+                        bg.launch(T(beta));
+                        gpu::download(oc_tot, dc.data(), hc.data(), q);
+                        gpu::sync(q);
+                        double err = 0;
+                        for (std::size_t i = 0; i < oc_tot; ++i) err = std::max(err, double(std::abs(hc[i] - ref[i])));
+                        if (!(err < 1e-12)) throw std::runtime_error("Bucketed BatchGemm mismatch");
+                    }
+    };
+    const char* prev_mode = std::getenv("LIBGDLA_PERIODIC_GW_BATCH");
+    const std::string saved_mode = prev_mode ? prev_mode : "";
+    const bool had_prev_mode = prev_mode != nullptr;
+    const char* prev = std::getenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS");
+    const std::string saved = prev ? prev : "";
+    const bool had_prev = prev != nullptr;
+    check_one(nullptr, nullptr);
+    check_one("batched", "1");
+    check_one("batched", "4");
+    check_one("vbatched", nullptr);
+    setenv("LIBGDLA_PERIODIC_GW_BATCH", "bogus", 1);
+    {
+        bool rejected = false;
+        try { (void)periodic_detail::periodic_batch_use_vbatched(); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Invalid LIBGDLA_PERIODIC_GW_BATCH accepted");
+    }
+#if GDLA_HAS_CHI0_KERNELS
+    for (const char* bad : {"0", "9", "abc"}) {
+        setenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS", bad, 1);
+        bool rejected = false;
+        try { (void)periodic_detail::periodic_batch_stream_limit(); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Invalid LIBGDLA_PERIODIC_GW_BATCH_STREAMS accepted");
+    }
+#endif
+    unsetenv("LIBGDLA_PERIODIC_GW_BATCH");
+    const bool def_vb = periodic_detail::periodic_batch_use_vbatched();
+    if (had_prev_mode) setenv("LIBGDLA_PERIODIC_GW_BATCH", saved_mode.c_str(), 1);
+    else unsetenv("LIBGDLA_PERIODIC_GW_BATCH");
+    if (had_prev) setenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS", saved.c_str(), 1);
+    else unsetenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS");
+    std::cout << "BatchGemm default_vbatched=" << def_vb << " batched/vbatched scalar_bytes=" << sizeof(T) << " ok" << std::endl;
+}
+#endif
+
 int main(int argc,char** argv) {
     int level,rank,ranks;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&level);
@@ -2196,7 +2312,13 @@ int main(int argc,char** argv) {
                 schedule_invariance<std::complex<double>>(rank,ranks,period);
             }
         }
-        if (gpu && ranks==1) { streaming_panel<double>(rank,ranks); streaming_panel<std::complex<double>>(rank,ranks); }
+        if (gpu && ranks==1) {
+#if DDLA_HAS_GPU
+            check_batch_gemm<double>(MPI_COMM_WORLD);
+            check_batch_gemm<std::complex<double>>(MPI_COMM_WORLD);
+#endif
+            streaming_panel<double>(rank,ranks); streaming_panel<std::complex<double>>(rank,ranks);
+        }
 #if DDLA_HAS_GPU
         if (gpu && (ranks==2 || ranks==4) && std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") &&
             std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT"))=="row" &&
