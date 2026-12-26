@@ -161,6 +161,11 @@ class PeriodicDevice {
         gpu::upload(n,units_.data(),ones_.data(),queue_);
     }
 public:
+    bool uses_real_coeff() const noexcept { return real_c_; }
+    std::size_t real_batch_limit(std::size_t c_words) const noexcept {
+        return real_c_ && !resident_real_ && c_words
+            ? std::max<std::size_t>(1,real_limit/c_words) : SIZE_MAX;
+    }
     void use_real_coeff(bool enabled,bool resident) {
         resident_real_=resident;
         real_c_=enabled && GDLA_HAS_CHI0_KERNELS && std::is_same_v<T,std::complex<double>>;
@@ -299,6 +304,94 @@ public:
                     cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
                     apply.add(j*v,g.shape[1],p,tmp,g.ptr,h.ptr);
                 });
+    }
+
+    // Paired Pair11 across W keys: every term reads its own C, W, G+, and G-.
+    // The caller keeps the H outputs of one batch distinct, so the second
+    // GEMM accumulates both signs directly into H+/H- without partial buffers.
+    template<class Input,class Output,class PartnerG,class PartnerH>
+    void pair_batch_paired(const std::vector<Term>& batch,Input view,Output output,
+                           PartnerG other_g,PartnerH other_h) {
+        if (batch.empty()) return;
+        std::size_t words=0,packed=0;
+        int max_v=0;
+        for (const auto& t:batch) {
+            const auto& dims=view(C,t.input[0]).shape;
+            const auto v=view(W,t.input[1]).shape[1];
+            words+=std::size_t(dims[1])*dims[2]*v;
+            max_v=std::max(max_v,int(v));
+            if (real_c_ && !resident_real_) packed+=std::size_t(dims[0])*dims[1]*dims[2];
+        }
+        const bool real=(packed || resident_real_) && packed<=real_limit && max_v<=INT_MAX/2;
+        if (pending_pairs_==pair_args_.size() || words>tmp_.capacity() ||
+            (real && packed>real_panel_.capacity())) finish_pairs();
+        if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
+        tmp_.resize(words);
+        auto& slot=pair_args_[pending_pairs_];
+        if (!slot) slot.emplace(queue_);
+        if (real) {
+            if (packed>real_panel_.capacity()) real_panel_.reset();
+            real_panel_.resize(packed);
+            slot->prepare_real(queue_,batch.size());
+            profile.real_pair_terms+=batch.size();
+        } else slot->cw.prepare(batch.size(),true);
+        slot->apply.prepare(2*batch.size(),true);
+        auto* tmp=tmp_.data();
+        for (const auto& t:batch) {
+            const auto a=view(C,t.input[0]),b=view(W,t.input[1]),g=view(G,t.input[1]);
+            const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
+            if (real) slot->real->add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp,real_panel_.data(),a.real);
+            else slot->cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+            slot->apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
+            slot->apply.add(j*v,g.shape[1],p,tmp,other_g(t.input[1]),other_h(t.out).ptr);
+            tmp+=std::size_t(p)*j*v;
+        }
+        GWProductInterval timer{profile,stage_};
+        // Count the slot before launching so an exception after the
+        // first upload also drains the queue before the arenas unwind.
+        ++pending_pairs_;
+        if (real) slot->real->launch(queue_);
+        else slot->cw.launch();
+        slot->apply.launch(T(1));
+        if (real) count_flops(slot->real->product,slot->apply);
+        else count_flops(slot->cw,slot->apply);
+    }
+
+    // Cross-output Close22 for uniform shapes when W is read untransposed.
+    // The caller keeps output tiles w distinct within a batch so both signs
+    // accumulate directly into Sigma+/Sigma- with no partial buffer or reduce.
+    // Row-major [s*j,u] = C[v,s*j]^T * W[u,v]^T maps to col-major ('T','T').
+    template<class Input,class OutputPlus,class OutputMinus>
+    void close22_batch(const std::vector<Term>& batch,Input input,
+                       OutputPlus plus,OutputMinus minus) {
+        if (batch.empty()) return;
+        const auto [x0,y0,c0,w0]=input(batch.front());
+        const auto p0=plus(batch.front().out);
+        const auto u=w0.shape[0],v=w0.shape[1];
+        const auto p=p0.shape[0],s=p0.shape[1];
+        const auto j=x0.shape[2];
+        const std::size_t width=std::size_t(s)*j*u;
+        const std::size_t nt=batch.size()*width;
+        if (pending_pairs_==pair_args_.size() || nt>tmp_.capacity()) finish_pairs();
+        auto& slot=pair_args_[pending_pairs_];
+        if (!slot) slot.emplace(queue_);
+        if (nt>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
+        tmp_.resize(nt);
+        slot->cw.prepare(batch.size(),true,true);
+        slot->apply.prepare(2*batch.size(),false,true);
+        for (std::size_t i=0;i<batch.size();++i) {
+            const auto [x,y,c,w]=input(batch[i]);
+            auto* wc=tmp_.data()+i*width;
+            slot->cw.add(s*j,u,v,c.ptr,w.ptr,wc);
+            const auto& key=batch[i].out;
+            slot->apply.add(p,s,j*u,x.ptr,wc,plus(key).ptr);
+            slot->apply.add(p,s,j*u,y.ptr,wc,minus(key).ptr);
+        }
+        GWProductInterval timer{profile,stage_};
+        ++pending_pairs_;
+        slot->cw.launch();
+        slot->apply.launch(T(1));
+        count_flops(slot->cw,slot->apply);
     }
 
     // Closures with real C and W. A complex tile enters a real GEMM as twice
@@ -1347,8 +1440,59 @@ private:
             const bool here=owners_[Left].at(k)==rank_;
             return std::array<View,3>{(here?x:xh).view(k),(here?y:yh).view(k),source(Coeff,t.input[2])};
         };
-        std::vector<Term> panel;
         const auto max_jobs=std::min<std::size_t>(limit_,128);
+        if (!engine_.uses_real_coeff()) {
+            // Batch equal shapes across distinct outputs w without transposing W,
+            // synchronizing between W tiles, or allocating reduction partials.
+            // Assign each output's r-th occurrence to open[r] so every launch is
+            // duplicate-free in O(1) lookups without per-batch hash sets.
+            auto input_w=[&](const Term& t) {
+                const auto& k=t.input[0];
+                const bool here=owners_[Left].at(k)==rank_;
+                return std::array<View,4>{(here?x:xh).view(k),(here?y:yh).view(k),
+                                          source(Coeff,t.input[2]),source(Screened,t.out)};
+            };
+            auto plus_view=[&](const Key& w) {
+                return (owners_[Sigma].at(w)==rank_?sigma_.get():remote)->view(w);
+            };
+            auto minus_view=[&](const Key& w) {
+                return (owners_[Sigma].at(w)==rank_?&other_sigma:other_remote)->view(w);
+            };
+            struct ShapeState {
+                std::unordered_map<Key,std::size_t,KeyHash> round;
+                std::vector<std::vector<Term>> open;
+                std::size_t capacity=0;
+            };
+            std::map<std::array<std::size_t,5>,ShapeState> batches;
+            auto launch=[&](std::vector<Term>& terms) {
+                if (terms.empty()) return;
+                engine_.close22_batch(terms,input_w,plus_view,minus_view);
+                terms.clear();
+            };
+            local_terms(Stage::Close22,&slice,[&](const Term& t) {
+                if (!share_wc(Stage::Close22,true,inputs[Coeff]->direct,t.input[2])) return;
+                const auto& k=t.out;
+                const std::size_t u=aux_.at(k[0]),v=aux_.at(k[1]);
+                const std::size_t p=ao_.at(k[0]),s=ao_.at(k[1]),j=ao_.at(t.input[0][1]);
+                auto& state=batches[{u,v,p,s,j}];
+                if (!state.capacity) {
+                    const std::size_t n=s*j*u;
+                    state.capacity=std::clamp<std::size_t>((192u<<20)/sizeof(T)/n,1,max_jobs);
+                }
+                const std::size_t r=state.round[k]++;
+                if (r>=state.open.size()) state.open.resize(r+1);
+                auto& terms=state.open[r];
+                if (terms.empty()) terms.reserve(state.capacity);
+                terms.push_back(t);
+                if (terms.size()==state.capacity) launch(terms);
+            });
+            for (auto& [sig,state]:batches) for (auto& terms:state.open) launch(terms);
+            // A slice with no WC panels may still have queued X transposes.
+            engine_.finish_pairs(true);
+            engine_.release_work();
+            return;
+        }
+        std::vector<Term> panel;
         panel.reserve(max_jobs);
         std::size_t capacity=0;
         std::optional<Key> previous;
@@ -1882,32 +2026,52 @@ public:
 #endif
                     GWInterval local{profile().local_work};
                     const auto index=static_cast<std::size_t>(s);
-                    if (s==Stage::Pair11 && !partner) {
-                        // One sign: batch equal shapes across W keys. No two
-                        // GEMMs of one launch may write the same H tile, so a
-                        // term goes to the first open batch of its shape that
-                        // does not hold its tile yet.
-                        const auto capacity=std::min<std::size_t>(limit_,128);
-                        struct Batch { std::vector<Term> terms; std::set<Key> outs; };
-                        std::map<std::array<std::size_t,5>,std::vector<Batch>> batches;
-                        auto launch=[&](Batch& b) {
-                            engine_.pair_batch(b.terms,input,target);
-                            b.terms.clear(); b.outs.clear();
+                    if (s==Stage::Pair11 && !profile().folded_w) {
+                        // Batch equal shapes across W keys. No two GEMMs of one
+                        // launch may write the same H tile, so a term goes to
+                        // the first open batch of its shape without that output.
+                        // Assign each output's r-th occurrence to open[r] so every
+                        // launch is duplicate-free in O(1) lookups.
+                        const auto max_jobs=std::min<std::size_t>(limit_,128);
+                        struct ShapeState {
+                            std::unordered_map<Key,std::size_t,KeyHash> round;
+                            std::vector<std::vector<Term>> open;
+                            std::size_t capacity=0;
+                        };
+                        std::map<std::array<std::size_t,5>,ShapeState> batches;
+                        auto other_g=[&](const Key& k) {
+                            auto* src=owners_[Green].at(k)==rank_ ? partner : other_g_halo.get();
+                            return src->view(k).ptr;
+                        };
+                        auto other_view=[&](const Key& k) { return other_h->view(k); };
+                        auto launch=[&](std::vector<Term>& terms) {
+                            if (terms.empty()) return;
+                            if (partner) engine_.pair_batch_paired(terms,input,target,other_g,other_view);
+                            else engine_.pair_batch(terms,input,target);
+                            terms.clear();
                         };
                         try {
                             local_terms(s,slice,[&](const Term& t) {
                                 const auto& c=t.input[0];
                                 const auto& w=t.input[1];
-                                auto& open=batches[{aux_.at(c[0]),ao_.at(c[0]),ao_.at(c[1]),
-                                                    aux_.at(w[1]),ao_.at(w[1])}];
-                                auto b=std::find_if(open.begin(),open.end(),
-                                    [&](const Batch& x) { return !x.outs.count(t.out); });
-                                if (b==open.end()) b=open.emplace(open.end());
-                                b->terms.push_back(t);
-                                b->outs.insert(t.out);
-                                if (b->terms.size()==capacity) launch(*b);
+                                const std::size_t p=aux_.at(c[0]),i=ao_.at(c[0]),j=ao_.at(c[1]);
+                                const std::size_t v=aux_.at(w[1]),q=ao_.at(w[1]);
+                                auto& state=batches[{p,i,j,v,q}];
+                                if (!state.capacity) {
+                                    if (partner) {
+                                        const std::size_t words=i*j*v;
+                                        state.capacity=std::clamp<std::size_t>((192u<<20)/sizeof(T)/words,1,max_jobs);
+                                        state.capacity=std::min(state.capacity,engine_.real_batch_limit(p*i*j));
+                                    } else state.capacity=max_jobs;
+                                }
+                                const std::size_t r=state.round[t.out]++;
+                                if (r>=state.open.size()) state.open.resize(r+1);
+                                auto& terms=state.open[r];
+                                if (terms.empty()) terms.reserve(state.capacity);
+                                terms.push_back(t);
+                                if (terms.size()==state.capacity) launch(terms);
                             });
-                            for (auto& [sig,open]:batches) for (auto& b:open) launch(b);
+                            for (auto& [sig,state]:batches) for (auto& terms:state.open) launch(terms);
                             engine_.finish_pairs();
                         } catch (...) {
                             engine_.drain_pairs();
