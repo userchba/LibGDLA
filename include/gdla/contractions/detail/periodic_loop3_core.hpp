@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <valarray>
 
@@ -103,7 +105,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
 
     // Resolve ownership and dimensions only once per distinct operand.
     // The last panel stamp deduplicates a tile without a per-batch allocation.
-    struct Ref { std::size_t stamp = 0; int elements = 0; };
+    struct Ref { std::size_t stamp = 0; int elements = 0; std::size_t terms = 0; };
     struct Hash {
         std::size_t operator()(const Key& k) const noexcept {
             std::size_t h = 0;
@@ -113,19 +115,19 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
     };
     std::array<std::unordered_map<Key, Ref, Hash>, 3> refs;
     std::size_t stamp = 0;
-    std::size_t best = 1, required = 0;
+    std::size_t best = 1, required = 0, shortest = 0;
     std::uint64_t best_elements = 0;
     for (int chunk : {1, 2, 4, close22_walk_order}) {
         if (!remote_w && (chunk == 2 || chunk == 4)) continue;
         EvenSplit split(terms.size(), batches);
-        std::size_t pos = 0, end = 0, eligible = 0;
+        std::size_t pos = 0, end = 0, eligible = 0, steps = 0;
         std::uint64_t elements = 0;
-        std::size_t outputs = 0;
+        std::size_t outputs = 0, longest = 0;
         auto score = [&](std::size_t index) {
             if (pos == end) {
                 end = split.advance();
                 ++stamp;
-                outputs = 0;
+                outputs = longest = 0;
             }
             const auto& t = terms[index];
             for (int i = 0; i < 3; ++i) {
@@ -134,21 +136,31 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
                 auto& ref = it->second;
                 if (fresh && ops[i]->owner.at(k) != owner)
                     ref.elements = count(op_shapes[i](k));
-                if (ref.stamp == stamp) continue;
+                const bool seen = ref.stamp == stamp;
+                if (i == 1) longest = std::max(longest, ref.terms = seen ? ref.terms + 1 : 1);
+                if (seen) continue;
                 ref.stamp = stamp;
                 elements += ref.elements;
                 if (paired && i == 0) elements += ref.elements; // Only X has a second sign.
                 if (i == 1) ++outputs; // In Close22 the W key is the output key.
             }
-            if (++pos == end && outputs >= team) ++eligible;
+            if (++pos == end && outputs >= team) {
+                ++eligible;
+                // One thread takes a whole output. Eight outputs of four terms
+                // keep seven threads for eight steps, 32 single terms for five.
+                steps += (outputs + team - 1) / team * longest;
+            }
         };
         if (chunk == close22_walk_order) {
             for (std::size_t i = 0; i < terms.size(); ++i) score(i);
         } else {
             lanes.walk(chunk, score);
         }
-        if (chunk == 1) required = eligible;
-        if (chunk == 1 || (eligible >= required && elements < best_elements)) {
+        if (chunk == 1) {
+            required = eligible;
+            shortest = steps;
+        }
+        if (chunk == 1 || (eligible >= required && steps <= shortest && elements < best_elements)) {
             best_elements = elements;
             best = chunk;
         }
@@ -581,6 +593,154 @@ public:
         }
     }
 };
+
+struct KeyHash {
+    std::size_t operator()(const Key& k) const noexcept {
+        std::size_t h = 14695981039346656037ULL;
+        for (int v : k) {
+            h ^= static_cast<std::size_t>(static_cast<unsigned int>(v))
+                 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+// Remote blocks that one rank reads in a stage, numbered once. Comparing
+// many splits of its terms then costs one array lookup per operand.
+class RemoteReads {
+    struct Block { std::size_t words, copies; int source; std::size_t seen = 0; };
+    std::vector<Block> blocks_;
+    std::vector<std::array<int, 3>> reads_; // Per term, -1 for a local operand.
+    std::size_t pass_ = 0;
+public:
+    static constexpr std::size_t max_requests = 32768;
+    // cost(i, k) returns the words and the messages of one block.
+    template<class Bind, class Cost>
+    RemoteReads(int operands, const std::vector<Term>& terms, int rank, Bind bind, Cost cost) {
+        std::array<std::unordered_map<Key, int, KeyHash>, 3> ids;
+        // Bind the same readable directories as StageReads. Skip a resident
+        // field before hashing its keys or charging the exchange budget.
+        std::array<const Directory*, 3> owners{};
+        for (int i = 0; i < operands; ++i) owners[i] = bind(i);
+        reads_.reserve(terms.size());
+        for (const auto& t : terms) {
+            auto& read = reads_.emplace_back(std::array<int, 3>{-1, -1, -1});
+            for (int i = 0; i < operands; ++i) {
+                if (!owners[i]) continue;
+                const auto [it, fresh] = ids[i].try_emplace(t.input[i], -1);
+                if (fresh) {
+                    const int source = owners[i]->at(t.input[i]);
+                    if (source != rank) {
+                        const auto [words, copies] = cost(i, t.input[i]);
+                        it->second = int(blocks_.size());
+                        blocks_.push_back({words, copies, source});
+                    }
+                }
+                read[i] = it->second;
+            }
+        }
+    }
+    // Words received if the terms are taken in this order in equal exchanges.
+    // Empty if an exchange exceeds the budget or the request bounds.
+    std::optional<std::size_t> received(const std::vector<std::uint32_t>& order, std::size_t budget,
+                                        std::vector<std::vector<std::size_t>>& sends) {
+        EvenSplit split(order.size(), sends.size());
+        std::size_t pos = 0, total = 0;
+        for (auto& sent : sends) {
+            ++pass_;
+            std::size_t words = 0, requests = 0;
+            for (const auto end = split.advance(); pos < end; ++pos)
+                for (int id : reads_[order[pos]]) {
+                    if (id < 0 || blocks_[id].seen == pass_) continue;
+                    auto& block = blocks_[id];
+                    block.seen = pass_;
+                    words += block.words;
+                    requests += block.copies;
+                    sent[block.source] += block.copies;
+                    if (words > budget || requests > max_requests || sent[block.source] > max_requests) return {};
+                }
+            total += words;
+        }
+        return total;
+    }
+};
+
+// Split a stage into a power-of-two number of exchanges that each satisfy
+// the bounds on every rank. Return zero if even one local panel per exchange
+// is too large. Consecutive walk terms share operands, so the fewest
+// exchanges receive the least. In Close22 nearly every W reads all X blocks.
+// There, tile the terms by groups of W and by the cell of X, and keep the
+// tiling that receives the least. The streams then follow the exchanges.
+template<class Bind, class Cost>
+std::size_t plan_exchanges(Stage stage, std::vector<std::vector<Term>>& streams, std::size_t panels,
+                           std::size_t budget, Bind bind, Cost cost) {
+    const auto ranks = streams.size();
+    std::vector<RemoteReads> reads;
+    std::vector<std::vector<std::uint32_t>> order(ranks);
+    for (std::size_t r = 0; r < ranks; ++r) {
+        reads.emplace_back(operands(stage).count, streams[r], int(r), bind, cost);
+        order[r].resize(streams[r].size());
+        std::iota(order[r].begin(), order[r].end(), 0u);
+    }
+    auto received = [&](std::size_t rounds) -> std::optional<std::size_t> {
+        std::vector<std::vector<std::size_t>> sends(rounds, std::vector<std::size_t>(ranks));
+        std::size_t total = 0;
+        for (std::size_t r = 0; r < ranks; ++r) {
+            const auto words = reads[r].received(order[r], budget, sends);
+            if (!words) return {};
+            total += *words;
+        }
+        return total;
+    };
+    if (received(1)) return 1;
+    if (stage != Stage::Close22) {
+        for (std::size_t rounds = 2; rounds <= panels; rounds *= 2)
+            if (received(rounds)) return rounds;
+        return 0;
+    }
+
+    auto by_x = order;
+    std::vector<std::vector<std::uint32_t>> run(ranks); // Each W is one run of terms.
+    for (std::size_t r = 0; r < ranks; ++r) {
+        const auto& s = streams[r];
+        std::stable_sort(by_x[r].begin(), by_x[r].end(), [&](std::uint32_t a, std::uint32_t b) {
+            const Key &x = s[a].input[0], &y = s[b].input[0];
+            return std::make_pair(cell(x), x) < std::make_pair(cell(y), y);
+        });
+        run[r].resize(s.size());
+        for (std::size_t i = 1; i < s.size(); ++i) run[r][i] = run[r][i - 1] + (s[i].out != s[i - 1].out);
+    }
+    std::size_t best = 0, least = 0;
+    decltype(order) chosen;
+    for (std::size_t groups = 1; groups <= std::min<std::size_t>(panels, 16); groups *= 2) {
+        for (std::size_t r = 0; r < ranks; ++r) {
+            if (streams[r].empty()) continue;
+            const std::size_t runs = run[r].back() + 1;
+            std::vector<std::vector<std::uint32_t>> tile(groups);
+            for (auto i : by_x[r]) tile[run[r][i] * groups / runs].push_back(i);
+            order[r].clear();
+            for (const auto& t : tile) order[r].insert(order[r].end(), t.begin(), t.end());
+        }
+        for (std::size_t rounds = std::max<std::size_t>(groups, 2); rounds <= panels; rounds *= 2) {
+            const auto words = received(rounds);
+            if (!words) continue;
+            if (!best || *words < least) {
+                best = rounds;
+                least = *words;
+                chosen = order;
+            }
+            break;
+        }
+    }
+    if (best)
+        for (std::size_t r = 0; r < ranks; ++r) {
+            std::vector<Term> sorted;
+            sorted.reserve(streams[r].size());
+            for (auto i : chosen[r]) sorted.push_back(streams[r][i]);
+            streams[r] = std::move(sorted);
+        }
+    return best;
+}
 
 // Generalized sparse join supporting distinct left (A) and right (B) 3-index tensors
 // and all 5 canonical topologies (8 stages).

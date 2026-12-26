@@ -13,17 +13,6 @@
 
 namespace gdla::contractions::periodic_detail {
 
-struct KeyHash {
-    std::size_t operator()(const Key& k) const noexcept {
-        std::size_t h = 14695981039346656037ULL;
-        for (int v : k) {
-            h ^= static_cast<std::size_t>(static_cast<unsigned int>(v))
-                 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        }
-        return h;
-    }
-};
-
 struct PanelGroup {
     Key out;
     std::uint32_t begin;

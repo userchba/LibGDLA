@@ -31,10 +31,13 @@ absent. The sparse path enumerates the actual sums or differences. This
 shortcut only determines which blocks exist. The product kernels still
 accumulate all contributing terms.
 
-Loop3 keeps byte-balanced CPU ownership and 3D device ownership. The grid
-search scores rank loads before constructing the winning directory. χ₀
-uses the same atom grid or a translation plan that accounts for closure
-work, held C and the device output budget. Output sectors restrict final keys. Intermediate products may still
+Loop3 places intermediates and outputs on a 3D atom grid on host and device.
+A device accepts a rank load 25% above the mean. The host accepts 5%, and
+only a grid that keeps atom pairs on fewer ranks. Otherwise it balances
+bytes, as for the inputs. The grid search scores rank loads before
+constructing the winning directory. χ₀ uses the device grid or a translation
+plan that accounts for closure work, held C and the device output budget.
+Output sectors restrict final keys. Intermediate products may still
 require translations outside those sectors. Both solvers use the same
 capacity check in scalar elements, with separate host and device limits.
 
@@ -429,7 +432,7 @@ after the exchange, even if the next call reuses its plan.
 
 For single-density calls with default panel sizing, several local panels
 use the same packed coefficients. A stage that needs more than one
-[bounded exchange](#cpu-single-density-exchange) packs them again after
+[bounded exchange](#cpu-exchanges-per-stage) packs them again after
 each one.
 
 ### Paired periodic CPU self-energy
@@ -483,9 +486,10 @@ Close21 and Close12 is 128 terms to preserve the packed W·X budget.
 Other stages take the largest per-rank term count divided by 16
 (rounded down), clamped to 128–2048 terms. This lets a worker accumulate
 several products into the same output before switching tasks.
-When the stage does not fit, the default is still 32 terms with
-retention between exchanges. An explicit constructor width applies to
-both paths.
+When the complete directories do not fit, the planner tries [several
+exchanges](#cpu-exchanges-per-stage). If those do not fit either, the
+default is 32 terms with retention between exchanges. An explicit
+constructor width applies to both paths but rules out several exchanges.
 
 For example, with four MPI ranks per node,
 `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB=8192` allows up to 32 GiB per node
@@ -526,24 +530,28 @@ fails, Close22 and Close21 can still share inputs, but Close12 uses its
 own intermediate. No blocks are retained across calls.
 
 Close21 and Close12 can share a packed W·X product even when fewer
-outputs remain than OpenMP threads. With the default panel width, the
-paired transpose path subdivides a panel at W boundaries to keep the
-packed products for both signs within 32 MiB. A single W above this
-limit uses the worker-local fallback.
+outputs remain than OpenMP threads. With the default panel width, a
+panel is subdivided at W boundaries to keep the packed products within
+32 MiB. Above this limit every output would form W·X again. A single W
+above the limit still uses that worker-local fallback.
 
-#### CPU single-density exchange
+#### CPU exchanges per stage
 
-A call with one density, such as `cal_Sigmas()` for exchange, uses the
-same local panel limits for real and complex data, with or without output
-sectors. The outer OpenMP team stays active when a panel has fewer
-outputs than workers. With one rank there is nothing to exchange.
+Single densities, such as `cal_Sigmas()` for exchange, and signed pairs
+use the same local panel limits for real and complex data, with or
+without output sectors. The outer OpenMP team stays active when a panel
+has fewer outputs than workers. With one rank there is nothing to exchange.
 
 On several ranks each stage takes the smallest power-of-two number of
 exchanges for which every rank meets the cache budget and the
 32,768-request bounds. The planner counts only the remote blocks that a
-rank reads, again at 4 KiB or more each. Each exchange covers consecutive
-terms of the walk. When Close22 needs more than one exchange, it first
-sorts them by the lattice cell of X, because each W reads nearly all of X.
+rank reads, again at 4 KiB or more each, and both signs of a varying
+block. Each exchange covers consecutive terms of the walk. In Close22
+each W reads nearly all of X, so several exchanges tile its terms by up
+to 16 groups of W and by the lattice cell of X. The planner keeps the
+tiling that receives the least. Close22 also visits W by cell rather than
+by atom pair. Ranks that own different pairs then compute similar
+products between two exchanges instead of waiting for each other.
 Receive buffers are freed before the next exchange, so they stay within
 `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512). A larger
 budget reduces repeated transfers. If even one local panel per exchange
