@@ -415,6 +415,21 @@ int main(int argc, char **argv) {
         run_case(MPI_COMM_WORLD, use_gpu, "hetero_n11_c3", 11, ao, aux, 11.0, 3);
     }
 
+    // Column windows and C streamed from the host. Both follow from the device memory otherwise.
+    if (use_gpu) {
+        Basis ao, aux;
+        for (int i = 0; i < 16; ++i) { ao[i] = 4; aux[i] = 12; }
+        setenv("GDLA_SUPERATOM_WINDOWS", "3", 1);
+        run_case(MPI_COMM_WORLD, true, "windows_n16_c2", 16, ao, aux, 10.5, 2);
+        ao.clear(); aux.clear();
+        for (int i = 0; i < 11; ++i) { ao[i] = 3 + 2 * (i % 3); aux[i] = 7 + 4 * ((i + 1) % 3); }
+        setenv("GDLA_SUPERATOM_WINDOWS", "99", 1);
+        setenv("GDLA_SUPERATOM_HOST_C", "1", 1);
+        run_case(MPI_COMM_WORLD, true, "windows_host_c_n11_c3", 11, ao, aux, 11.0, 3);
+        unsetenv("GDLA_SUPERATOM_WINDOWS");
+        unsetenv("GDLA_SUPERATOM_HOST_C");
+    }
+
     // Case 2b: Multi-tau batched chi0 (B=3) matches single cal_chi0s to < 1e-12
     {
         Basis ao, aux;
