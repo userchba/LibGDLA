@@ -14,6 +14,7 @@ class PeriodicEXX : private PeriodicCWCG<T> {
     using Core::aux_basis;
     using P = periodic_detail::Pattern;
     using Store = periodic_detail::Store<T>;
+    using Trace = periodic_detail::CpuForceTrace<T>;
     using Verdict = periodic_detail::Verdict;
     using Tile = RI::Tensor<T>;
     using Key = periodic_detail::Key;
@@ -206,19 +207,29 @@ private:
     void compute_force(const Store& outer, bool save) {
         decltype(force) result;
         decltype(dHs) saved;
+        // Save requests can differ by rank. Every rank must follow the
+        // same exchange protocol even if only one retains its local dH.
+        int materialize = save;
+        if (Core::local_exchange())
+            MPI_Allreduce(MPI_IN_PLACE, &materialize, 1, MPI_INT, MPI_LOR, comm());
+        const bool direct = Core::local_exchange() && !materialize;
         for (int i = 0; i < 3; ++i) {
             const auto tag = component(i);
             Native h;
-            add(h, {p11, p12}, -1, tag, "", "");
-            add(h, {p21, p22},  1, tag, "", "");
-            add(h, {p22, p21},  1, "", "", tag);
-            inner(h, outer, &result[i], 0);
+            Trace left{outer, 0, {}};
+            Trace right{outer, 1, {}};
+            auto* a = direct ? &left : nullptr;
+            auto* b = direct ? &right : nullptr;
+            add(h, {p11, p12}, -1, tag, "", "", "", a);
+            add(h, {p21, p22},  1, tag, "", "", "", a);
+            add(h, {p22, p21},  1, "", "", tag, "", a);
+            inner(h, outer, &result[i], 0, a);
             if (save) saved[i][0].swap(h);
             h.clear();
-            add(h, {p22, p12}, -1, "", "", tag);
-            add(h, {p11, p21}, -1, "", tag, "");
-            add(h, {p12, p22},  1, "", tag, "");
-            inner(h, outer, &result[i], 1);
+            add(h, {p22, p12}, -1, "", "", tag, "", b);
+            add(h, {p11, p21}, -1, "", tag, "", "", b);
+            add(h, {p12, p22},  1, "", tag, "", "", b);
+            inner(h, outer, &result[i], 1, b);
             // The CPU policy controls retention separately for each field.
             if (Core::using_gpu()) Core::release_CW_halos(tag);
             if (save) saved[i][1].swap(h);
@@ -329,26 +340,25 @@ private:
         }
     }
 
-    T inner(const Native& h, const Store& outer, std::map<int, T>* atoms = nullptr, int end = 0) const {
+    T inner(const Native& h, const Store& outer, std::map<int, T>* atoms = nullptr, int end = 0,
+            const Trace* trace = nullptr) const {
         using namespace periodic_detail;
-        auto aligned = distribute_shaped(comm(), Core::rank(), Core::ranks(), Core::period(), [&](const Key& k) {
-            return shape(G, k, ao_basis(), aux_basis());
-        }, h, -1, &outer.owner);
+        Store aligned;
+        if (!trace || trace->materialized) {
+            aligned = distribute_shaped(comm(), Core::rank(), Core::ranks(), Core::period(), [&](const Key& k) {
+                return shape(G, k, ao_basis(), aux_basis());
+            }, h, -1, &outer.owner);
+        }
         Verdict v(comm());
         std::vector<T> sums;
         v.run([&] {
             sums.resize(atoms ? ao_basis().size() : 1);
             std::map<int, std::size_t> offsets;
             if (atoms) for (const auto& a : ao_basis()) offsets.emplace(a.first, offsets.size());
-            for (const auto& [k, t] : aligned.local) {
-                const auto& d = outer.local.at(k);
-                T part{};
-                for (int i = 0, n = count(t.shape); i < n; ++i) {
-                    if constexpr (std::is_same_v<T, double>) part += d.ptr()[i] * t.ptr()[i];
-                    else part += std::conj(d.ptr()[i]) * t.ptr()[i];
-                }
-                sums[atoms ? offsets.at(k[end]) : 0] += part;
-            }
+            if (trace)
+                for (const auto& [a, value] : trace->partial) sums[offsets.at(a)] += value;
+            for (const auto& [k, t] : aligned.local)
+                sums[atoms ? offsets.at(k[end]) : 0] += trace_block(outer.local.at(k), t);
         });
         v.agree();
         MPI_Allreduce(MPI_IN_PLACE, sums.data(), int(sums.size()), datatype<T>(), MPI_SUM, comm());

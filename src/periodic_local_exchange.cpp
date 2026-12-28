@@ -109,12 +109,12 @@ void CpuLocalStage::expand(int nop, std::vector<Term>& terms) const {
 }
 
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
-                                  const Directory& c, const Directory& v, const Directory& d,
-                                  const Directory& left, const Directory& right, const Directory& pair,
-                                  const Directory& out, const std::set<Key>& skipped,
+                                  const Directory& a, const Directory& b, const Directory& v,
+                                  const Directory& d, const CpuClosures& active,
+                                  const Directory& out, const std::set<Key>& skipped, const Directory* outer,
                                   std::size_t workspace, const std::vector<int>& nodes) {
     CpuExchangePlan plan;
-    plan.shared_left = &left == &right;
+    plan.shared_left = active.left && active.left == active.right;
     const Directory empty;
     BlockLinks readers(period, ao, d), contributors(period, ao, out);
     for (const auto& k : skipped) contributors.at(k).owner = -1;
@@ -126,13 +126,17 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
         const bool paired = build == Stage::Pair11;
         const int density = operands(build).varying;
         BlockLinks intermediate(period, ao, x);
+        const auto& c = build == Stage::RightCG ? b : a;
         visit_intermediate(build, c, paired ? v : d, paired ? d : empty, period, [&](const Term& t) {
             // The host plan prunes intermediates with no surviving closure.
             const int consumer = intermediate.owner(t.out);
             if (consumer >= 0) readers.at(t.input[density]).add(consumer);
         });
         for (auto stage : stages) {
-            visit_loop3(stage, c, c, v, d, x, empty, period, [&](const Term& t) {
+            if (stage == Stage::Close22 && !active.close22) continue;
+            if (stage == Stage::Close21 && !active.close21) continue;
+            if (stage == Stage::Close12 && build == Stage::LeftCG && !plan.shared_left) continue;
+            visit_loop3(stage, a, b, v, d, x, empty, period, [&](const Term& t) {
                 auto& output = contributors.at(t.out);
                 if (output.owner < 0) return;
                 auto& input = intermediate.at(t.input[0]);
@@ -146,12 +150,9 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
             avoided += double(n) * ao.at(k[0]) * ao.at(k[1]) * aux.at(center);
         }
     };
-    if (plan.shared_left) product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21, Stage::Close12});
-    else {
-        product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21});
-        product(Stage::RightCG, right, {Stage::Close12});
-    }
-    product(Stage::Pair11, pair, {Stage::Close11});
+    if (active.left) product(Stage::LeftCG, *active.left, {Stage::Close22, Stage::Close21, Stage::Close12});
+    if (active.right && !plan.shared_left) product(Stage::RightCG, *active.right, {Stage::Close12});
+    if (active.pair) product(Stage::Pair11, *active.pair, {Stage::Close11});
 
     // Fan out D from the first recipient on a remote node. Reduce K
     // in the opposite direction. Relays already need the block, so this
@@ -159,14 +160,23 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
     std::vector<Delivery> send_d, send_k, local_d, local_k;
     std::vector<int> relay(ranks);
     std::vector<std::size_t> traffic(ranks);
-    std::vector<std::size_t> extra(ranks);
+    std::vector<std::size_t> density(ranks), partials(ranks), trace(ranks);
     std::size_t largest = 0;
     double partial = 0;
-    auto route = [&](const Directory& owners, BlockLinks& participants, bool sum) {
-        for (const auto& [k, owner] : owners) {
+    auto route = [&](const Directory& owners, BlockLinks& participants, bool output) {
+        for (const auto& [k, home] : owners) {
             auto& peers = participants.at(k).peers;
             if (peers.empty()) continue;
             const auto words = ao.at(k[0]) * ao.at(k[1]);
+            int owner = home;
+            if (output) {
+                for (int p : peers) if (p != home) partials[p] += words;
+                if (outer) {
+                    const auto it = outer->find(k);
+                    if (it == outer->end()) continue;
+                    owner = it->second;
+                }
+            }
             std::sort(peers.begin(), peers.end());
             if (!nodes.empty()) {
                 // Rotate the inter-node work among the actual participants,
@@ -179,8 +189,8 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
             }
             for (const int peer : peers) {
                 if (owner == peer) continue;
-                if (words > workspace - extra[peer]) return false;
-                extra[peer] += words;
+                if (!output) density[peer] += words;
+                else if (outer) trace[peer] += words;
                 largest = std::max(largest, words);
                 int root = owner;
                 if (!nodes.empty() && nodes[owner] != nodes[peer]) {
@@ -188,24 +198,39 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
                     if (r == peer) traffic[peer] += words;
                     else root = r;
                 }
-                if (sum) {
+                if (output) {
                     partial += words;
-                    (root == owner ? send_k : local_k).push_back({k, peer, root, words});
+                    auto& edges = root == owner ? send_k : local_k;
+                    if (outer) edges.push_back({k, root, peer, words});
+                    else edges.push_back({k, peer, root, words});
                 } else (root == owner ? send_d : local_d).push_back({k, root, peer, words});
             }
         }
-        return true;
     };
-    if (!route(d, readers, false) || !route(out, contributors, true) || partial >= avoided) return plan;
-    // Remote D and partial K can coexist. The remaining stage workspace
-    // is reused for either packing or the existing C/V panel exchanges.
-    const auto spare = workspace - *std::max_element(extra.begin(), extra.end());
+    route(d, readers, false);
+    route(out, contributors, true);
+    if (partial >= avoided) return plan;
+    // Release inner D replicas before receiving the outer density.
+    // Partial output blocks survive both phases.
+    auto spare = workspace;
+    for (int r = 0; r < ranks; ++r) {
+        const auto copies = std::max(density[r], trace[r]);
+        if (copies >= workspace || partials[r] >= workspace - copies) return plan;
+        spare = std::min(spare, workspace - copies - partials[r]);
+    }
     if (!spare || largest > spare) return plan;
     plan.stage_words = spare;
     pack(plan.density, send_d, rank, ranks, spare, false);
     pack(plan.density, local_d, rank, ranks, spare, true);
-    pack(plan.result, local_k, rank, ranks, spare, false);
-    pack(plan.result, send_k, rank, ranks, spare, !local_k.empty());
+    if (outer) {
+        // Reverse the reduction. Each contributor reads the outer tile
+        // and contracts its own partial dH, including on relay ranks.
+        pack(plan.result, send_k, rank, ranks, spare, false);
+        pack(plan.result, local_k, rank, ranks, spare, true);
+    } else {
+        pack(plan.result, local_k, rank, ranks, spare, false);
+        pack(plan.result, send_k, rank, ranks, spare, !local_k.empty());
+    }
     return plan;
 }
 

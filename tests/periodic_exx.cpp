@@ -153,6 +153,9 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
         compare(solver.dHs[i][j], ref.dHs[i][j], err);
         err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
     }
+    solver.cal_force(field<T>(G, 19, rank, ranks));
+    for (int i = 0; i < 3; ++i) for (int j : {0,1})
+        err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
     ref.post_2D.saves["Ds_"] = original;
     ref.cal_force();
     solver.cal_force();
@@ -402,6 +405,26 @@ void check_cpu_policy(int rank, int ranks) {
                          << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
 }
 
+void check_exx_panels() {
+    // A communication round ends inside a W run. Do not read beyond
+    // the resident input range even if the next panel shares its key.
+    std::vector<Term> terms(9000);
+    for (int i = 0; i < 9000; ++i) terms[i].input[1][0] = i / 3;
+    RI::Tensor<double> x({1, 1, 1});
+    RI::Tensor<double> w({1, 1});
+    auto get = [&](int slot, const Key&) -> const auto& { return slot ? w : x; };
+    if (exx_panel_end<double>(Stage::LeftCG, terms, 0, 9000, true, get) != 8192 ||
+        exx_panel_end<double>(Stage::Close21, terms, 0, 9000, true, get) != 8193 ||
+        exx_panel_end<double>(Stage::Close21, terms, 0, 9000, false, get) != 192 ||
+        exx_panel_end<double>(Stage::Close12, terms, 0, 8192, true, get) != 8192)
+        throw std::runtime_error("Incorrect EXX compute panel boundary");
+    // A 16 MiB packed product permits two distinct W keys per panel.
+    x = RI::Tensor<double>({1, 128, 128});
+    w = RI::Tensor<double>({128, 128});
+    if (exx_panel_end<double>(Stage::Close21, terms, 3, 9000, true, get) != 9)
+        throw std::runtime_error("EXX compute panel exceeded W*X budget");
+}
+
 void check_local_schedule() {
     std::vector<Term> input;
     for (int i = 0; i < 8; ++i)
@@ -435,8 +458,8 @@ void check_exchange_rounds(int rank, int ranks) {
         }
     }
     auto plan = [&](std::size_t words) {
-        return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, resident, resident,
-                                 x, x, x, resident, {}, words, {});
+        return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, c, resident, resident,
+                                 {&x, &x, &x, true, true}, resident, {}, nullptr, words, {});
     };
     const auto routes = plan(53);
     if (routes.stage_words != 3 || routes.density.size() != 9 || routes.result.size() != 9 ||
@@ -479,8 +502,8 @@ void check_node_exchange(int rank, int ranks) {
             x[key(i,j,{})] = 1 + 2*((i+j)%2);
         }
     }
-    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home,
-                                        x, x, x, home, {}, 35, nodes);
+    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home, home,
+                                        {&x, &x, &x, true, true}, home, {}, nullptr, 35, nodes);
     auto check_route = [&](const auto& route) {
         std::array<int,2> words{};
         for (const auto& round : route)
@@ -598,6 +621,38 @@ void check_local_exchange(int rank, int ranks) {
             (ranks == 4 && words[1] == replicated))
             throw std::runtime_error("Incorrect selective CPU exchange");
         if (!rank) std::cout << "Local EXX D/K words " << words[1] << '/' << words[2] << std::endl;
+    }
+    // Differentiate one side at a time. Removing a coefficient row
+    // makes the two CG supports distinct even with a dense potential.
+    auto dc = c;
+    dc.erase(4);
+    for (auto* s : {&reference, &solver}) {
+        s->set_Ds(d);
+        s->set_dCs({dc, c, dc});
+        s->set_dVs({v, v, v});
+    }
+    reference.cal_force(true);
+    density_words = partial_words = 0;
+    solver.cal_force(true);
+    std::array<int, 2> force_words{density_words, partial_words};
+    MPI_Allreduce(MPI_IN_PLACE, force_words.data(), 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if (!force_words[0] || !force_words[1])
+        throw std::runtime_error("Signed derivatives bypassed local exchange");
+    for (int i = 0; i < 3; ++i)
+        for (int end : {0, 1}) compare_local(solver.dHs[i][end], reference.dHs[i][end]);
+    auto outer = d;
+    outer.erase(7);
+    for (auto& [a,row] : outer) for (auto& [b,t] : row) t.ptr()[0] -= .375;
+    reference.cal_force(outer);
+    density_words = partial_words = 0;
+    solver.cal_force(outer);
+    if (partial_words) throw std::runtime_error("Force-only trace sent partial dH");
+    for (int i = 0; i < 3; ++i) {
+        for (int end : {0, 1})
+            if (!solver.dHs[i][end].empty()) throw std::runtime_error("Stale saved derivative");
+        for (const auto& [a, value] : reference.force[i])
+            if (!(std::abs(solver.force[i].at(a) - value) < 1.e-10))
+                throw std::runtime_error("Incorrect local force contraction");
     }
     scratch.set("0");
     setup(solver, "1");
@@ -828,6 +883,7 @@ int main(int argc, char** argv) {
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
             check_cpu_halo_coverage();
+            check_exx_panels();
             check_local_schedule();
             check_exchange_rounds(rank, ranks);
             check_node_exchange(rank, ranks);

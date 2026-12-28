@@ -452,39 +452,38 @@ std::size_t wx_panel_end(Stage stage,const std::vector<Term>& terms,
     return end;
 }
 
-// As on the resident GPU path, each W key determines X in Close21/12.
-// Build a read-only panel before distributing outputs across workers.
-// Close22 has no such invariant. Keep the worker-local path when there
-// is no reuse or the combined signed payload would exceed 32 MiB.
-template<class T, class Tasks, class Get>
-auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int signs, bool enabled) {
-    using Tile = RI::Tensor<T>;
-    std::map<Key, std::array<std::vector<T>, 2>> wx;
-    const bool reverse = stage == Loop3Stage::Close12;
-    if (!enabled || operands(stage).reuse != Reuse::WX) return wx;
-    struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
-    std::vector<Job> jobs;
-    std::size_t available = wx_capacity<T>(signs);
-    std::size_t terms = 0;
-    for (const auto& task : tasks) {
-        for (auto t : task.terms) {
-            ++terms;
-            const auto& key = t->input[1];
-            auto [it, fresh] = wx.try_emplace(key);
-            if (!fresh) continue;
-            const auto& x = get(0, t->input[0]);
-            const auto& w = get(1, key);
-            const auto words = wx_words(reverse,x,w);
-            if (words > available) return decltype(wx){};
-            available -= words;
-            for (int i = 0; i < signs; ++i)
-                jobs.push_back({&get(0, t->input[0], i != 0), &w, &it->second[i]});
+// With all inputs resident, compute across adjacent EXX panels within
+// the same MPI round. Bound grouping metadata and keep complete W runs
+// together, subject to the independent 32 MiB packing limit.
+template<class T, class Get>
+std::size_t exx_panel_end(Stage stage, const std::vector<Term>& terms,
+                          std::size_t begin, std::size_t end, bool combine, const Get& get) {
+    const auto limit = combine ? 8192u : gw_local_panel(stage, terms.size());
+    auto next = begin + std::min(limit, end - begin);
+    if (operands(stage).reuse != Reuse::WX) return next;
+    if (combine) {
+        while (next < end && terms[next].input[1] == terms[next-1].input[1]) ++next;
+    } else {
+        // Preserve the original replay window for one worker.
+        std::size_t runs = 0;
+        for (next = begin; next < end; ++next) {
+            if (next > begin && terms[next-1].input[1] == terms[next].input[1]) continue;
+            if (++runs > 64) break;
         }
     }
-    if (wx.size() == terms) return decltype(wx){};
-    std::exception_ptr error;
-    #pragma omp parallel
-    {
+    return wx_panel_end<T>(stage, terms, begin, next, 1, get);
+}
+
+template<class T>
+struct WxPanel {
+    using Tile = RI::Tensor<T>;
+    struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
+    std::map<Key, std::array<std::vector<T>, 2>> blocks;
+    std::vector<Job> jobs;
+
+    // Called collectively inside the output team. The worksharing
+    // barrier publishes all packed products before the first closure.
+    void pack(bool reverse, std::exception_ptr& error) const {
         std::vector<T> tmp;
         #pragma omp for schedule(dynamic)
         for (std::size_t i = 0; i < jobs.size(); ++i) {
@@ -499,8 +498,36 @@ auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int s
             }
         }
     }
-    if (error) std::rethrow_exception(error);
-    return wx;
+};
+
+// As on the resident GPU path, each W key determines X in Close21/12.
+// Build a read-only panel before distributing outputs across workers.
+// Close22 has no such invariant. Keep the worker-local path when there
+// is no reuse or the combined signed payload would exceed 32 MiB.
+template<class T, class Tasks, class Get>
+WxPanel<T> shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int signs, bool enabled) {
+    WxPanel<T> panel;
+    const bool reverse = stage == Loop3Stage::Close12;
+    if (!enabled || operands(stage).reuse != Reuse::WX) return panel;
+    std::size_t available = wx_capacity<T>(signs);
+    std::size_t terms = 0;
+    for (const auto& task : tasks) {
+        for (auto t : task.terms) {
+            ++terms;
+            const auto& key = t->input[1];
+            auto [it, fresh] = panel.blocks.try_emplace(key);
+            if (!fresh) continue;
+            const auto& x = get(0, t->input[0]);
+            const auto& w = get(1, key);
+            const auto words = wx_words(reverse,x,w);
+            if (words > available) return {};
+            available -= words;
+            for (int i = 0; i < signs; ++i)
+                panel.jobs.push_back({&get(0, t->input[0], i != 0), &w, &it->second[i]});
+        }
+    }
+    if (panel.blocks.size() == terms) return {};
+    return panel;
 }
 
 // Missing reverse keys and self-mirrors must be evaluated directly.

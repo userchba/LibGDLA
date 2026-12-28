@@ -973,7 +973,7 @@ private:
     // A CWCG call replaces its output with all four attachments of the same
     // C, W and G. EXX derivatives and density increments use general Loop3,
     // even when their input directories happen to match a cached CWCG plan.
-    enum class Operation { Replace, Accumulate, CWCG };
+    enum class Operation { Replace, Accumulate, Derivative, CWCG };
 
     // Single-density Hermitian mirroring works for both unrestricted and active
     // output sectors (and both real and complex tensors when C is real). Only
@@ -1093,7 +1093,8 @@ private:
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
                  double fac_add, Operation operation, bool download, Native* out_host,
-                 const Input* partner = nullptr, Native* other_out = nullptr) {
+                 const Input* partner = nullptr, Native* other_out = nullptr,
+                 periodic_detail::CpuForceTrace<T>* trace = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
 
@@ -1134,7 +1135,7 @@ private:
         // Agree collectively on accumulation mode so ranks with zero local prior
         // blocks participate identically in ownership pinning and host commit.
         bool accumulate_into_result = false;
-        if (operation == Operation::Accumulate && out_host) {
+        if ((operation == Operation::Accumulate || operation == Operation::Derivative) && out_host) {
             int has_existing = 0;
             for (const auto& [a, row] : *out_host) {
                 for (const auto& [br, tile] : row) {
@@ -1704,9 +1705,10 @@ private:
                     p.right_id = left;
             }
         }
-        const bool local = cpu_local_ && cwcg && !partner && !sectors.active();
+        const bool derivative = operation == Operation::Derivative;
+        const bool local = cpu_local_ && (cwcg || derivative) && !partner && !sectors.active();
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local, derivative, trace);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1812,7 +1814,7 @@ private:
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
                      const Input* partner, Native* other_out, bool restricted, bool single_mirror,
-                     bool local_exx) {
+                     bool local_exx, bool derivative, periodic_detail::CpuForceTrace<T>* trace) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1867,25 +1869,29 @@ private:
         // The full host plan already keys on C, V and D support and ownership.
         // A new density with identical keys can still change mirror eligibility.
         CpuExchangePlan* exchange = nullptr;
+        // Derivative supports and signed subsets change between calls.
+        // Leave the reusable forward plan intact across a force evaluation.
+        std::optional<CpuExchangePlan> transient;
         Local copies;
         if (local_exx) {
-            // A sparse right product may have a different directory even
-            // after the density passes the Hermitian check.
-            int right = -1;
-            int pair = -1;
+            CpuClosures active;
             for (const auto& p : patterns) {
-                if (p.right_id >= 0) right = p.right_id;
-                if (p.pair_id >= 0) pair = p.pair_id;
+                if (p.right_id >= 0) active.right = &interms.at(p.right_id).dir;
+                if (p.pair_id >= 0) active.pair = &interms.at(p.pair_id).dir;
+                if (p.left_id >= 0) {
+                    active.left = &interms.at(p.left_id).dir;
+                    if (p.cp.topology == Topology::Close21) active.close21 = true;
+                    if (p.cp.topology == Topology::Close22) active.close22 = true;
+                }
             }
-            const int left = gw.left_id;
-            auto& saved = gw_host_plan_->exchange[single_mirror];
-            if (!saved || saved->shared_left != (left == right)) {
+            auto& saved = derivative ? transient : gw_host_plan_->exchange[single_mirror];
+            if (!saved || saved->shared_left != (active.left && active.left == active.right)) {
                 CpuExchangePlan next;
                 verdict.run([&] {
                     next = plan_cpu_exchange(rank_, ranks_, period_, left_[1], left_[0],
-                        gw.a->store.owner, gw.w->store.owner, gw.g->store.owner,
-                        interms.at(left).dir, interms.at(right).dir, interms.at(pair).dir,
-                        result_store.owner, skipped, gw_cache_words_, cpu_nodes_);
+                        gw.a->store.owner, gw.b->store.owner, gw.w->store.owner, gw.g->store.owner, active,
+                        result_store.owner, skipped, trace ? &trace->outer.owner : nullptr,
+                        gw_cache_words_, cpu_nodes_);
                 });
                 verdict.agree();
                 saved = std::move(next);
@@ -1964,7 +1970,7 @@ private:
                     op_shapes[varying].copies = &copies;
                 }
             }
-            auto* schedule = exchange && cpu_halo_budget_
+            auto* schedule = exchange && !derivative && cpu_halo_budget_
                 ? &exchange->stages[static_cast<std::size_t>(stg)] : nullptr;
             if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
                                                target_shape, patterns.front().b->direct, verdict)) return;
@@ -2216,6 +2222,20 @@ private:
         }
         if (exchange) {
             copies.clear();
+            if (trace) {
+                const auto& outer = trace->outer;
+                exchange_tiles(comm_->value, verdict, exchange->result, out_shape, outer.local, copies, false);
+                verdict.run([&] {
+                    for (const auto& [k, tile] : result_store.local) {
+                        const auto owner = outer.owner.find(k);
+                        if (owner == outer.owner.end()) continue;
+                        const auto& source = owner->second == rank_ ? outer.local : copies;
+                        trace->partial[k[trace->end]] += fac_add * trace_block(source.at(k), tile);
+                    }
+                });
+                verdict.agree();
+                return;
+            }
             // Sum complete local contributions before reconstructing a mirror.
             // No partial or trial-density values survive the invocation.
             exchange_tiles(comm_->value, verdict, exchange->result, out_shape,
@@ -2243,6 +2263,7 @@ private:
             }
             restored_sigma_=skipped.size();
         }
+        if (trace) trace->materialized = true;
         write_output_host(result_store, fac_add, accumulate_into_result, out_host, verdict);
         if (partner) {
             // Both Native objects are private to the caller until every rank succeeds.
@@ -2252,6 +2273,16 @@ private:
             });
             verdict.agree();
         }
+    }
+
+    // A single worker has no team startup to amortize. Keep the
+    // smaller windows to avoid churning large temporary W*X buffers.
+    bool combine_exx_panels() const {
+#ifdef _OPENMP
+        return cpu_exx_ && default_panel_ && omp_get_max_threads() > 1;
+#else
+        return false;
+#endif
     }
 
     template<class TargetShape>
@@ -2376,17 +2407,20 @@ private:
             const auto real_c=std::is_same_v<T,std::complex<double>> && short_panels && coefficient_stage(stage)
                 ? pack_real_coefficients(streams[rank_],local.end(),splits[rank_].end(),get)
                 : RealCoefficients{};
-            for (std::size_t panel=0;panel<panels;++panel) {
-                auto begin=local.end();
-                const auto end=local.advance();
-                while (begin<end) {
-                    // Uncut, a panel above the packing limit would form W*X
-                    // again for every output.
-                    const auto next=default_panel_ && cache_gw_host_ && operands(stage).reuse==Reuse::WX
-                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,other_target ? 2 : 1,get) : end;
+            const bool combine = staged && combine_exx_panels();
+            const auto batches = combine ? 1 : panels;
+            for (std::size_t batch = 0; batch < batches; ++batch) {
+                auto begin = local.end();
+                const auto end = combine ? splits[rank_].end() : local.advance();
+                while (begin < end) {
+                    auto next = end;
+                    if (combine)
+                        next = exx_panel_end<T>(stage, streams[rank_], begin, end, combine, get);
+                    else if (default_panel_ && cache_gw_host_ && operands(stage).reuse == Reuse::WX)
+                        next = wx_panel_end<T>(stage, streams[rank_], begin, end, other_target ? 2 : 1, get);
                     compute_panel_cpu(stage,nop,streams[rank_],begin,next,result,out_shape,
                                       other_target,direct,real_c,short_panels || staged,get);
-                    begin=next;
+                    begin = next;
                 }
             }
             for (auto& sign : received)
@@ -2431,21 +2465,9 @@ private:
             schedule.expand(nop, terms);
             const auto real_c = std::is_same_v<T,std::complex<double>> && coefficient_stage(stage)
                 ? pack_real_coefficients(terms, 0, terms.size(), get) : RealCoefficients{};
-            const bool wx = operands(stage).reuse == Reuse::WX;
-            const auto width = gw_local_panel(stage, terms.size());
+            const bool combine = combine_exx_panels();
             for (std::size_t begin = 0; begin < terms.size();) {
-                auto end = std::min(terms.size(), begin + width);
-                if (wx) {
-                    // A fixed term count can leave only one or two independent
-                    // W*X products for the team. Group whole W runs, still
-                    // respecting the 32 MiB limit on packed products.
-                    std::size_t runs = 0;
-                    for (end = begin; end < terms.size(); ++end) {
-                        if (end != begin && terms[end-1].input[1] == terms[end].input[1]) continue;
-                        if (++runs > 64) break;
-                    }
-                    end = wx_panel_end<T>(stage, terms, begin, end, 1, get);
-                }
+                const auto end = exx_panel_end<T>(stage, terms, begin, terms.size(), combine, get);
                 compute_panel_cpu(stage, nop, terms, begin, end, target, out_shape,
                                   nullptr, direct, real_c, true, get);
                 begin = end;
@@ -2467,15 +2489,21 @@ private:
                            [[maybe_unused]] bool short_panels, const Get& get) const {
         using namespace periodic_detail;
         if (begin == end) return;
-        std::map<Key, std::vector<const Term*>> groups;
-        for (auto i=begin;i<end;++i) groups[terms[i].out].push_back(&terms[i]);
+        // Each output belongs to one worker. Preserve the product order
+        // within a block without constructing and copying a second task list.
         struct Task { Tile* first; Tile* second; std::vector<const Term*> terms; };
         std::vector<Task> tasks;
-        tasks.reserve(groups.size());
-        for (auto& [k, terms] : groups) {
-            auto& target = result.local.try_emplace(k, out_shape(k)).first->second;
-            Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
-            tasks.push_back({&target, second, std::move(terms)});
+        std::unordered_map<Key, std::size_t, KeyHash> index;
+        index.reserve(std::min(end - begin, result.owner.size()));
+        for (auto i = begin; i < end; ++i) {
+            const auto& k = terms[i].out;
+            const auto [it, fresh] = index.try_emplace(k, tasks.size());
+            if (fresh) {
+                auto& target = result.local.try_emplace(k, out_shape(k)).first->second;
+                Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
+                tasks.push_back({&target, second, {}});
+            }
+            tasks[it->second].terms.push_back(&terms[i]);
         }
         // Keep the outer team active even on a short tail so OpenMP BLAS
         // does not start a full team for every small product.
@@ -2488,14 +2516,18 @@ private:
         const bool reverse = stage == Stage::Close12;
         // A panel can have fewer outputs than workers while still sharing
         // W*X across several of those outputs.
-        const auto wx = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
-                                           cache_gw_host_ && tasks.size() > 1);
+        const auto panel = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
+                                             cache_gw_host_ && tasks.size() > 1);
+        const auto& wx = panel.blocks;
+        std::exception_ptr pack_error;
         std::exception_ptr worker_error;
         #pragma omp parallel if(split || !wx.empty())
         {
+            if (!wx.empty()) panel.pack(reverse, pack_error);
             ProductScratch<T> scratch, other_scratch;
-            #pragma omp for schedule(dynamic)
+            #pragma omp for schedule(dynamic) nowait
             for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
+                if (pack_error) continue;
                 try {
                     auto& [target, second, terms] = tasks[ti];
                     for (const Term* t : terms) {
@@ -2530,6 +2562,7 @@ private:
                 }
             }
         }
+        if (pack_error) std::rethrow_exception(pack_error);
         if (worker_error) std::rethrow_exception(worker_error);
     }
 
