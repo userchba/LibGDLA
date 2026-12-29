@@ -686,6 +686,24 @@ The automatic route requires 80% coverage in each field, or at least 60%
 in C with complete W and G fields, verified symmetry and both triangular
 closures. It also checks workspace on every rank.
 
+### Compressed far blocks of W
+
+`GDLA_SIGMA_FAR_RANK=<r>` (default 0, off) contracts the blocks of W between
+atoms that C does not couple in `r` functions per atom. All other blocks stay
+exact. It applies to the super-atom path on GPUs. This is an approximation,
+so compare the quasiparticle energies with a run without it.
+
+- The functions come from the first W that is contracted with a set of
+  coefficients and stay until C or `r` changes. In a time loop, start with
+  the smallest time.
+- It pays when many atom pairs are far. For hBN with 22 orbitals and about
+  210 auxiliary functions per atom, far pairs are 55% with 288 atoms and 77%
+  with 576 atoms.
+- hBN with 288 atoms and `r = 36`: the gap changes by 0.4 meV and states from
+  10 eV below to 10 eV above zero by at most 6 meV. Above 20 eV the error
+  reaches 0.3 eV and more. With `r = 64` the first two numbers are 0.04 and
+  2 meV, but nothing is gained in time.
+
 ## Checking a change
 
 1. For multi-rank Γ GPU runs, assign distinct local devices and build with

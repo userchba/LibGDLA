@@ -10,6 +10,7 @@
 #include "detail/rccl_panels.hpp"
 #endif
 #include "detail/panel_offsets.hpp"
+#include <RI/global/Lapack_Interface-Contiguous.h>
 #include <RI/global/Tensor.hpp>
 #include <algorithm>
 #include <array>

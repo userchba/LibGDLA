@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -295,6 +296,81 @@ void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
     }
 }
 
+double random_val(int tag, int a, int b, size_t k) { // splitmix64, full rank
+    std::uint64_t x = (std::uint64_t(tag) << 52) ^ (std::uint64_t(a) << 40) ^ (std::uint64_t(b) << 28) ^ k;
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return double((x ^ (x >> 31)) >> 11) / 9007199254740992.0 - 0.5;
+}
+
+// GDLA_SIGMA_FAR_RANK against the contraction of the full W. The far blocks are A_I d A_J^T with two
+// columns in A, so two functions per atom are exact, one is not, and a full basis is exact for any W.
+void run_far_w_case(MPI_Comm comm, const std::string &name, int n, const Basis &ao, const Basis &aux,
+                    double rcut2, int cluster_size) {
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const auto pos = make_positions(n, false);
+    const Cell zero{0, 0, 0};
+    Native C, W[3], G[2]; // two W with the same far space, one without
+    int n_far = 0;
+    for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) {
+        const bool near = a == b || dist2(pos.at(a), pos.at(b)) <= rcut2;
+        n_far += !near;
+        if (rank != 0) continue;
+        const auto random = [&](const RI::Shape_Vector &shape, int tag) {
+            Tensor<double> t(shape);
+            for (size_t k = 0; k < t.shape.get_shape_all(); ++k) t.ptr()[k] = random_val(tag, a, b, k);
+            return t;
+        };
+        if (near) C[a][{b, zero}] = random({aux.at(a), ao.at(a), ao.at(b)}, 1);
+        for (int s = 0; s < 2; ++s) G[s][a][{b, zero}] = random({ao.at(a), ao.at(b)}, 2 + s);
+        for (int i = 0; i < 3; ++i) {
+            auto t = random({aux.at(a), aux.at(b)}, 4 + i);
+            for (size_t k = 0; !near && i < 2 && k < aux.at(a); ++k)
+                for (size_t l = 0; l < aux.at(b); ++l)
+                    t.ptr()[k * aux.at(b) + l] = random_val(9, a, 0, k) * random_val(9, b, 0, l) +
+                                                 (i ? -0.3 : 0.7) * random_val(9, a, 1, k) * random_val(9, b, 1, l);
+            W[i][a][{b, zero}] = std::move(t);
+        }
+    }
+    require_true(comm, n_far > 0, name + " has no far pairs");
+
+    GW gw;
+    gw.use_atom_pairs(ao, aux);
+    gw.use_gpu(true);
+    gw.use_superatom_clusters(cluster_size);
+    gw.set_parallel(comm, pos, {{{99.0, 0.0, 0.0}, {0.0, 99.0, 0.0}, {0.0, 0.0, 99.0}}}, {1, 1, 1});
+    gw.set_Cs(C, 0.0);
+    gw.set_Gs(G[0], 0.0, "pos");
+    gw.set_Gs(G[1], 0.0, "neg");
+    const auto sigma = [&](int w, const char *far_rank) {
+        if (far_rank) setenv("GDLA_SIGMA_FAR_RANK", far_rank, 1);
+        else unsetenv("GDLA_SIGMA_FAR_RANK");
+        gw.set_Ws(W[w], 0.0);
+        std::array<Native, 2> pair;
+        require_true(comm, gw.try_cal_Sigmas_pair("", "", {"pos", "neg"}, pair), name + " pair declined");
+        gw.cal_Sigmas({"", "", "neg"});
+        return std::array<Native, 3>{pair[0], pair[1], gw.Sigmas};
+    };
+    const auto error = [&](const std::array<Native, 3> &x, const std::array<Native, 3> &y) {
+        double e = 0;
+        for (int i = 0; i < 3; ++i) e = std::max(e, max_diff_native(comm, x[i], y[i]));
+        return e;
+    };
+    const auto ref0 = sigma(0, nullptr), ref1 = sigma(1, nullptr), ref2 = sigma(2, nullptr);
+    const double exact = error(ref0, sigma(0, "2")), reused = error(ref1, sigma(1, "2"));
+    const double cut = error(ref0, sigma(0, "1")), full = error(ref2, sigma(2, "999"));
+    unsetenv("GDLA_SIGMA_FAR_RANK");
+    require_true(comm, exact < 1e-10, name + " far rank 2 err=" + sci(exact));
+    require_true(comm, reused < 1e-10, name + " far rank 2, second W err=" + sci(reused));
+    require_true(comm, cut > 1e-6, name + " far rank 1 should not be exact, err=" + sci(cut));
+    require_true(comm, full < 1e-10, name + " full far rank err=" + sci(full));
+    if (rank == 0)
+        std::printf("PASS case=%s far pairs=%d/%d err=%.1e %.1e %.1e, rank 1 err=%.1e\n", name.c_str(), n_far, n * n,
+                    exact, reused, full, cut);
+}
+
 void test_api_and_env(MPI_Comm comm, bool use_gpu) {
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
@@ -413,6 +489,24 @@ int main(int argc, char **argv) {
             aux[i] = aux_choices[(i + 1) % 3];
         }
         run_case(MPI_COMM_WORLD, use_gpu, "hetero_n11_c3", 11, ao, aux, 11.0, 3);
+    }
+
+    // Far blocks of W in a few functions per atom: 88-wide panels, local K, mixed widths, windows, host C.
+    if (use_gpu) {
+        Basis ao, aux;
+        for (int i = 0; i < 18; ++i) { ao[i] = 22; aux[i] = 25 + i % 2; }
+        run_far_w_case(MPI_COMM_WORLD, "far_w_n18_c4", 18, ao, aux, 5.5, 4);
+        ao.clear(); aux.clear();
+        for (int i = 0; i < 32; ++i) { ao[i] = 4; aux[i] = 24; }
+        run_far_w_case(MPI_COMM_WORLD, "far_w_local_k_n32_c4", 32, ao, aux, 5.5, 4);
+        ao.clear(); aux.clear();
+        for (int i = 0; i < 23; ++i) { ao[i] = 3 + 2 * (i % 3); aux[i] = 7 + 4 * ((i + 1) % 3); }
+        run_far_w_case(MPI_COMM_WORLD, "far_w_n23_c3", 23, ao, aux, 5.5, 3);
+        setenv("GDLA_SUPERATOM_WINDOWS", "3", 1);
+        setenv("GDLA_SUPERATOM_HOST_C", "1", 1);
+        run_far_w_case(MPI_COMM_WORLD, "far_w_windows_host_c_n23_c3", 23, ao, aux, 5.5, 3);
+        unsetenv("GDLA_SUPERATOM_WINDOWS");
+        unsetenv("GDLA_SUPERATOM_HOST_C");
     }
 
     // Column windows and C streamed from the host. Both follow from the device memory otherwise.
