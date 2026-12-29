@@ -105,18 +105,9 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         }
     } field_guard{x,y};
     std::size_t x_peak=0,y_peak=0;
-    // Scale GPU half-product panel width up to 1024 when the arena allows at
-    // least four panels per window; stay at 256 for small-arena tests.
-    auto max_rows_of=[&](const std::set<int>& atoms) {
-        std::size_t rows=1;
-        for (int atom:atoms) {
-            const auto& s=sites.at(atom);
-            rows=std::max(rows,std::size_t(s.aux)*s.ao);
-        }
-        return rows;
-    };
-    const std::size_t max_y_rows=max_rows_of(right);
-    const int gpu_y_width=int(std::clamp<std::size_t>(budget/(4*max_y_rows),256,1024));
+    // Keep GPU half-product panels at 256 AO columns so multi-rank held-C
+    // batches stay finely balanced and avoid redundant closure scans.
+    constexpr int gpu_y_width=256;
     // With streamed Y a batch builds Y only for the outputs whose X_A,B(R)
     // it holds, so each crossed term is formed once.
     auto plan_crossed=[&](XBatch& batch) {
@@ -279,8 +270,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         }
         const std::size_t reserve=stream_y ? std::size_t(y_reserve) : y_peak;
         const std::size_t x_budget=budget>reserve ? budget-reserve : 0;
-        const std::size_t max_x_rows=max_rows_of(left);
-        const int gpu_x_width=int(std::clamp<std::size_t>(x_budget/(4*max_x_rows),256,1024));
+        constexpr int gpu_x_width=256;
         auto panels=chi_half_panels(sites,signs.first_inner,left,ao,period,false,
                                     required_x,true,gpu_x_width);
         // Both closures only read X for their output's left atom, so the
@@ -362,7 +352,7 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
     }
 
     // The right layout (partner AO, AO, aux) makes each slice contiguous.
-    // Cached per (atom, version) up to 512 MiB; transpose only on a cache miss.
+    // Reuses one device slot keyed by (atom, version); transpose only when switching site.
     auto right_of=[&](const ChiSite<T>& b) {
         const std::size_t row=std::size_t(b.ao)*b.width;
         const auto words=std::size_t(b.aux)*row;
@@ -628,7 +618,9 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
             const auto& a=*outputs_[first].a;
             const auto& b=*outputs_[first].b;
             const std::size_t scratch_per_column=std::size_t(a.aux)*(std::size_t(a.ao)+b.ao);
-            const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(512)));
+            // Bound each reduction slice to 64 columns so C_right stays L2-friendly
+            // while maximizing fused second-GEMM output batching inside scratch_limit.
+            const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(64)));
             // Neighbours (J,T') of B read X_{A,J}. Both are ordered by J, so
             // the partners of this batch own one column range of B; slicing
             // from its start keeps every slice within the batch.

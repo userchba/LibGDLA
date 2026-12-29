@@ -37,29 +37,23 @@ using ChiCoeffKey = std::pair<int,std::uint64_t>;
 template<class T> class ChiProducts {
 #if DDLA_HAS_GPU
     struct Device {
-        struct RightEntry {
-            ddla::vector<T> data;
-            std::size_t bytes=0;
-            std::uint64_t stamp=0;
-            explicit RightEntry(detail::GPU_Backend::Queue handle) : data(handle) {}
-        };
         detail::GPU_Backend::Queue queue;
         std::unique_ptr<PeriodicCCL,decltype(&destroy_periodic_ccl)> ccl{nullptr,&destroy_periodic_ccl};
         ddla::vector<T> right,result;
         PinnedHostBuffer<T> upload_stage;
         PinnedHostBuffer<double> real_stage;
         // Packed C on the device: the left panel of every site, keyed by
-        // (atom, version) so host copies can be released, and an LRU cache of
-        // right layouts up to 256 MiB.
+        // (atom, version) so host copies can be released, and one reusable
+        // right-layout slot to keep device VRAM bounded at one site.
         std::map<ChiCoeffKey,ddla::vector<T>> coefficients;
         std::map<ChiCoeffKey,ddla::vector<double>> real_coefficients;
-        std::map<ChiCoeffKey,RightEntry> site_rights;
+        ddla::vector<T> site_right;
+        ChiCoeffKey site_right_key{-1,0};
         ChiCharge scratch_charge,coefficient_charge,right_charge;
-        std::size_t coefficient_bytes=0,right_bytes=0;
-        std::uint64_t right_clock=0;
-        static constexpr std::size_t max_right_cache_bytes=256u<<20;
+        std::size_t coefficient_bytes=0;
         explicit Device(detail::GPU_Backend::Queue handle)
-            : queue(handle),right(handle),result(handle),upload_stage(handle),real_stage(handle) {}
+            : queue(handle),right(handle),result(handle),upload_stage(handle),real_stage(handle),
+              site_right(handle) {}
     };
     // Retire the device buffers and CCL communicator before releasing the queue.
     std::shared_ptr<detail::GPU_Backend::Context> context_;
@@ -91,8 +85,8 @@ public:
             device_->real_coefficients.clear();
             device_->coefficient_bytes=0;
             device_->coefficient_charge.release();
-            device_->site_rights.clear();
-            device_->right_bytes=0;
+            device_->site_right.reset();
+            device_->site_right_key={-1,0};
             device_->right_charge.release();
         }
 #endif
@@ -101,7 +95,7 @@ public:
 #if DDLA_HAS_GPU
         if (!device_) return;
         auto& d=*device_;
-        const bool any=d.coefficients.count(key) || d.real_coefficients.count(key) || d.site_rights.count(key);
+        const bool any=d.coefficients.count(key) || d.real_coefficients.count(key) || d.site_right_key==key;
         if (!any) return;
         gpu::sync(d.queue);
         if (auto it=d.coefficients.find(key); it!=d.coefficients.end()) {
@@ -112,12 +106,12 @@ public:
             d.coefficient_bytes-=it->second.size()*sizeof(double);
             d.real_coefficients.erase(it);
         }
-        if (auto it=d.site_rights.find(key); it!=d.site_rights.end()) {
-            d.right_bytes-=it->second.bytes;
-            d.site_rights.erase(it);
+        if (d.site_right_key==key) {
+            d.site_right.reset();
+            d.site_right_key={-1,0};
+            d.right_charge.release();
         }
         d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
-        d.right_charge.set(ChiBuffer::DeviceC,d.right_bytes);
 #else
         (void)key;
 #endif
@@ -299,32 +293,20 @@ public:
         gpu::upload(nb,panel,dst,device_->queue);
         return half_gemm_device(m,n,k,key,coefficient);
     }
-    bool has_right(ChiCoeffKey key) const { return device_->site_rights.count(key)!=0; }
-    // Cached right layouts of sites on device up to 512 MiB (LRU eviction).
+    bool has_right(ChiCoeffKey key) const { return device_->site_right_key==key; }
+    // Reusable right layout of one closing site on device, keyed by (atom, version).
     // The second member is true when the caller must fill it.
     std::pair<T*,bool> right_slot(ChiCoeffKey key,std::size_t size) {
         auto& d=*device_;
-        if (auto it=d.site_rights.find(key); it!=d.site_rights.end()) {
-            it->second.stamp=++d.right_clock;
-            return {it->second.data.data(),false};
-        }
-        const std::size_t need=size*sizeof(T);
-        if (!d.site_rights.empty() && d.right_bytes+need>Device::max_right_cache_bytes) {
+        if (d.site_right_key==key) return {d.site_right.data(),false};
+        if (size>d.site_right.capacity() && d.site_right.capacity()) {
             gpu::sync(d.queue);
-            while (!d.site_rights.empty() && d.right_bytes+need>Device::max_right_cache_bytes) {
-                auto victim=std::min_element(d.site_rights.begin(),d.site_rights.end(),
-                    [](const auto& a,const auto& b) { return a.second.stamp<b.second.stamp; });
-                d.right_bytes-=victim->second.bytes;
-                d.site_rights.erase(victim);
-            }
+            d.site_right.reset();
         }
-        auto [it,inserted]=d.site_rights.try_emplace(key,d.queue);
-        it->second.data.resize(size);
-        it->second.bytes=it->second.data.capacity()*sizeof(T);
-        it->second.stamp=++d.right_clock;
-        d.right_bytes+=it->second.bytes;
-        d.right_charge.set(ChiBuffer::DeviceC,d.right_bytes);
-        return {it->second.data.data(),true};
+        d.site_right.resize(size);
+        d.right_charge.set(ChiBuffer::DeviceC,d.site_right.capacity()*sizeof(T));
+        d.site_right_key=key;
+        return {d.site_right.data(),true};
     }
 #endif
 };
@@ -1228,7 +1210,7 @@ class ChiDeviceClosures {
         }
     };
     using Sites=std::map<int,ChiSite<T>>;
-    static constexpr std::size_t scratch_limit=192*1024*1024/sizeof(T);
+    static constexpr std::size_t scratch_limit=128*1024*1024/sizeof(T);
     static constexpr std::size_t batch_limit=256;
 
     ChiProducts<T>& blas_;
