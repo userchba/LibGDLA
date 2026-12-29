@@ -96,4 +96,16 @@ void compute_block_max_norms(void* stream,const BlockNormSpec* device_specs,
                              std::size_t count,int scalar_bytes,
                              double* device_norms);
 
+// Sum `count` contiguous partial tiles of length `elements` into `target` in exact order.
+struct GwReduceGroup {
+    const void* partials;
+    void* target;
+    int count;
+    int elements;
+};
+
+void reduce_gw_partials(void* stream,const GwReduceGroup* device_groups,
+                        std::size_t num_groups,std::size_t largest_elements,
+                        int scalar_bytes);
+
 } // namespace gdla::contractions::periodic_detail
