@@ -704,6 +704,19 @@ so compare the quasiparticle energies with a run without it.
   reaches 0.3 eV and more. With `r = 64` the first two numbers are 0.04 and
   2 meV, but nothing is gained in time.
 
+### Direct term of the Γ polarizability
+
+On GPUs, the super-atom path either broadcasts X along the process rows or
+keeps X in place and exchanges partial sums of χ₀. It keeps X in place when the
+rows cross nodes and the sums are smaller than X. This needs about 0.1 GiB more
+per GPU. Set `GDLA_CHI0_MOVE_X` to 1 (broadcast) or 0 (in place) to compare the
+two. They give the same result up to rounding.
+
+- hBN with 576 atoms on 32 nodes with 4 GPUs each (rows of 8 GPUs): one time
+  point takes 19.7 s with X in place and 22.8 s with the broadcast.
+- 288 atoms on 8 nodes (rows of 4 GPUs in one node): 15.6 s against 15.2 s, so
+  the broadcast is the default there.
+
 ### Local chi0
 
 `GDLA_CHI0_LOCAL=1` (default 0, off) computes only the blocks of the Γ

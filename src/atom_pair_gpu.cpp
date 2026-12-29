@@ -2,6 +2,7 @@
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
 #include <gdla/contractions/detail/SuperAtom_Clusters.h>
+#include <gdla/contractions/detail/periodic_distribution.hpp>
 #include <gdla/pgemm.hpp>
 #include <gdla/gdla_config.h>
 #include "detail/atom_pair_gpu_api.hpp"

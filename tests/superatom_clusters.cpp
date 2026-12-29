@@ -414,8 +414,9 @@ void run_local_chi0_case(MPI_Comm comm, const std::string &name, int n, const Ba
         rpa.set_Gs_neg(G[1], 0.0, suffix);
     }
     // Full matrix, its upper blocks, and a batch of two
-    const auto chi0 = [&](const char *local, const char *windows) {
-        for (const auto &[key, value] : {std::pair{"GDLA_CHI0_LOCAL", local}, {"GDLA_SUPERATOM_WINDOWS", windows}})
+    const auto chi0 = [&](const char *local, const char *windows, const char *move_x) {
+        for (const auto &[key, value] : {std::pair{"GDLA_CHI0_LOCAL", local}, {"GDLA_SUPERATOM_WINDOWS", windows},
+                                         {"GDLA_CHI0_MOVE_X", move_x}})
             if (value) setenv(key, value, 1);
             else unsetenv(key);
         std::vector<Native> out;
@@ -426,7 +427,13 @@ void run_local_chi0_case(MPI_Comm comm, const std::string &name, int n, const Ba
         for (auto &x : rpa.cal_chi0s_batch({{"", "", ""}, {"", "b", "b"}})) out.push_back(std::move(x));
         return out;
     };
-    auto expected = chi0(nullptr, nullptr);
+    auto expected = chi0(nullptr, nullptr, "1");
+    double worst = 0.0;
+    for (const char *windows : {"1", "2"}) {
+        const auto got = chi0(nullptr, windows, "0");
+        for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, max_diff_native(comm, expected[i], got[i]));
+    }
+    require_true(comm, worst < 1e-11, name + " chi0 with X in place err=" + sci(worst));
     double dropped = 0.0;
     for (auto &x : expected)
         for (auto &[a, row] : x)
@@ -442,9 +449,8 @@ void run_local_chi0_case(MPI_Comm comm, const std::string &name, int n, const Ba
             }
     MPI_Allreduce(MPI_IN_PLACE, &dropped, 1, MPI_DOUBLE, MPI_MAX, comm);
     require_true(comm, dropped > 1e-3, name + " full chi0 has no far blocks");
-    double worst = 0.0;
-    for (const char *windows : {"1", "2"}) {
-        const auto got = chi0("1", windows);
+    for (const auto &[windows, move_x] : {std::pair<const char *, const char *>{"1", "0"}, {"2", "0"}, {"1", nullptr}}) {
+        const auto got = chi0("1", windows, move_x);
         require_true(comm, got.size() == expected.size(), name + " number of results");
         for (size_t i = 0; i < got.size(); ++i) {
             bool near_only = true;
@@ -455,8 +461,7 @@ void run_local_chi0_case(MPI_Comm comm, const std::string &name, int n, const Ba
             worst = std::max(worst, max_diff_native(comm, expected[i], got[i]));
         }
     }
-    unsetenv("GDLA_CHI0_LOCAL");
-    unsetenv("GDLA_SUPERATOM_WINDOWS");
+    for (const char *key : {"GDLA_CHI0_LOCAL", "GDLA_SUPERATOM_WINDOWS", "GDLA_CHI0_MOVE_X"}) unsetenv(key);
     require_true(comm, worst < 1e-11, name + " local chi0 err=" + sci(worst));
     if (rank == 0)
         std::printf("PASS case=%s far pairs=%d/%d symmetric=%d err=%.1e\n", name.c_str(), n_far, n * n, int(symmetric), worst);
