@@ -788,13 +788,13 @@ inline Directory close22_layout(const Directory& sigma,const Directory& cs,const
     return plan;
 }
 
-// Require full, identically placed rows. Moving Close12 must reduce
-// the number of consumed right rows. A sparse C directory or a sector
-// can invalidate that dense footprint estimate.
+// Require full, identically placed rows. Reversing Close12 replaces
+// every remote Right X import with a much smaller AO return to the owner.
+// A sparse C directory or a sector can invalidate that dense estimate.
 inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
                             const Directory& cs,const Directory& ws,
                             std::size_t atoms,Cell period,int ranks,bool split=false) {
-    if (atoms<2 || (atoms>std::size_t(ranks) && !split) || sigma!=right ||
+    if (atoms<2 || sigma!=right ||
         sigma.size()!=ws.size() || sigma.size()/ranks<16) return false;
     auto n=sigma.size();
     for (auto dim:{atoms,atoms,std::size_t(period[0]),std::size_t(period[1]),std::size_t(period[2])}) {
@@ -802,19 +802,18 @@ inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
         n/=dim;
     }
     if (n!=1) return false;
-    std::set<std::pair<int,int>> partners;
-    for (const auto& [k,r]:cs) partners.emplace(k[0],k[1]);
-    if (partners.size()/atoms!=atoms) return false;
+    std::set<int> c_atoms;
+    for (const auto& [k,r]:cs) c_atoms.insert(k[0]);
+    if (c_atoms.size()!=atoms) return false;
     std::map<int,std::set<int>> rows;
-    std::set<std::pair<int,int>> columns;
-    std::size_t count=0;
+    bool remote=false;
     for (const auto& [k,r]:sigma) {
         auto& atoms_here=rows[r];
-        count+=atoms_here.insert(k[0]).second;
-        if (!split && atoms_here.size()>1) return false;
-        columns.emplace(r,k[1]);
+        atoms_here.insert(k[0]);
+        if (atoms<=std::size_t(ranks) && !split && atoms_here.size()>1) return false;
+        if (right.at(reversed_key(k,period))!=r) remote=true;
     }
-    return columns.size()>count;
+    return remote;
 }
 
 // Called only for checked, complete GW rows with reversed Close12.
@@ -1741,7 +1740,7 @@ public:
                     if(ordered[r]!=r)throw std::logic_error("non-permutation of right owners");
                 for(auto& [k,r]:owners_[Right])r=dest.at(r);
             }
-            if (paired && row_layout && transport_.ccl() &&
+            if (paired && transport_.ccl() &&
                 (remap || gw_reverse_rows(owners_[Sigma],owners_[Right],owners_[Coeff],
                                  owners_[Screened],ao_.size(),period_,ranks_,shared_row))) {
                 for (const auto& [k,r]:owners_[Sigma]) {
@@ -2198,7 +2197,11 @@ public:
                         if (a.real) a.ptr=row.data()+offsets.at(k);
                         return a;
                     };
-                    const auto base_cap=moved ? std::min<std::size_t>(limit_,128) : limit_;
+                    // Close22 redistribution shares the compact scratch budget
+                    // with the W halo; reversed Close12 returns tiny AO tiles
+                    // and uses the same product panels as the unreversed route.
+                    const auto base_cap=(s==Stage::Close22 && !close22_.empty())
+                        ? std::min<std::size_t>(limit_,128) : limit_;
                     const auto wide_cap=limit_>=256
                         ? std::max<std::size_t>(limit_,s==Stage::Close11 ? 2048 : 1024)
                         : base_cap;
