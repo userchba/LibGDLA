@@ -450,6 +450,15 @@ in LibGDLA. The tests use LibRI physics classes as independent references.
   As with `cal_force()`, the result is one contribution. For a real
   bilinear exchange derivative, add the contribution with the two
   densities interchanged.
+- [PeriodicEXXGradient](include/gdla/contractions/periodic_exx_gradient.hpp)
+  returns `energy`, `force` and `stress` with the normalization of
+  `PeriodicEXX`, for real FP64 fields. It contracts the energy derivatives
+  with respect to C and V once per density and takes the inner products with
+  dC and dV on the host, so it needs no dCR or dVR and no matrix per
+  Cartesian component. D and V must be symmetric and dV antisymmetric under
+  the exchange of their two sites. Every rank holds all of C and D. The other
+  arrays are cut into blocks of orbitals that fit the free device memory or
+  the limit of `set_memory`. Call `release()` to drop the device copies.
 - [PeriodicHartree::compute](include/gdla/contractions/periodic_hartree.hpp)
   accepts complex FP64 C blocks, replicated weighted AO densities and a
   replicated bare q=0 metric. Supply one owner for each original (I,J,R).
