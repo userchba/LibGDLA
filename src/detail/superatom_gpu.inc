@@ -1568,7 +1568,8 @@ inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
 
 inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
                               const Buffer<double> &dev_buf, bool is_aux,
-                              bool mirror_upper = false, bool local_upper = false) {
+                              bool mirror_upper = false, bool local_upper = false,
+                              const std::vector<unsigned char> *near = nullptr) {
     const size_t rows = is_aux ? sc.U_R : sc.A_R;
     const size_t cols = is_aux ? sc.U_C : sc.A_C;
     Map cluster_out;
@@ -1593,6 +1594,7 @@ inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
                    d_co.ptr(), d_cd.ptr(), n_c, sc.d_nz_d2h.ptr());
         std::vector<unsigned char> nz_mask(total_tiles, 0);
         check(GPU_RUNTIME(Memcpy)(nz_mask.data(), sc.d_nz_d2h.ptr(), total_tiles, gpu::device_to_host));
+        for (size_t i = 0; near && i < total_tiles; ++i) nz_mask[i] = nz_mask[i] && (*near)[i];
 
         struct OutTileItem {
             int key_a, key_b;
@@ -1973,12 +1975,24 @@ struct RowList {
     const size_t *aux_rows = nullptr, *ao_rows = nullptr;
 };
 
+// Marks the local blocks of atom pairs that C couples in at least one direction,
+// local row atoms x local column atoms.
+using NearPairs = std::vector<unsigned char>;
+
+inline NearPairs coupled_pairs(const SuperAtomCoefficients &sc) {
+    NearPairs near;
+    near.reserve(sc.local_row_atoms.size() * sc.local_col_atoms.size());
+    for (int a : sc.local_row_atoms)
+        for (int b : sc.local_col_atoms) near.push_back(sc.part.atom_c_has(a, b) || sc.part.atom_c_has(b, a));
+    return near;
+}
+
 // Far blocks of W in a few functions per atom: W_IJ = P_I w_IJ P_J^T with w_IJ = Q_I^T W_IJ Q_J.
 // Far means that C couples the two atoms in neither direction.
 struct FarW {
     int rank = 0;
     bool any = false;                // false if all pairs are near
-    std::vector<unsigned char> near; // local row atoms x local column atoms
+    NearPairs near;
     std::map<int, RowList> near_rows; // of every atom, local or not
     Buffer<int> row_sizes;
     IndexPool row_index;
@@ -2107,14 +2121,14 @@ inline void compute_x(const SuperAtomCoefficients &sc, const ColWindow &win, int
 // Stage: Y_g(F_win x A_R) = C_rev * G_g^T for g=0..n_g-1
 inline void compute_y(const SuperAtomCoefficients &sc, const ColWindow &win, int n_g,
                       const Buffer<double> *const *G_arr, Buffer<double> *const *Y_arr,
-                      Workspace &ws, const WMatrix *W = nullptr) {
+                      Workspace &ws, const NearPairs *near = nullptr) {
     const size_t y_words = win.fused * sc.A_R;
     for (int gi = 0; gi < n_g; ++gi) {
         Y_arr[gi]->reserve(y_words);
         if (y_words > 0) check(GPU_RUNTIME(Memset)(Y_arr[gi]->ptr(), 0, y_words * sizeof(double)));
     }
 
-    // With a pattern of W, only Y[c; a] of its blocks (a, c) is needed. The rows of one cluster
+    // With a pattern, only Y[c; a] of its pairs (a, c) is needed. The rows of one cluster
     // of c atoms are then multiplied with the a atoms of that cluster only.
     struct Group {
         size_t row0 = 0, rows = 0, cols = 0, map = 0;
@@ -2126,7 +2140,7 @@ inline void compute_y(const SuperAtomCoefficients &sc, const ColWindow &win, int
         ScatterBlocks rows;
         std::vector<Group> groups;
     };
-    const bool sparse = W && W->near;
+    const bool sparse = near != nullptr;
     IndexPool pool;
     std::vector<StepPlan> plans;
     CPanels panels(sc, false);
@@ -2154,7 +2168,7 @@ inline void compute_y(const SuperAtomCoefficients &sc, const ColWindow &win, int
             std::vector<size_t> columns;
             for (size_t a = 0; a < sc.local_row_atoms.size(); ++a)
                 if (std::any_of(atoms.begin() + i, atoms.begin() + end,
-                                [&](size_t c) { return W->has_local(sc, a, c); }))
+                                [&](size_t c) { return (*near)[a * sc.local_col_atoms.size() + c]; }))
                     for (int k = 0; k < sc.row_atom_ao[a]; ++k) columns.push_back(sc.row_atom_ao_off[a] + k);
             g.cols = columns.size();
             g.map = pool.add(columns);
@@ -3327,7 +3341,7 @@ inline void run_cwcg_weight_y_ct(const SuperAtomCoefficients &sc, const ColWindo
 // chi0_cross for the columns of Y(F_ywin x A_R), which are part of the columns of X(F_R x A_win)
 inline void run_chi0_cross(const SuperAtomCoefficients &sc, const ColWindow &win, const Buffer<double> &X,
                            const ColWindow &ywin, const Buffer<double> &Y, Buffer<double> &chi0,
-                           Workspace &ws, bool upper_only) {
+                           Workspace &ws, bool upper_only, const NearPairs *near = nullptr) {
     if (sc.A_R == 0 || !ywin.atoms) return;
     const size_t max_tile_bytes = 128ULL * 1024ULL * 1024ULL;
     const size_t n_r = sc.local_row_atoms.size();
@@ -3337,6 +3351,9 @@ inline void run_chi0_cross(const SuperAtomCoefficients &sc, const ColWindow &win
         for (size_t r = 0; r < n_r; ++r) r_clusters[r] = sc.part.atom_to_cluster.at(sc.local_row_atoms[r]);
         for (size_t c = c_first; c < c_last; ++c) c_clusters[c] = sc.part.atom_to_cluster.at(sc.local_col_atoms[c]);
     }
+    const auto skip = [&](size_t r, size_t c) {
+        return (upper_only && r_clusters[r] > c_clusters[c]) || (near && !(*near)[r * sc.local_col_atoms.size() + c]);
+    };
     size_t r_beg = 0;
     while (r_beg < n_r) {
         std::vector<TileDesc> x_descs, y_descs;
@@ -3345,16 +3362,15 @@ inline void run_chi0_cross(const SuperAtomCoefficients &sc, const ColWindow &win
         while (r_end < n_r) {
             size_t add_x = 0, add_y = 0;
             const size_t u = sc.row_atom_aux[r_end], p = sc.row_atom_ao[r_end];
-            const int ca = r_clusters[r_end];
             for (size_t cpos = c_first; cpos < c_last; ++cpos) {
-                if (upper_only && ca > c_clusters[cpos]) continue;
+                if (skip(r_end, cpos)) continue;
                 add_x += u * p * sc.col_atom_ao[cpos];
                 add_y += size_t(sc.col_atom_aux[cpos]) * p * sc.col_atom_ao[cpos];
             }
             if (r_end > r_beg && std::max(x_words + add_x, y_words + add_y) * sizeof(double) > max_tile_bytes)
                 break;
             for (size_t cpos = c_first; cpos < c_last; ++cpos) {
-                if (upper_only && ca > c_clusters[cpos]) continue;
+                if (skip(r_end, cpos)) continue;
                 const int ui = sc.row_atom_aux[r_end], pi = sc.row_atom_ao[r_end];
                 const int vi = sc.col_atom_aux[cpos], si = sc.col_atom_ao[cpos];
                 x_descs.push_back({x_words, sc.row_atom_fused_off[r_end], sc.col_atom_ao_off[cpos] - win.ao0, ui, pi, si});
@@ -3387,9 +3403,8 @@ inline void run_chi0_cross(const SuperAtomCoefficients &sc, const ColWindow &win
         size_t idx = 0;
         for (size_t r = r_beg; r < r_end; ++r) {
             const size_t u = sc.row_atom_aux[r], p = sc.row_atom_ao[r];
-            const int ca = r_clusters[r];
             for (size_t cpos = c_first; cpos < c_last; ++cpos) {
-                if (upper_only && ca > c_clusters[cpos]) continue;
+                if (skip(r, cpos)) continue;
                 const size_t v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
                 double *chi_ptr = chi0.ptr() + sc.row_atom_aux_off[r] * sc.U_C + sc.col_atom_aux_off[cpos];
                 ws.bg.push(false, true, u, v, p * s,
@@ -3406,10 +3421,13 @@ inline void run_chi0_cross(const SuperAtomCoefficients &sc, const ColWindow &win
 
 // chi0_direct v4: column-atom batching (up to 8 atoms / 128 AO cols per pass over X_panel)
 // with register-tiled X_panel reuse (8x less HBM reads) + batched NN Step D-b!
+// With near, a batch takes only the row atoms near one of its column atoms. Blocks of far pairs are
+// not complete and must be left out of the result.
 inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &win, int n_g,
                             const Buffer<double> *const *X_arr,
                             const Buffer<double> *const *G_arr,
-                            Buffer<double> *const *chi0_arr, Workspace &ws, bool upper_only) {
+                            Buffer<double> *const *chi0_arr, Workspace &ws, bool upper_only,
+                            const NearPairs *near = nullptr) {
     const bool rows22 = std::all_of(sc.row_atom_ao.begin(), sc.row_atom_ao.end(),
                                     [](int n) { return n == 22; });
     size_t full_panels = 0;
@@ -3419,8 +3437,28 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
     struct ActiveColAtom {
         int atom_c;
         const double *c_rev;
-        size_t v_c, s_c, c_ao_off, c_aux_off;
+        size_t v_c, s_c, c_ao_off, c_aux_off, cpos;
         std::vector<int> q_map;
+    };
+    // Row atoms before n that a batch of column atoms needs
+    const auto rows_near = [&](const ActiveColAtom *first, const ActiveColAtom *last, size_t n) {
+        std::vector<char> need(n, !near);
+        for (size_t r = 0; near && r < n; ++r)
+            need[r] = std::any_of(first, last, [&](const ActiveColAtom &c) {
+                return (*near)[r * sc.local_col_atoms.size() + c.cpos];
+            });
+        return need;
+    };
+    // Aux offset and size of each run of row atoms in [r_beg, r_end) near a column atom
+    const auto for_rows_near = [&](const ActiveColAtom &c, size_t r_beg, size_t r_end, auto &&use) {
+        const auto is_near = [&](size_t r) { return !near || (*near)[r * sc.local_col_atoms.size() + c.cpos]; };
+        for (size_t r = r_beg; r < r_end;) {
+            const size_t u0 = sc.row_atom_aux_off[r];
+            size_t u_rows = 0;
+            for (; r < r_end && is_near(r); ++r) u_rows += sc.row_atom_aux[r];
+            if (u_rows) use(u0, u_rows);
+            else ++r;
+        }
     };
 
     sweep_x_and_c(sc, win, n_g, X_arr, ws, [&](int kappa, const double *x_base, const double *c_base,
@@ -3442,13 +3480,14 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
             const size_t cpos = sc.col_atom_pos.at(atom_c);
             act_atoms.push_back({atom_c, c_base + c_off,
                                  static_cast<size_t>(sc.col_atom_aux[cpos]), static_cast<size_t>(sc.col_atom_ao[cpos]),
-                                 sc.col_atom_ao_off[cpos], sc.col_atom_aux_off[cpos], std::move(q_map)});
+                                 sc.col_atom_ao_off[cpos], sc.col_atom_aux_off[cpos], cpos, std::move(q_map)});
         }
 
         size_t idx_a = 0;
         while (idx_a < act_atoms.size()) {
             if (act_atoms[idx_a].s_c > 128) {
                 const auto &at = act_atoms[idx_a++];
+                const auto need = rows_near(&at, &at + 1, n_r);
                 const size_t A_act = at.q_map.size();
                 const size_t K_dim = at.s_c * A_act;
                 ws.i1.upload(at.q_map);
@@ -3462,8 +3501,12 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
                 const size_t n_q_tiles = (A_act + 63) / 64; // the kernel takes 64-wide q tiles
                 size_t r_beg = 0;
                 while (r_beg < n_r) {
+                    if (!need[r_beg]) {
+                        ++r_beg;
+                        continue;
+                    }
                     size_t r_end = r_beg, U_chunk = 0, max_u_r = 0;
-                    while (r_end < n_r && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
+                    while (r_end < n_r && need[r_end] && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
                         U_chunk += sc.row_atom_aux[r_end];
                         max_u_r = std::max(max_u_r, static_cast<size_t>(sc.row_atom_aux[r_end]));
                         ++r_end;
@@ -3547,8 +3590,9 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
                 n_r_eff = 0;
                 while (n_r_eff < n_r && sc.part.atom_to_cluster.at(sc.local_row_atoms[n_r_eff]) <= batch_cb)
                     ++n_r_eff;
-                if (n_r_eff == 0) continue;
             }
+            const auto need = rows_near(&act_atoms[b_beg], &act_atoms[b_beg] + (b_end - b_beg), n_r_eff);
+            if (std::none_of(need.begin(), need.end(), [](char x) { return x; })) continue;
 
             // Shared C_comp_T compaction across all n_g!
             auto ts0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
@@ -3571,8 +3615,12 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
 
             size_t r_beg = 0;
             while (r_beg < n_r_eff) {
+                if (!need[r_beg]) {
+                    ++r_beg;
+                    continue;
+                }
                 size_t r_end = r_beg, U_chunk = 0, max_u_r = 0;
-                while (r_end < n_r_eff && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
+                while (r_end < n_r_eff && need[r_end] && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
                     U_chunk += sc.row_atom_aux[r_end];
                     max_u_r = std::max(max_u_r, static_cast<size_t>(sc.row_atom_aux[r_end]));
                     ++r_end;
@@ -3625,12 +3673,15 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
                             const double *B_j = ws.scratch2.ptr() + batch_c_off[j - b_beg];
                             double *Ch = chi0_arr[gi]->ptr() + u_off * sc.U_C + at.c_aux_off;
                             const size_t k_slab = (K_j > 2048) ? 1536 : K_j;
-                            for (size_t k0 = 0; k0 < K_j; k0 += k_slab) {
-                                const size_t kc = std::min(k_slab, K_j - k0);
-                                ws.bg.push(false, false, U_chunk, at.v_c, kc,
-                                           A_j + k0, K_batch, B_j + k0 * at.v_c, at.v_c,
-                                           Ch, sc.U_C, true);
-                            }
+                            for_rows_near(at, r_beg, r_end, [&](size_t u0, size_t u_rows) {
+                                u0 -= u_off;
+                                for (size_t k0 = 0; k0 < K_j; k0 += k_slab) {
+                                    const size_t kc = std::min(k_slab, K_j - k0);
+                                    ws.bg.push(false, false, u_rows, at.v_c, kc,
+                                               A_j + u0 * K_batch + k0, K_batch, B_j + k0 * at.v_c, at.v_c,
+                                               Ch + u0 * sc.U_C, sc.U_C, true);
+                                }
+                            });
                         }
                         ws.bg.flush(sc.blas_ctx.handle());
                     }
@@ -3647,6 +3698,17 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const ColWindow &wi
     });
     if (experiment_flag("GDLA_SUPERATOM_AUDIT"))
         std::fprintf(stderr, "GDLA_FULL_PANEL chi0=%zu\n", full_panels);
+}
+
+// The blocks of chi0 to compute with GDLA_CHI0_LOCAL=1, empty for all of them.
+inline NearPairs chi0_near_pairs(const Grid &grid, const SuperAtomCoefficients &sc) {
+    int local = experiment_flag("GDLA_CHI0_LOCAL");
+    MPI_Bcast(&local, 1, MPI_INT, 0, grid.comm());
+    if (!local) return {};
+    NearPairs near = coupled_pairs(sc);
+    int far = std::count(near.begin(), near.end(), 0) > 0;
+    MPI_Allreduce(MPI_IN_PLACE, &far, 1, MPI_INT, MPI_MAX, grid.comm());
+    return far ? near : NearPairs{};
 }
 
 // Split a window, the same on all ranks, so that one Y takes at most about 768 MiB.
@@ -3716,15 +3778,8 @@ inline std::shared_ptr<FarW> make_far_w(const Grid &grid, const SuperAtomCoeffic
     far->rank = rank;
     const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
     const auto handle = sc.blas_ctx.handle();
-    far->near.resize(n_r * n_c);
-    int any = 0;
-    for (size_t r = 0; r < n_r; ++r)
-        for (size_t c = 0; c < n_c; ++c) {
-            const int a = sc.local_row_atoms[r], b = sc.local_col_atoms[c];
-            const bool near = sc.part.atom_c_has(a, b) || sc.part.atom_c_has(b, a);
-            far->near[r * n_c + c] = near;
-            any |= !near;
-        }
+    far->near = coupled_pairs(sc);
+    int any = std::count(far->near.begin(), far->near.end(), 0) > 0;
     MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, grid.comm());
     far->any = any != 0;
     if (!far->any) return far;
@@ -4054,7 +4109,7 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             release_scratch();
             lap(ms_h);
 
-            compute_y(sc, win, n_g, G_ptrs, work, ws, &W);
+            compute_y(sc, win, n_g, G_ptrs, work, ws, W.near ? &W.near->near : nullptr);
             ws.gemm_out.release();
             run_cwcg_weight_y_ct(sc, win, W, n_g, work_const, S_ptrs, ws);
             release_scratch();
@@ -4121,6 +4176,9 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         const bool upper_only = !experiment_flag("GDLA_SUPERATOM_NO_UPPER") &&
             chi0_symmetric_g(grid, ao, positive, negative, chi0_coefficient_norm(grid, ao, aux, c));
 
+        const auto pairs = superatom_gpu::chi0_near_pairs(grid, sc);
+        const auto *near = pairs.empty() ? nullptr : &pairs;
+
         superatom_gpu::Workspace ws;
         ws.sub_audit = experiment_flag("GDLA_SUPERATOM_SUBTIMING");
         // Two Y, the product added to them and two sets of tiles, see y_windows and run_chi0_cross.
@@ -4140,14 +4198,14 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             ws.gemm_out.release();
             const auto p1 = std::chrono::steady_clock::now();
             for (const auto &ywin : superatom_gpu::y_windows(sc, win)) {
-                superatom_gpu::compute_y(sc, ywin, 2, G_y, Y_mut, ws);
+                superatom_gpu::compute_y(sc, ywin, 2, G_y, Y_mut, ws, near);
                 for (int gi = 0; gi < 2; ++gi)
-                    superatom_gpu::run_chi0_cross(sc, win, X_dev[gi], ywin, Y_dev[gi], chi0_dev, ws, upper_only);
+                    superatom_gpu::run_chi0_cross(sc, win, X_dev[gi], ywin, Y_dev[gi], chi0_dev, ws, upper_only, near);
                 ++y_chunks;
             }
             for (auto &y : Y_dev) y.release();
             const auto p2 = std::chrono::steady_clock::now();
-            superatom_gpu::run_chi0_direct(sc, win, 2, X_const, G_y, Chi_arr, ws, upper_only);
+            superatom_gpu::run_chi0_direct(sc, win, 2, X_const, G_y, Chi_arr, ws, upper_only, near);
             for (auto *b : {&ws.scratch1, &ws.scratch2, &ws.gemm_out}) b->release();
             const auto p3 = std::chrono::steady_clock::now();
             ms_x += std::chrono::duration<double, std::milli>(p1 - p0).count();
@@ -4156,7 +4214,7 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         }
         check(GPU_RUNTIME(DeviceSynchronize)());
         const auto t_comp = std::chrono::steady_clock::now();
-        Map out = superatom_gpu::download_matrix_2d(grid, sc, chi0_dev, true, upper_only, local_upper);
+        Map out = superatom_gpu::download_matrix_2d(grid, sc, chi0_dev, true, upper_only, local_upper, near);
         const auto t_end = std::chrono::steady_clock::now();
 
         if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
@@ -4165,11 +4223,11 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             };
             std::fprintf(stderr,
                          "GDLA_SUPERATOM_CHI0 N=%zu M=%d g_req=%d g_eff=%d strat=%s "
-                         "atom_dens=%.3f cl_dens=%.3f windows=%zu y_chunks=%zu upper=%d "
+                         "atom_dens=%.3f cl_dens=%.3f windows=%zu y_chunks=%zu upper=%d local=%d "
                          "cache=%.1fms X=%.1fms Y+cross=%.1fms direct=%.1fms d2h=%.1fms total=%.1fms\n",
                          sc.n_atoms, sc.num_clusters(), target_cluster_size, sc.part.effective_size,
                          sc.part.strategy.c_str(), sc.part.atom_c_density, sc.part.cluster_c_density,
-                         windows.size(), y_chunks, int(upper_only), ms(t0, t_cache), ms_x, ms_cross, ms_direct, ms(t_comp, t_end), ms(t0, t_end));
+                         windows.size(), y_chunks, int(upper_only), int(near != nullptr), ms(t0, t_cache), ms_x, ms_cross, ms_direct, ms(t_comp, t_end), ms(t0, t_end));
             if (ws.sub_audit) {
                 std::fprintf(stderr, "  SUB_CHI0 d_prep=%.1fms Da=%.1fms Db=%.1fms\n",
                              ws.ms_d_prep, ws.ms_da, ws.ms_db);
@@ -4218,6 +4276,9 @@ std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, 
         const auto t0 = std::chrono::steady_clock::now();
         SuperAtomCoefficients &sc = superatom_gpu::ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
         const auto t_cache = std::chrono::steady_clock::now();
+
+        const auto pairs = superatom_gpu::chi0_near_pairs(grid, sc);
+        const auto *near = pairs.empty() ? nullptr : &pairs;
 
         superatom_gpu::Workspace ws;
         ws.sub_audit = experiment_flag("GDLA_SUPERATOM_SUBTIMING");
@@ -4295,18 +4356,19 @@ std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, 
             superatom_gpu::compute_x(sc, all, n_g, G_x.data(), X_mut.data(), ws);
             const auto p1 = std::chrono::steady_clock::now();
             for (const auto &ywin : y_ranges) {
-                superatom_gpu::compute_y(sc, ywin, n_g, G_y.data(), Y_mut.data(), ws);
+                superatom_gpu::compute_y(sc, ywin, n_g, G_y.data(), Y_mut.data(), ws, near);
                 for (int gi = 0; gi < n_g; ++gi)
-                    superatom_gpu::run_chi0_cross(sc, all, X_dev[gi], ywin, Y_chunk[gi], *Chi_arr[gi], ws, upper_only);
+                    superatom_gpu::run_chi0_cross(sc, all, X_dev[gi], ywin, Y_chunk[gi], *Chi_arr[gi], ws, upper_only,
+                                                  near);
             }
             for (int gi = 0; gi < n_g; ++gi) Y_chunk[gi].release();
             const auto p2 = std::chrono::steady_clock::now();
-            superatom_gpu::run_chi0_direct(sc, all, n_g, X_const.data(), G_y.data(), Chi_arr.data(), ws, upper_only);
+            superatom_gpu::run_chi0_direct(sc, all, n_g, X_const.data(), G_y.data(), Chi_arr.data(), ws, upper_only, near);
             check(GPU_RUNTIME(DeviceSynchronize)());
             const auto p3 = std::chrono::steady_clock::now();
             for (int gi = 0; gi < n_g; ++gi) X_dev[gi].release();
             for (size_t k = 0; k < bs; ++k) {
-                outs.push_back(superatom_gpu::download_matrix_2d(grid, sc, chi0_dev[k], true, upper_only));
+                outs.push_back(superatom_gpu::download_matrix_2d(grid, sc, chi0_dev[k], true, upper_only, false, near));
             }
             const auto p4 = std::chrono::steady_clock::now();
 

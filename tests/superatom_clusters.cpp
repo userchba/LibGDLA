@@ -371,6 +371,97 @@ void run_far_w_case(MPI_Comm comm, const std::string &name, int n, const Basis &
                     exact, reused, full, cut);
 }
 
+// GDLA_CHI0_LOCAL=1 against the full chi0: the blocks of coupled atoms are the same, all others are absent.
+void run_local_chi0_case(MPI_Comm comm, const std::string &name, int n, const Basis &ao, const Basis &aux,
+                         double rcut2, int cluster_size, bool symmetric) {
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const auto pos = make_positions(n, false);
+    const Cell zero{0, 0, 0};
+    // Some pairs are coupled in one direction only.
+    const auto has_c = [&](int a, int b) {
+        return a == b || (dist2(pos.at(a), pos.at(b)) <= rcut2 && (a < b || (a + b) % 5 != 0));
+    };
+    Native C, G[2];
+    int n_far = 0;
+    for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) {
+        n_far += !has_c(a, b) && !has_c(b, a);
+        if (rank != 0) continue;
+        if (has_c(a, b)) {
+            Tensor<double> t({aux.at(a), ao.at(a), ao.at(b)});
+            for (size_t k = 0; k < t.shape.get_shape_all(); ++k) t.ptr()[k] = random_val(1, a, b, k);
+            C[a][{b, zero}] = std::move(t);
+        }
+        for (int s = 0; s < 2; ++s) {
+            Tensor<double> t({ao.at(a), ao.at(b)});
+            for (size_t i = 0; i < ao.at(a); ++i) for (size_t j = 0; j < ao.at(b); ++j) {
+                const bool swap = symmetric && (a > b || (a == b && i > j));
+                t.ptr()[i * ao.at(b) + j] = swap ? random_val(2 + s, b, a, j * 1000 + i) : random_val(2 + s, a, b, i * 1000 + j);
+            }
+            G[s][a][{b, zero}] = std::move(t);
+        }
+    }
+    require_true(comm, n_far > 0, name + " has no far pairs");
+
+    Polarizability rpa;
+    rpa.use_atom_pairs(ao, aux);
+    rpa.use_gpu(true);
+    rpa.use_superatom_clusters(cluster_size);
+    rpa.set_parallel(comm, pos, {{{99.0, 0.0, 0.0}, {0.0, 99.0, 0.0}, {0.0, 0.0, 99.0}}}, {1, 1, 1});
+    rpa.set_Cs(C, 0.0);
+    for (const char *suffix : {"", "b"}) {
+        rpa.set_Gs_pos(G[0], 0.0, suffix);
+        rpa.set_Gs_neg(G[1], 0.0, suffix);
+    }
+    // Full matrix, its upper blocks, and a batch of two
+    const auto chi0 = [&](const char *local, const char *windows) {
+        for (const auto &[key, value] : {std::pair{"GDLA_CHI0_LOCAL", local}, {"GDLA_SUPERATOM_WINDOWS", windows}})
+            if (value) setenv(key, value, 1);
+            else unsetenv(key);
+        std::vector<Native> out;
+        rpa.cal_chi0s();
+        out.push_back(rpa.chi0s);
+        require_true(comm, rpa.try_cal_chi0s_local_upper(), name + " local upper declined");
+        out.push_back(rpa.chi0s);
+        for (auto &x : rpa.cal_chi0s_batch({{"", "", ""}, {"", "b", "b"}})) out.push_back(std::move(x));
+        return out;
+    };
+    auto expected = chi0(nullptr, nullptr);
+    double dropped = 0.0;
+    for (auto &x : expected)
+        for (auto &[a, row] : x)
+            for (auto it = row.begin(); it != row.end();) {
+                const int b = it->first.first;
+                if (has_c(a, b) || has_c(b, a)) {
+                    ++it;
+                    continue;
+                }
+                for (size_t k = 0; k < it->second.shape.get_shape_all(); ++k)
+                    dropped = std::max(dropped, std::abs(it->second.ptr()[k]));
+                it = row.erase(it);
+            }
+    MPI_Allreduce(MPI_IN_PLACE, &dropped, 1, MPI_DOUBLE, MPI_MAX, comm);
+    require_true(comm, dropped > 1e-3, name + " full chi0 has no far blocks");
+    double worst = 0.0;
+    for (const char *windows : {"1", "2"}) {
+        const auto got = chi0("1", windows);
+        require_true(comm, got.size() == expected.size(), name + " number of results");
+        for (size_t i = 0; i < got.size(); ++i) {
+            bool near_only = true;
+            for (const auto &[a, row] : got[i])
+                for (const auto &entry : row)
+                    near_only = near_only && (has_c(a, entry.first.first) || has_c(entry.first.first, a));
+            require_true(comm, near_only, name + " far block in the result");
+            worst = std::max(worst, max_diff_native(comm, expected[i], got[i]));
+        }
+    }
+    unsetenv("GDLA_CHI0_LOCAL");
+    unsetenv("GDLA_SUPERATOM_WINDOWS");
+    require_true(comm, worst < 1e-11, name + " local chi0 err=" + sci(worst));
+    if (rank == 0)
+        std::printf("PASS case=%s far pairs=%d/%d symmetric=%d err=%.1e\n", name.c_str(), n_far, n * n, int(symmetric), worst);
+}
+
 void test_api_and_env(MPI_Comm comm, bool use_gpu) {
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
@@ -507,6 +598,20 @@ int main(int argc, char **argv) {
         run_far_w_case(MPI_COMM_WORLD, "far_w_windows_host_c_n23_c3", 23, ao, aux, 5.5, 3);
         unsetenv("GDLA_SUPERATOM_WINDOWS");
         unsetenv("GDLA_SUPERATOM_HOST_C");
+    }
+
+    // Local chi0: 88-wide panels, mixed widths, columns wider than 128 AO, with and without mirrored blocks.
+    if (use_gpu) {
+        Basis ao, aux;
+        for (int i = 0; i < 18; ++i) { ao[i] = 22; aux[i] = 25 + i % 2; }
+        run_local_chi0_case(MPI_COMM_WORLD, "local_chi0_n18_c4", 18, ao, aux, 5.5, 4, true);
+        run_local_chi0_case(MPI_COMM_WORLD, "local_chi0_n18_c4", 18, ao, aux, 5.5, 4, false);
+        ao.clear(); aux.clear();
+        for (int i = 0; i < 23; ++i) { ao[i] = 3 + 2 * (i % 3); aux[i] = 7 + 4 * ((i + 1) % 3); }
+        run_local_chi0_case(MPI_COMM_WORLD, "local_chi0_n23_c3", 23, ao, aux, 5.5, 3, true);
+        ao.clear(); aux.clear();
+        for (int i = 0; i < 9; ++i) { ao[i] = (i % 3) ? 6 : 130; aux[i] = 7 + (i % 3); }
+        run_local_chi0_case(MPI_COMM_WORLD, "local_chi0_wide_n9_c2", 9, ao, aux, 5.5, 2, false);
     }
 
     // Column windows and C streamed from the host. Both follow from the device memory otherwise.

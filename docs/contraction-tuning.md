@@ -704,6 +704,27 @@ so compare the quasiparticle energies with a run without it.
   reaches 0.3 eV and more. With `r = 64` the first two numbers are 0.04 and
   2 meV, but nothing is gained in time.
 
+### Local chi0
+
+`GDLA_CHI0_LOCAL=1` (default 0, off) computes only the blocks of the Γ
+polarizability between atoms that C couples in at least one direction. The
+other blocks are absent from the result, and a consumer has to take them as
+zero. It applies to the super-atom path on GPUs. This is an approximation,
+so compare the quasiparticle energies with a run without it.
+
+- It needs a polarizability that decays fast in the auxiliary basis of C, as
+  in an insulator. Do not cut the polarizability after a transformation to a
+  smaller basis, which is not local.
+- The range follows from the orbitals. A shorter one fails: for hBN, C reaches
+  19.7 bohr, and cutting at 18 bohr moves the gap by 44 meV.
+- It pays when many atom pairs are far. For hBN it keeps 45% of the blocks
+  with 288 atoms and 23% with 576 atoms.
+- For 288 hBN atoms the gap changes by 0.7 meV and Σc(iω) by at most 9 meV, for
+  every state. Analytic continuation can enlarge this: with 12 Padé points,
+  states from -10 to 20 eV move by at most 17 meV, but those from -15 to -10 eV
+  by 71 meV (median). There the full result itself moves by 150 meV and more
+  with another number of Padé points.
+
 ## Checking a change
 
 1. For multi-rank Γ GPU runs, assign distinct local devices and build with
