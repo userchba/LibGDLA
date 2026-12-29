@@ -1,9 +1,16 @@
 // DDLA implementation of the GPU operations used by the ported LibRI kernels.
 #pragma once
 #include <ddla/ddla.h>
+#include <gdla/gdla_config.h>
 #include <mpi.h>
 #include <limits>
 #include <stdexcept>
+
+namespace gdla::contractions::periodic_detail {
+#if GDLA_HAS_CHI0_KERNELS
+void release_periodic_batch_pool(void* queue_handle) noexcept;
+#endif
+} // namespace gdla::contractions::periodic_detail
 
 namespace gdla::contractions::detail::GPU_Backend {
 
@@ -31,7 +38,12 @@ public:
     }
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
-    ~Context() { ddla::ddlaDestroy(queue_); }
+    ~Context() {
+#if GDLA_HAS_CHI0_KERNELS
+        periodic_detail::release_periodic_batch_pool(queue_);
+#endif
+        ddla::ddlaDestroy(queue_);
+    }
     Queue queue() const { return queue_; }
 
     // Keep handle creation local so callers can agree before collective setup.
