@@ -2614,13 +2614,14 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const ColWind
 
 // CWCG HC: Sigma[:, active_C] += H[:, kappa] * C_fwd[kappa, active_C]
 // Fused n_g packed H_panel broadcast + single (n_g * A_R) x F_k GEMM + double-buffered async comm_stream overlap.
-// With p x p cyclic ownership, HC holds H[r,k] and C_rev[b,k] on
-// process column k. C^T T holds T[k,c] and C_fwd[k,b] on process row k.
-// Broadcast only C within that line. Each rank accumulates p partial
-// Sigma blocks and exchanges them across the perpendicular line.
+// HC holds H[r,k] and C_rev[b,k] on process column k. C^T T holds T[k,c]
+// and C_fwd[k,b] on process row k. Broadcast only C within that line. Each
+// rank accumulates one partial Sigma block for every process of the
+// perpendicular line and exchanges them there. nr is a multiple of nc, as
+// MPI_Dims_create gives it, so b % nr also fixes the process column of b.
 inline bool can_keep_local_k(const SuperAtomCoefficients &sc, int n_g) {
     const int p = sc.nr;
-    if (n_g != 2 || p != sc.nc || p < 2 || (p & (p - 1)) != 0 || !sa_use_async_comm(sc)) return false;
+    if (n_g != 2 || p < 2 || (p & (p - 1)) != 0 || p % sc.nc != 0 || !sa_use_async_comm(sc)) return false;
     // Use replicated cluster metadata only. Equal AO totals allow matched
     // pair exchanges. Bound the partial sums by the retired second H slot.
     std::vector<size_t> ao(p, 0);
@@ -2655,22 +2656,22 @@ __global__ void sa_add_sigma_pair(const double *pair, double *pos, double *neg, 
 template <bool CT, class Prepare>
 inline void contract_local_k(const SuperAtomCoefficients &sc, const ColWindow &win,
                              Buffer<double> *const *sigma, Workspace &ws, Prepare prepare) {
-    const int p = sc.nr;
+    const int peers = CT ? sc.nr : sc.nc;
     const int me = CT ? sc.myrow : sc.mycol;
     const int line = CT ? sc.mycol : sc.myrow;
-    const size_t a = sc.A_R, words = a * a;
-    const size_t panel_ao = CT ? win.ao : a;
-    // Clusters of every process on the line and the offsets of their AOs there
-    std::vector<std::vector<int>> owned(p);
-    std::vector<size_t> ao_off(sc.num_clusters()), filled(p, 0);
+    const size_t words = sc.A_R * sc.A_C;
+    const size_t panel_ao = CT ? win.ao : sc.A_R;
+    // Clusters of every process row and the offsets of their AOs on the process that keeps them
+    std::vector<std::vector<int>> owned(sc.nr);
+    std::vector<size_t> ao_off(sc.num_clusters()), filled(peers, 0);
     for (int b = 0; b < sc.num_clusters(); ++b) {
-        owned[b % p].push_back(b);
-        ao_off[b] = filled[b % p];
-        filled[b % p] += sc.part.clusters[b].ao_total;
+        owned[b % sc.nr].push_back(b);
+        ao_off[b] = filled[b % peers];
+        filled[b % peers] += sc.part.clusters[b].ao_total;
     }
 
     struct Step {
-        int k, root;
+        int k, root, peer;
         CPanels::Step c;
         ScatterBlocks add;
     };
@@ -2680,13 +2681,14 @@ inline void contract_local_k(const SuperAtomCoefficients &sc, const ColWindow &w
     for (int k : CT ? sc.row_clusters : win.clusters) {
         if (!sc.c_any_with_row[k]) continue;
         max_panel = std::max(max_panel, 2 * panel_ao * sc.part.clusters[k].fused_total);
-        for (int root = 0; root < p; ++root) {
-            Step s{k, root, {}, {}};
-            s.c = panels.cluster_row(owned[root], k, line == root,
+        for (int row = 0; row < sc.nr; ++row) {
+            const int root = CT ? row % sc.nc : row;
+            Step s{k, root, row % peers, {}, {}};
+            s.c = panels.cluster_row(owned[row], k, line == root,
                                      [&](int b, size_t col, size_t n) { s.add.add(col, ao_off[b], n); });
             if (!s.c.ld) continue;
             max_c = std::max(max_c, s.c.words());
-            max_out = std::max(max_out, (CT ? win.ao : 2 * a) * s.c.ld);
+            max_out = std::max(max_out, (CT ? win.ao : 2 * sc.A_R) * s.c.ld);
             steps.push_back(std::move(s));
         }
     }
@@ -2695,8 +2697,8 @@ inline void contract_local_k(const SuperAtomCoefficients &sc, const ColWindow &w
     auto &panel = async.db_a[0];
     auto &sums = async.db_a[1];
     panel.reserve(std::max(max_panel, 2 * words));
-    sums.reserve(2 * words * p);
-    check(GPU_RUNTIME(Memset)(sums.ptr(), 0, 2 * words * p * sizeof(double)));
+    sums.reserve(2 * words * peers);
+    check(GPU_RUNTIME(Memset)(sums.ptr(), 0, 2 * words * peers * sizeof(double)));
     ws.gemm_out.reserve(max_out);
     for (auto &c : async.db_b) c.reserve(max_c);
     panels.upload(ws);
@@ -2709,18 +2711,18 @@ inline void contract_local_k(const SuperAtomCoefficients &sc, const ColWindow &w
         const size_t f = s.c.rows, width = s.c.ld;
         const auto *c = async.db_b[slot].ptr();
         auto *out = ws.gemm_out.ptr();
-        auto *sum = sums.ptr() + s.root * 2 * words;
+        auto *sum = sums.ptr() + s.peer * 2 * words;
         if (!CT) {
-            rm_gemm(sc.blas_ctx.handle(), false, false, 2 * a, width, f, 1.0,
+            rm_gemm(sc.blas_ctx.handle(), false, false, 2 * sc.A_R, width, f, 1.0,
                     panel.ptr(), f, c, width, 0.0, out, width);
-            launch_scatter_add_cols(out, sum, s.add.src, s.add.dst, s.add.counts, 2 * a, width, a,
+            launch_scatter_add_cols(out, sum, s.add.src, s.add.dst, s.add.counts, 2 * sc.A_R, width, sc.A_C,
                                     ws.u1, ws.u2, ws.u3);
         } else if (win.ao) {
             for (int g = 0; g < 2; ++g) {
                 rm_gemm(sc.blas_ctx.handle(), true, false, width, win.ao, f, 1.0, c, width,
                         panel.ptr() + g * f * win.ao, win.ao, 0.0, out, win.ao);
                 launch_scatter_add_rows(out, sum + g * words, s.add.src, s.add.dst, s.add.counts,
-                                        win.ao, a, win.ao0, ws.u1, ws.u2, ws.u3);
+                                        win.ao, sc.A_C, win.ao0, ws.u1, ws.u2, ws.u3);
             }
         }
     }, [&](size_t i) {
@@ -2729,18 +2731,18 @@ inline void contract_local_k(const SuperAtomCoefficients &sc, const ColWindow &w
 
     // The default stream is current again. XOR pairs are disjoint at
     // each step. Reuse the now idle H/T panel as the receive buffer.
-    for (int mask = 0; mask < p; ++mask) {
+    for (int mask = 0; mask < peers; ++mask) {
         const int peer = me ^ mask;
         const double *pair = sums.ptr() + peer * 2 * words;
         if (mask) {
-            exchange_panel(CT ? peer * p + line : line * p + peer, pair, panel.ptr(), 2 * words);
+            exchange_panel(CT ? peer * sc.nc + line : line * sc.nc + peer, pair, panel.ptr(), 2 * words);
             pair = panel.ptr();
         }
         GPU_LAUNCH(sa_add_sigma_pair, grid1d(words), 256, 0, 0, pair, sigma[0]->ptr(), sigma[1]->ptr(), words);
     }
     if (experiment_flag("GDLA_SUPERATOM_AUDIT"))
         std::fprintf(stderr, "GDLA_LOCAL_K phase=%s row=%d col=%d panels=%zu peers=%d bytes_per_peer=%zu\n",
-                     CT ? "CT" : "HC", sc.myrow, sc.mycol, steps.size(), p - 1, 2 * words * sizeof(double));
+                     CT ? "CT" : "HC", sc.myrow, sc.mycol, steps.size(), peers - 1, 2 * words * sizeof(double));
 }
 
 inline void run_cwcg_hc(const SuperAtomCoefficients &sc, const ColWindow &win, int n_g,
