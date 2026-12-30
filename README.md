@@ -259,9 +259,10 @@ keep walk order to reuse packed W·X products.
 
 CPU PeriodicGW keeps remote inputs across panels within one stage.
 Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same nonnegative integer
-on every rank before `set_parallel` (default 512 MiB per rank). When the
-paired stage fits the budget and MPI request limits, each rank fetches
-the remote blocks it needs once and computes its panels locally.
+on every rank before `set_parallel`. The default per rank is 512 MiB times
+the smallest OpenMP team of all ranks. When the paired stage fits the
+budget and MPI request limits, each rank fetches the remote blocks it needs
+once and computes its panels locally.
 Otherwise each sender gets an equal share of the cache and the temporary
 receive pool handles misses. The pool holds at most twice the largest
 temporary receive payload of that stage, including idle buffers. Zero

@@ -2155,6 +2155,9 @@ int main(int argc,char** argv) {
                 verify<double>(rank,ranks,{2,3,1},false,2,{periodic_detail::close22_walk_order,periodic_detail::close22_walk_order});
                 verify<double>(rank,ranks,{2,3,1},false,11,{2,2});
             }
+            // The default budget follows the team size, which differs here.
+            unsetenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+            verify<double>(rank,ranks,{2,3,1},false,5,{1,2});
             MPI_Finalize();
             return 0;
         }

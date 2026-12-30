@@ -84,7 +84,13 @@ protected:
     void setup(MPI_Comm comm, const std::map<int, Position>& positions, Cell period, bool allow_pair) {
         using namespace periodic_detail;
         Verdict verdict(comm);
+        // Scale with the team to keep the node total independent of the rank
+        // layout. Teams may differ between ranks, but the budget must agree.
         int cache_mib = 512;
+#ifdef _OPENMP
+        cache_mib *= omp_get_max_threads();
+#endif
+        MPI_Allreduce(MPI_IN_PLACE, &cache_mib, 1, MPI_INT, MPI_MIN, comm);
         const bool cpu_exx = !allow_pair && !engine_.using_gpu();
         bool transpose = false;
         bool hermitian = false;

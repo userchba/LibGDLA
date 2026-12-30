@@ -389,9 +389,11 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   when several output blocks already run in parallel.
   For multi-rank CPU PeriodicGW, `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB`
   controls the per-rank budget for immutable remote operands retained
-  between panels in a stage. The default is 512 MiB. Set it to 0 for a
-  comparison with temporary receives only. The setting must match across
-  ranks at `set_parallel`. Paired calls can [stage a full exchange](#cpu-paired-gw).
+  between panels in a stage. The default is 512 MiB times the smallest
+  OpenMP team of all ranks, so the node total does not depend on the rank
+  layout. Set it to 0 for a comparison with temporary receives only. The
+  setting must match across ranks at `set_parallel`.
+  Paired calls can [stage a full exchange](#cpu-paired-gw).
   With panel-by-panel exchange each sender gets an equal share. The receiver
   charges both signs together for time-dependent blocks and at least
   4 KiB per entry. Unused space is allocated on demand. The budget excludes
@@ -553,11 +555,11 @@ tiling that receives the least. Close22 also visits W by cell rather than
 by atom pair. Ranks that own different pairs then compute similar
 products between two exchanges instead of waiting for each other.
 Receive buffers are freed before the next exchange, so they stay within
-`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512). A larger
-budget reduces repeated transfers. If even one local panel per exchange
-exceeds the budget, or the budget is 0, the stage keeps 32-term panels
-with one exchange each. An explicit constructor width also keeps the
-panel-by-panel exchange.
+`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512 per OpenMP
+thread). A larger budget reduces repeated transfers. If even one local
+panel per exchange exceeds the budget, or the budget is 0, the stage keeps
+32-term panels with one exchange each. An explicit constructor width also
+keeps the panel-by-panel exchange.
 
 ## Gamma polarizability on GPUs
 
