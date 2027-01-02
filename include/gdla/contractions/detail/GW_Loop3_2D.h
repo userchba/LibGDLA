@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace gdla::contractions::detail {
@@ -21,6 +22,15 @@ namespace gdla::contractions::detail {
 // and contractions in the same order, as in GW_AtomPair.
 class GW_BlockCyclic : public GW_AtomPair {
 public:
+    static constexpr bool has_libri_backend = libri_detail::available;
+
+    void use_libri(bool enabled = true) {
+        if (grid_ || periodic_) throw std::logic_error("Select the LibRI backend before set_parallel");
+        libri_requested_ = enabled;
+    }
+    bool using_libri() const noexcept { return periodic_ && periodic_->using_libri(); }
+    bool libri_uses_gpu() const noexcept { return periodic_ && periodic_->libri_uses_gpu(); }
+
     void use_gpu(bool enabled = true) {
         if (grid_ || periodic_) throw std::logic_error("Select the GW backend before set_parallel");
         gpu_requested_ = enabled;
@@ -82,6 +92,20 @@ public:
         if (!superatom_explicit_) {
             superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
         }
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        if (use_libri_backend) {
+            auto next = std::make_unique<PeriodicGW<double>>(ao_, aux_);
+            next->use_gpu(gpu_requested_);
+            next->use_libri(true);
+            next->set_parallel(comm, positions, lattice, period);
+            GW_BlockCyclic::Sigmas.clear();
+#if DDLA_HAS_GPU
+            block_gpu_.reset();
+#endif
+            inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset();
+            periodic_ = std::move(next);
+            return;
+        }
         const std::array<int, 7> options{period[0], period[1], period[2], tiles_per_panel_,
                                          overlap_panels_, force_periodic_, superatom_cluster_size_};
         auto root_options = options;
@@ -96,6 +120,7 @@ public:
                                      "Multi-k GW requires the image-resolved atom-pair layout");
             auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
             next->use_gpu(gpu_requested_);
+            next->use_libri(false);
             next->prefer_compact_gpu(prefer_compact_);
             next->set_parallel(comm,positions,lattice,period);
             GW_BlockCyclic::Sigmas.clear();
@@ -163,7 +188,7 @@ public:
 #endif
     }
     bool uses_reordered_pairs() const { return !periodic_ && GW_AtomPair::uses_reordered_pairs(); }
-    bool uses_atom_pairs() const { return bool(periodic_) || GW_AtomPair::uses_atom_pairs(); }
+    bool uses_atom_pairs() const { return !using_libri() && (bool(periodic_) || GW_AtomPair::uses_atom_pairs()); }
     bool uses_dense_blocks() const { return bool(layout_); }
 
     void set_x_stars(PeriodicGW<double>::XStars stars) {
@@ -377,6 +402,7 @@ public:
 
 private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
+    std::optional<bool> libri_requested_;
     bool selected_ = false, force_periodic_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;
     enum class PairMode : unsigned char { Disabled, Enabled, Automatic, Mixed };

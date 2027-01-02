@@ -24,4 +24,8 @@
    reject an explicit shared-x request. */
 #define GDLA_HAS_SHARED_X @GDLA_HAS_SHARED_X@
 
+/* Optional LibRI contraction backend (GDLA_ENABLE_LIBRI_BACKEND). */
+#define GDLA_HAS_LIBRI_BACKEND @GDLA_HAS_LIBRI_BACKEND@
+#define GDLA_HAS_LIBRI_FINE_GRAINED_LOCK @GDLA_HAS_LIBRI_FINE_GRAINED_LOCK@
+
 #endif /* GDLA_CONFIG_H */

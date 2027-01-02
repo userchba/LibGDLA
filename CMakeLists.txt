@@ -25,6 +25,38 @@ target_include_directories(gdla PUBLIC
 # names. In particular DTK's hipsolver exports a different Fortran POTRF ABI.
 target_link_libraries(gdla PUBLIC BLAS::BLAS ddla::ddla MPI::MPI_CXX)
 option(GDLA_TEST_GPU "Run the matrix and contraction tests on the LibDDLA GPU backend" OFF)
+option(GDLA_ENABLE_LIBRI_BACKEND "Enable optional LibRI contraction backend in LibGDLA" OFF)
+
+set(GDLA_HAS_LIBRI_BACKEND 0)
+set(GDLA_HAS_LIBRI_FINE_GRAINED_LOCK 0)
+if(GDLA_ENABLE_LIBRI_BACKEND)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    find_path(LIBCOMM_INCLUDE_DIR Comm/Comm_Tools.h REQUIRED)
+    target_include_directories(gdla PUBLIC "$<BUILD_INTERFACE:${LIBCOMM_INCLUDE_DIR}>")
+    set(GDLA_HAS_LIBRI_BACKEND 1)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_INCLUDES "${LIBRI_INCLUDE_DIR}" "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
+    set(CMAKE_REQUIRED_LIBRARIES MPI::MPI_CXX OpenMP::OpenMP_CXX)
+    unset(GDLA_LIBRI_FINE_GRAINED_LOCK_CHECK CACHE)
+    check_cxx_source_compiles("
+        #include <RI/ri/LRI.h>
+        #include <complex>
+        void f(RI::LRI<int, int, 3, double>& r, RI::LRI<int, int, 3, std::complex<double>>& c) {
+            r.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
+            c.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
+        }
+        int main() { return 0; }" GDLA_LIBRI_FINE_GRAINED_LOCK_CHECK)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(GDLA_LIBRI_FINE_GRAINED_LOCK_CHECK)
+        set(GDLA_HAS_LIBRI_FINE_GRAINED_LOCK 1)
+    endif()
+else()
+    find_package(OpenMP QUIET COMPONENTS CXX)
+endif()
+if(TARGET OpenMP::OpenMP_CXX)
+    target_link_libraries(gdla PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 if(BUILD_TESTING)
     find_path(LIBCOMM_INCLUDE_DIR Comm/Comm_Tools.h)
@@ -66,12 +98,8 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 endif()
-find_package(OpenMP QUIET COMPONENTS CXX)
-if(TARGET OpenMP::OpenMP_CXX)
-    target_link_libraries(gdla PUBLIC OpenMP::OpenMP_CXX)
-endif()
 include(cmake/AtomPairGPU.cmake)
-# Generated capability header; AtomPairGPU.cmake decides the values.
+# Generated capability header; CMakeLists.txt and AtomPairGPU.cmake decide the values.
 configure_file(include/gdla/gdla_config.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/include/gdla/gdla_config.h" @ONLY)
 include(cmake/Contractions.cmake)

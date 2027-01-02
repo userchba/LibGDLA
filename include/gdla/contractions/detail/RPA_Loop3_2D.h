@@ -4,8 +4,10 @@
 #include "AtomPair_Inputs.h"
 #include "Loop3_2D.h"
 #include "SuperAtom_Clusters.h"
+#include "../periodic_chi0.hpp"
 #include <gdla/gdla_config.h>
 #include <memory>
+#include <optional>
 
 namespace gdla::contractions::detail {
 // Real Gamma RPA adapter. Select the basis with use_atom_pairs and call
@@ -14,6 +16,8 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     using Base=Pair2D::AtomPairInputs;
     int edge_=0;
     bool gpu_requested_ = false;
+    std::optional<bool> libri_requested_;
+    std::unique_ptr<PeriodicPolarizability<double>> libri_rpa_;
     Chi0Dispatch chi0_dispatch_;
     int superatom_cluster_size_ = 0;
     bool superatom_explicit_ = false;
@@ -32,29 +36,51 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     std::shared_ptr<GPUSolver> gpu_solver_;
 
 public:
+    static constexpr bool has_libri_backend = libri_detail::available;
     Native chi0s;
     Chi0Dispatch chi0_dispatch() const noexcept { return chi0_dispatch_; }
+    void use_libri(bool enabled = true) {
+        if (grid_ || libri_rpa_) throw std::logic_error("Select the LibRI backend before set_parallel");
+        libri_requested_ = enabled;
+    }
+    bool using_libri() const noexcept { return bool(libri_rpa_); }
+    bool libri_uses_gpu() const noexcept { return libri_rpa_ && libri_rpa_->libri_uses_gpu(); }
+    void set_symmetry(bool active, const std::map<std::pair<int, int>, std::set<Cell>>& sectors) {
+        if (libri_rpa_) {
+            libri_rpa_->set_symmetry(active, sectors);
+            return;
+        }
+        Base::set_symmetry(active, sectors);
+    }
     void set_Gs_pos(const Native& input, double threshold, const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->set_Gs_pos(input, threshold, suffix); return; }
         store("Gs_pos_", suffix, input, threshold, 2);
     }
     void set_Gs_neg(const Native& input, double threshold, const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->set_Gs_neg(input, threshold, suffix); return; }
         store("Gs_neg_", suffix, input, threshold, 2);
     }
-    void free_Gs_pos(const std::string& suffix = "") { inputs_.erase("Gs_pos_" + suffix); }
-    void free_Gs_neg(const std::string& suffix = "") { inputs_.erase("Gs_neg_" + suffix); }
+    void free_Gs_pos(const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->free_Gs_pos(suffix); return; }
+        inputs_.erase("Gs_pos_" + suffix);
+    }
+    void free_Gs_neg(const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->free_Gs_neg(suffix); return; }
+        inputs_.erase("Gs_neg_" + suffix);
+    }
     void use_gpu(bool enabled = true) {
-        if (grid_) throw std::logic_error("Select the chi0 backend before set_parallel");
+        if (grid_ || libri_rpa_) throw std::logic_error("Select the chi0 backend before set_parallel");
         gpu_requested_ = enabled;
     }
     // Zero selects atom-pair panels. A positive width selects block-cyclic SUMMA.
     void select_layout(int edge) {
-        if (grid_) throw std::logic_error("Select chi0 layout before set_parallel");
+        if (grid_ || libri_rpa_) throw std::logic_error("Select chi0 layout before set_parallel");
         edge_=edge;
     }
     // Opt-in spatial / sparsity-graph super-atom cluster blocking for GPU chi0.
     // Pass 0 or 1 to disable; values >= 2 group atoms into super-atom clusters.
     void use_superatom_clusters(int target_size = 8) {
-        if (grid_) throw std::logic_error("Configure super-atom clusters before set_parallel");
+        if (grid_ || libri_rpa_) throw std::logic_error("Configure super-atom clusters before set_parallel");
         if (target_size < 0) throw std::invalid_argument("Super-atom cluster size must be non-negative");
         superatom_cluster_size_ = target_size;
         superatom_explicit_ = true;
@@ -62,6 +88,24 @@ public:
     int superatom_cluster_size() const { return superatom_cluster_size_; }
     void set_parallel(const MPI_Comm& comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>& lattice, const Cell& period) {
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        if (use_libri_backend) {
+            auto next = std::make_unique<PeriodicPolarizability<double>>(ao_, aux_);
+            next->use_gpu(gpu_requested_);
+            next->use_libri(true);
+            next->set_parallel(comm, positions, lattice, period);
+            gpu_solver_.reset();
+            grid_.reset();
+            inputs_.clear();
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            superatom_caches_.clear();
+#endif
+            chi0s.clear();
+            chi0_dispatch_ = next->chi0_dispatch();
+            libri_rpa_ = std::move(next);
+            return;
+        }
+        libri_rpa_.reset();
         const bool gamma = period == Cell{1,1,1} && !ao_.empty();
         const int mode = gpu_requested_ && !gamma ? -1 : edge_;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
@@ -89,12 +133,14 @@ public:
         }
     }
     void set_Cs(const Native& input, double threshold, const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->set_Cs(input, threshold, suffix); return; }
         Base::set_Cs(input, threshold, suffix);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         superatom_caches_.erase(suffix);
 #endif
     }
     void free_Cs(const std::string& suffix = "") {
+        if (libri_rpa_) { libri_rpa_->free_Cs(suffix); return; }
         Base::free_Cs(suffix);
         if (gpu_solver_) gpu_solver_->contractions.release_gpu_workspace();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
@@ -104,6 +150,7 @@ public:
     // Collective. A true result supplies each upper atom block exactly once,
     // on its producer rank. A false result leaves chi0s untouched.
     bool try_cal_chi0s_local_upper() {
+        if (libri_rpa_) return false;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
             const auto &c = field("Cs_");
@@ -119,6 +166,12 @@ public:
     }
 
     void cal_chi0s(const std::array<std::string,3>& suffix={"","",""}) {
+        if (libri_rpa_) {
+            libri_rpa_->cal_chi0s(suffix);
+            chi0s = std::move(libri_rpa_->chi0s);
+            chi0_dispatch_ = libri_rpa_->chi0_dispatch();
+            return;
+        }
         if (!grid_) throw std::logic_error("Call set_parallel before contracting");
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto positive = inputs_.find("Gs_pos_" + suffix[1]);
@@ -150,7 +203,7 @@ public:
     }
     // Opt-in multi-tau batched chi0: amortizes C broadcasts and compaction across multiple (G+, G-) pairs.
     std::vector<Native> cal_chi0s_batch(const std::vector<std::array<std::string, 3>>& suffixes) {
-        if (!grid_) throw std::logic_error("Call set_parallel before contracting");
+        if (!grid_ && !libri_rpa_) throw std::logic_error("Call set_parallel before contracting");
         std::vector<Native> results;
         results.reserve(suffixes.size());
         if (suffixes.empty()) return results;
