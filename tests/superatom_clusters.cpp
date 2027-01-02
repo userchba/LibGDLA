@@ -703,6 +703,82 @@ int main(int argc, char **argv) {
         run_case(MPI_COMM_WORLD, use_gpu, "wide_atom_n6_c2", 6, ao, aux, 1e4, 2);
     }
 
+    // Case 6: Shared SuperAtomCache handoff from Polarizability -> GW (skips GW set_Cs)
+    if (use_gpu) {
+        int nprocs = 1; MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        const int n = 12;
+        Basis ao, aux;
+        std::map<int, Position> pos;
+        for (int i = 0; i < n; ++i) {
+            ao[i] = 3 + (i % 2);
+            aux[i] = 6 + (i % 3);
+            pos[i] = {double(i % 4) * 2.2, double(i / 4) * 2.2, 0.0};
+        }
+        const std::array<Position, 3> lattice = {Position{8.8, 0, 0}, Position{0, 6.6, 0}, Position{0, 0, 8.8}};
+        const std::array<int, 3> period = {1, 1, 1};
+        Native C_loc, W_loc, Gp_loc, Gn_loc;
+        for (int a = rank; a < n; a += nprocs) {
+            for (int b = 0; b < n; ++b) {
+                if (a == b || ((a + b) % 3 == 0)) {
+                    Tensor<double> tc({aux[a], ao[a], ao[b]});
+                    for (size_t k = 0; k < tc.shape.get_shape_all(); ++k)
+                        tc.ptr()[k] = 0.15 * std::sin(0.2 + 0.19 * (a * 17 + b * 23 + k + 1));
+                    C_loc[a][{b, {0, 0, 0}}] = std::move(tc);
+                }
+                Tensor<double> tw({aux[a], aux[b]});
+                for (size_t k = 0; k < tw.shape.get_shape_all(); ++k)
+                    tw.ptr()[k] = 0.12 * std::cos(0.4 + 0.13 * (a * 31 + b * 11 + k + 1));
+                W_loc[a][{b, {0, 0, 0}}] = std::move(tw);
+                Tensor<double> tp({ao[a], ao[b]}), tn({ao[a], ao[b]});
+                for (size_t k = 0; k < tp.shape.get_shape_all(); ++k) {
+                    tp.ptr()[k] = 0.2 * std::sin(0.3 + 0.07 * (a * 13 + b * 29 + k + 1));
+                    tn.ptr()[k] = 0.2 * std::cos(0.6 + 0.11 * (a * 19 + b * 7 + k + 1));
+                }
+                Gp_loc[a][{b, {0, 0, 0}}] = std::move(tp);
+                Gn_loc[a][{b, {0, 0, 0}}] = std::move(tn);
+            }
+        }
+        Polarizability rpa;
+        rpa.use_atom_pairs(ao, aux); rpa.use_gpu(true); rpa.use_superatom_clusters(4);
+        rpa.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        rpa.set_Cs(C_loc, 0.0);
+        require_true(MPI_COMM_WORLD, rpa.has_superatom_cache(), "expected eager superatom cache on Polarizability");
+        rpa.set_Gs_pos(Gp_loc, 0.0); rpa.set_Gs_neg(Gn_loc, 0.0);
+        require_true(MPI_COMM_WORLD, rpa.try_cal_chi0s_local_upper(), "expected local upper chi0");
+        auto shared_cache = rpa.take_superatom_cache();
+        require_true(MPI_COMM_WORLD, bool(shared_cache), "take_superatom_cache returned empty");
+
+        GW gw_ref, gw_shared;
+        gw_ref.use_atom_pairs(ao, aux); gw_ref.use_gpu(true); gw_ref.use_superatom_clusters(4);
+        gw_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        gw_ref.set_Cs(C_loc, 0.0);
+        gw_ref.set_Ws(W_loc, 0.0);
+        gw_ref.set_Gs_pair(Gp_loc, Gn_loc, 0.0, {"p", "n"});
+        std::array<Native, 2> ref_out;
+        require_true(MPI_COMM_WORLD, gw_ref.try_cal_Sigmas_pair("", "", {"p", "n"}, ref_out), "gw_ref pair failed");
+
+        gw_shared.use_atom_pairs(ao, aux); gw_shared.use_gpu(true); gw_shared.use_superatom_clusters(4);
+        gw_shared.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        require_true(MPI_COMM_WORLD, gw_shared.adopt_superatom_cache(std::move(shared_cache)),
+                     "adopt_superatom_cache failed");
+        require_true(MPI_COMM_WORLD, gw_shared.superatom_w_axes() == gw_ref.superatom_w_axes(),
+                     "shared superatom_w_axes mismatch");
+        std::vector<std::uint8_t> adj_shared, adj_ref;
+        require_true(MPI_COMM_WORLD, gw_shared.superatom_c_adjacency(n, adj_shared) &&
+                                     gw_ref.superatom_c_adjacency(n, adj_ref) &&
+                                     adj_shared == adj_ref,
+                     "shared superatom_c_adjacency mismatch");
+        gw_shared.set_Ws(W_loc, 0.0);
+        gw_shared.set_Gs_pair(Gp_loc, Gn_loc, 0.0, {"p", "n"});
+        std::array<Native, 2> shared_out;
+        require_true(MPI_COMM_WORLD, gw_shared.try_cal_Sigmas_pair("", "", {"p", "n"}, shared_out),
+                     "gw_shared pair failed");
+        const double err = std::max(max_diff_native(MPI_COMM_WORLD, ref_out[0], shared_out[0]),
+                                    max_diff_native(MPI_COMM_WORLD, ref_out[1], shared_out[1]));
+        if (rank == 0) std::printf("PASS case=shared_superatom_cache_n12_c4 max_err=%.2e\n", err);
+        require_true(MPI_COMM_WORLD, err < 1e-13, "shared_superatom_cache error exceeded 1e-13");
+    }
+
     MPI_Barrier(MPI_COMM_WORLD);
     if (rank == 0) std::printf("ALL SUPERATOM TESTS PASSED (gpu=%d)\n", int(use_gpu));
     MPI_Finalize();

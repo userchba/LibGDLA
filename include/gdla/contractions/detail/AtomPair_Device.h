@@ -4,8 +4,10 @@
 #include "chi0_dispatch.hpp"
 #include <ddla/ddla.h>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace gdla::contractions::detail::Pair2D {
 void initialize_device_panels(const Grid &grid);
@@ -49,6 +51,16 @@ bool try_contract_mpi_dense_auto_pair_device(const Grid &grid, const Sizes &ao, 
                                              std::array<Map,2> &sigma, MpiDenseCache *coefficients);
 struct SuperAtomCoefficients;
 using SuperAtomCache = std::shared_ptr<SuperAtomCoefficients>;
+SuperAtomCache build_superatom_cache(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                     const std::map<int, std::array<double, 3>> &positions,
+                                     const Map &c, int target_cluster_size);
+bool superatom_cache_matches(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                             int target_cluster_size, const SuperAtomCache &cache);
+void release_superatom_d2h_scratch(SuperAtomCache &cache);
+std::map<int, std::array<int, 2>> superatom_cache_w_axes(const Grid &grid,
+                                                         const SuperAtomCache &cache);
+bool superatom_cache_c_adjacency(const SuperAtomCache &cache, int natom,
+                                 std::vector<std::uint8_t> &adj);
 Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const std::map<int, std::array<double, 3>> &positions,
                           const Map &c, const Map &positive, const Map &negative,

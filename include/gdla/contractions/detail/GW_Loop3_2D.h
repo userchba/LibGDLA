@@ -13,6 +13,9 @@
 #include <cstdlib>
 #include <memory>
 #include <string_view>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace gdla::contractions::detail {
 
@@ -195,6 +198,14 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
+            if (block_gpu_ && superatom_cluster_size_ >= 2) {
+                superatom_caches_[suffix] = Pair2D::build_superatom_cache(
+                    *grid_, ao_, aux_, positions_, inputs_.at("Cs_" + suffix), superatom_cluster_size_);
+                inputs_.erase("Cs_" + suffix);
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+            }
 #endif
             return;
         }
@@ -203,12 +214,43 @@ public:
         if (block_gpu_) block_gpu_->coefficients.erase(suffix);
 #endif
     }
-    // Collective after set_Cs. Empty for ordinary layouts. For the default
-    // C field, owner(i,j) = axes.at(i)[0] + axes.at(j)[1] in grid_->comm().
+    // Collective after set_parallel. Adopts a compatible SuperAtomCache built by RPA_Loop3_2D
+    // so GW skips set_Cs and avoids duplicating host Cs or rebuilding c_fwd/c_rev.
+    bool adopt_superatom_cache(Pair2D::SuperAtomCache cache, const std::string &suffix = "") {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2) return false;
+        if (!Pair2D::superatom_cache_matches(*grid_, ao_, aux_, superatom_cluster_size_, cache))
+            return false;
+        inputs_.erase("Cs_" + suffix);
+        superatom_caches_[suffix] = std::move(cache);
+        return true;
+#else
+        (void)cache; (void)suffix;
+        return false;
+#endif
+    }
+    bool superatom_c_adjacency(int natom, std::vector<std::uint8_t> &adj,
+                               const std::string &suffix = "") const {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        auto it = superatom_caches_.find(suffix);
+        if (it == superatom_caches_.end() || !it->second) return false;
+        return Pair2D::superatom_cache_c_adjacency(it->second, natom, adj);
+#else
+        (void)natom; (void)adj; (void)suffix;
+        return false;
+#endif
+    }
+    // Collective after set_Cs or adopt_superatom_cache. Empty for ordinary layouts.
+    // For the default C field, owner(i,j) = axes.at(i)[0] + axes.at(j)[1] in grid_->comm().
     std::map<int, std::array<int, 2>> superatom_w_axes() const {
         std::map<int, std::array<int, 2>> axes;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) {
+            auto it = superatom_caches_.find("");
+            if (it != superatom_caches_.end() && it->second)
+                return Pair2D::superatom_cache_w_axes(*grid_, it->second);
             const auto part = Pair2D::build_superatom_partition(
                 *grid_, ao_, aux_, positions_, field("Cs_"), superatom_cluster_size_);
             for (const auto &[atom, cid] : part.atom_to_cluster)
@@ -354,7 +396,14 @@ public:
         if (periodic_) return periodic_->try_cal_Sigmas_pair(c_name,w_name,g_names,result);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (!can_try_Sigmas_pair()) return false;
-        const auto& c = field("Cs_" + c_name);
+        const bool sa_active = block_gpu_ && !selected_ && superatom_cluster_size_ >= 2;
+        static const Tiles kEmptyTiles;
+        const auto cit = inputs_.find("Cs_" + c_name);
+        auto &sa_cache = superatom_caches_[c_name];
+        int c_present = (cit != inputs_.end() || (sa_active && bool(sa_cache))) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &c_present, 1, MPI_INT, MPI_MIN, grid_->comm());
+        if (!c_present) throw std::invalid_argument("Missing 2D contraction input Cs_" + c_name);
+        const auto& c = (cit != inputs_.end()) ? cit->second : kEmptyTiles;
         const auto& w = field("Ws_" + w_name);
         const auto& g0 = field("Gs_" + g_names[0]);
         const auto& g1 = field("Gs_" + g_names[1]);
@@ -364,14 +413,14 @@ public:
         }
         std::array<Tiles,2> tiles;
         bool ran;
-        if (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) {
+        if (sa_active) {
             auto fit = inputs_.find("Ws_far_" + w_name);
             if (fit != inputs_.end()) {
                 Pair2D::contract_superatom_pair_split_device(*grid_, ao_, aux_, positions_, c, w, fit->second, g0, g1,
-                                                             tiles, superatom_cluster_size_, superatom_caches_[c_name]);
+                                                             tiles, superatom_cluster_size_, sa_cache);
             } else {
                 Pair2D::contract_superatom_pair_device(*grid_, ao_, aux_, positions_, c, w, g0, g1, tiles,
-                                                       superatom_cluster_size_, superatom_caches_[c_name]);
+                                                       superatom_cluster_size_, sa_cache);
             }
             ran = true;
         } else if (mpi_dense_pair_ == PairMode::Automatic) {
@@ -412,15 +461,29 @@ public:
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto w = inputs_.find("Ws_" + suffix[1]);
         const auto g = inputs_.find("Gs_" + suffix[2]);
-        int available = c != inputs_.end() && w != inputs_.end() && g != inputs_.end();
+        const bool sa_active =
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            block_gpu_ && !uses_dense_blocks() && superatom_cluster_size_ >= 2;
+#else
+            false;
+#endif
+        const bool has_c = (c != inputs_.end()) ||
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            (sa_active && superatom_caches_.count(suffix[0]) && bool(superatom_caches_.at(suffix[0])));
+#else
+            false;
+#endif
+        int available = has_c && w != inputs_.end() && g != inputs_.end();
         MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!available) throw std::invalid_argument("Missing C, W or G for 2D GW");
         Tiles out;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (block_gpu_) {
             const bool dense = uses_dense_blocks();
-            if (!dense && superatom_cluster_size_ >= 2) {
-                Pair2D::contract_superatom_device(*grid_, ao_, aux_, positions_, c->second, w->second, g->second,
+            if (sa_active) {
+                static const Tiles kEmptyTiles;
+                const auto &c_ref = (c != inputs_.end()) ? c->second : kEmptyTiles;
+                Pair2D::contract_superatom_device(*grid_, ao_, aux_, positions_, c_ref, w->second, g->second,
                                                   out, superatom_cluster_size_, superatom_caches_[suffix[0]]);
             } else {
                 const bool ran_fixed = dense && grid_->size() == 1 &&

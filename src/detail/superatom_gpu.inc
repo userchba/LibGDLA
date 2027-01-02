@@ -1378,6 +1378,7 @@ struct SuperAtomCoefficients {
     std::shared_ptr<superatom_gpu::FarW> far_w;
 
     // Reuse pinned staging and device buffers across D2H calls.
+    double c_norm = 0.0;
     mutable double *pinned_d2h = nullptr;
     mutable size_t pinned_d2h_cap = 0;
     mutable Buffer<double> d_pack_d2h;
@@ -1395,6 +1396,15 @@ struct SuperAtomCoefficients {
             }
         }
         return pinned_d2h;
+    }
+
+    void release_d2h_scratch() {
+        superatom_gpu::gpu_host_free(pinned_d2h);
+        pinned_d2h = nullptr;
+        pinned_d2h_cap = 0;
+        d_pack_d2h.release();
+        d_nz_d2h.release();
+        d_pack_desc_d2h.release();
     }
 
     ~SuperAtomCoefficients() {
@@ -1424,7 +1434,8 @@ struct SuperAtomCoefficients {
           nr(grid.nrows()), nc(grid.ncols()), myrow(grid.myrow()), mycol(grid.mycol()),
           n_atoms(grid.atoms().size()),
           part(build_superatom_partition(grid, ao, aux, positions, c, target_size)),
-          ao_sizes(ao), aux_sizes(aux) {
+          ao_sizes(ao), aux_sizes(aux),
+          c_norm(chi0_coefficient_norm(grid, ao, aux, c)) {
         const int M = part.num_clusters();
         row_cluster_pos.assign(M, -1);
         col_cluster_pos.assign(M, -1);
@@ -1869,36 +1880,48 @@ inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
             std::sort(items.begin(), items.end(), [](const OutTileItem &x, const OutTileItem &y) {
                 return (x.key_a != y.key_a) ? (x.key_a < y.key_a) : (x.key_b < y.key_b);
             });
-            std::vector<PackOutTileDesc> descs;
-            descs.reserve(items.size());
-            size_t total_words = 0;
-            size_t max_tile_words = 0;
-            for (const auto &it : items) {
-                const size_t w = size_t(it.src_dr) * size_t(it.src_dc);
-                descs.push_back({total_words, it.r0, it.c0, it.src_dr, it.src_dc, it.transpose});
-                total_words += w;
-                max_tile_words = std::max(max_tile_words, w);
-            }
+            // Chunk GPU pack + pinned DMA to <= w_upload_strip_bytes() (default 64 MiB/rank)
+            // so neither d_pack_d2h nor pinned_d2h grows as O(N^2 / P).
+            const size_t max_chunk_words =
+                std::max<size_t>(1, w_upload_strip_bytes() / sizeof(double));
+            std::vector<PackOutTileDesc> batch_descs;
+            for (size_t t0 = 0; t0 < items.size();) {
+                batch_descs.clear();
+                size_t batch_words = 0;
+                size_t max_tile_words = 0;
+                size_t t1 = t0;
+                while (t1 < items.size()) {
+                    const auto &it = items[t1];
+                    const size_t w = size_t(it.src_dr) * size_t(it.src_dc);
+                    if (t1 > t0 && batch_words + w > max_chunk_words) break;
+                    batch_descs.push_back({batch_words, it.r0, it.c0, it.src_dr, it.src_dc, it.transpose});
+                    batch_words += w;
+                    max_tile_words = std::max(max_tile_words, w);
+                    ++t1;
+                }
 
-            // Pack all nonzero tiles contiguously on DCU (including upper->lower transposes)
-            sc.d_pack_desc_d2h.upload(descs);
-            sc.d_pack_d2h.reserve(total_words);
-            dim3 pblocks(grid1d(max_tile_words),
-                         static_cast<unsigned int>(std::min<size_t>(descs.size(), 65535u)));
-            GPU_LAUNCH(sa_pack_output_tiles, pblocks, 256, 0, 0,
-                       dev_buf.ptr(), cols, sc.d_pack_desc_d2h.ptr(), descs.size(), sc.d_pack_d2h.ptr());
+                // Pack batch tiles contiguously on GPU (including upper->lower transposes).
+                sc.d_pack_desc_d2h.upload(batch_descs);
+                sc.d_pack_d2h.reserve(batch_words);
+                dim3 pblocks(grid1d(max_tile_words),
+                             static_cast<unsigned int>(std::min<size_t>(batch_descs.size(), 65535u)));
+                GPU_LAUNCH(sa_pack_output_tiles, pblocks, 256, 0, 0,
+                           dev_buf.ptr(), cols, sc.d_pack_desc_d2h.ptr(), batch_descs.size(), sc.d_pack_d2h.ptr());
 
-            // Single contiguous DMA into cached pinned host buffer
-            double *pinned = sc.reserve_pinned_d2h(total_words);
-            check(GPU_RUNTIME(Memcpy)(pinned, sc.d_pack_d2h.ptr(), total_words * sizeof(double), gpu::device_to_host));
+                // Contiguous DMA into bounded pinned host staging buffer.
+                double *pinned = sc.reserve_pinned_d2h(batch_words);
+                check(GPU_RUNTIME(Memcpy)(pinned, sc.d_pack_d2h.ptr(), batch_words * sizeof(double),
+                                          gpu::device_to_host));
 
-            // Sequential memcpy + O(1) sorted emplace_hint into std::map
-            for (size_t t = 0; t < items.size(); ++t) {
-                const auto &it = items[t];
-                const size_t w = size_t(it.out_dr) * size_t(it.out_dc);
-                Tile tile({static_cast<size_t>(it.out_dr), static_cast<size_t>(it.out_dc)});
-                std::memcpy(tile.ptr(), pinned + descs[t].out_off, w * sizeof(double));
-                cluster_out.emplace_hint(cluster_out.end(), std::make_pair(it.key_a, it.key_b), std::move(tile));
+                // Sequential memcpy + O(1) sorted emplace_hint into std::map.
+                for (size_t k = 0; k < batch_descs.size(); ++k) {
+                    const auto &it = items[t0 + k];
+                    const size_t w = size_t(it.out_dr) * size_t(it.out_dc);
+                    Tile tile({static_cast<size_t>(it.out_dr), static_cast<size_t>(it.out_dc)});
+                    std::memcpy(tile.ptr(), pinned + batch_descs[k].out_off, w * sizeof(double));
+                    cluster_out.emplace_hint(cluster_out.end(), std::make_pair(it.key_a, it.key_b), std::move(tile));
+                }
+                t0 = t1;
             }
         }
     }
@@ -4626,7 +4649,7 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
                           const Map &c, const Map &positive, const Map &negative,
                           int target_cluster_size, SuperAtomCache &cache, bool local_upper) {
     detail::check_basis(grid, ao, aux);
-    detail::check_field(grid, c, ao, aux, 'C');
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, positive, ao, aux, 'G');
     detail::check_field(grid, negative, ao, aux, 'G');
     DevicePanelScope collectives(grid);
@@ -4643,7 +4666,7 @@ static Map chi0_superatom_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             check(GPU_RUNTIME(Memset)(chi0_dev.ptr(), 0, sc.U_R * sc.U_C * sizeof(double)));
 
         const bool upper_only = !experiment_flag("GDLA_SUPERATOM_NO_UPPER") &&
-            chi0_symmetric_g(grid, ao, positive, negative, chi0_coefficient_norm(grid, ao, aux, c));
+            chi0_symmetric_g(grid, ao, positive, negative, sc.c_norm);
 
         superatom_gpu::Workspace ws;
         ws.sub_audit = experiment_flag("GDLA_SUPERATOM_SUBTIMING");
@@ -4732,7 +4755,7 @@ std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, 
                                       target_cluster_size, cache)};
     }
     detail::check_basis(grid, ao, aux);
-    detail::check_field(grid, c, ao, aux, 'C');
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
     for (size_t b = 0; b < B; ++b) {
         detail::check_field(grid, *positives[b], ao, aux, 'G');
         detail::check_field(grid, *negatives[b], ao, aux, 'G');
@@ -4771,7 +4794,7 @@ std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, 
 
         bool upper_only = !experiment_flag("GDLA_SUPERATOM_NO_UPPER");
         if (upper_only) {
-            const double c_norm = chi0_coefficient_norm(grid, ao, aux, c);
+            const double c_norm = sc.c_norm;
             for (size_t b = 0; b < B; ++b) {
                 if (!chi0_symmetric_g(grid, ao, *positives[b], *negatives[b], c_norm)) {
                     upper_only = false;
@@ -4858,12 +4881,70 @@ std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, 
     });
 }
 
+SuperAtomCache build_superatom_cache(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                     const std::map<int, std::array<double, 3>> &positions,
+                                     const Map &c, int target_cluster_size) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    SuperAtomCache cache;
+    run_sweep(grid, "super-atom build cache", [&] {
+        superatom_gpu::ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
+    });
+    return cache;
+}
+
+bool superatom_cache_matches(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                             int target_cluster_size, const SuperAtomCache &cache) {
+    int ok = (cache &&
+              cache->target_cluster_size == target_cluster_size &&
+              cache->n_atoms == grid.atoms().size() &&
+              cache->nr == grid.nrows() &&
+              cache->nc == grid.ncols() &&
+              cache->myrow == grid.myrow() &&
+              cache->mycol == grid.mycol() &&
+              cache->ao_sizes == ao &&
+              cache->aux_sizes == aux)
+                 ? 1
+                 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, grid.comm());
+    return ok != 0;
+}
+
+void release_superatom_d2h_scratch(SuperAtomCache &cache) {
+    if (cache) cache->release_d2h_scratch();
+}
+
+std::map<int, std::array<int, 2>> superatom_cache_w_axes(const Grid &grid,
+                                                         const SuperAtomCache &cache) {
+    std::map<int, std::array<int, 2>> axes;
+    if (!cache) return axes;
+    for (const auto &[atom, cid] : cache->part.atom_to_cluster)
+        axes.emplace(atom, std::array<int, 2>{(cid % grid.nrows()) * grid.ncols(), cid % grid.ncols()});
+    return axes;
+}
+
+bool superatom_cache_c_adjacency(const SuperAtomCache &cache, int natom,
+                                 std::vector<std::uint8_t> &adj) {
+    if (!cache || natom <= 0) return false;
+    adj.assign(static_cast<size_t>(natom) * static_cast<size_t>(natom), 0);
+    for (int i = 0; i < natom; ++i) {
+        adj[static_cast<size_t>(i) * natom + i] = 1;
+        for (int j = 0; j < natom; ++j) {
+            if (cache->part.atom_c_has(i, j)) {
+                adj[static_cast<size_t>(i) * natom + j] = 1;
+                adj[static_cast<size_t>(j) * natom + i] = 1;
+            }
+        }
+    }
+    return true;
+}
+
 void contract_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                const std::map<int, std::array<double, 3>> &positions,
                                const Map &c, const Map &w, const Map &g, Map &sigma,
                                int target_cluster_size, SuperAtomCache &cache) {
     detail::check_basis(grid, ao, aux);
-    detail::check_field(grid, c, ao, aux, 'C');
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, g, ao, aux, 'G');
     DevicePanelScope collectives(grid);
     run_sweep(grid, "super-atom CWCG", [&] {
@@ -4879,7 +4960,7 @@ void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Siz
                                     std::array<Map, 2> &sigma, int target_cluster_size,
                                     SuperAtomCache &cache) {
     detail::check_basis(grid, ao, aux);
-    detail::check_field(grid, c, ao, aux, 'C');
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, g0, ao, aux, 'G');
     detail::check_field(grid, g1, ao, aux, 'G');
     DevicePanelScope collectives(grid);
@@ -4934,7 +5015,7 @@ void contract_superatom_pair_split_device(const Grid &grid, const Sizes &ao, con
                                           std::array<Map, 2> &sigma, int target_cluster_size,
                                           SuperAtomCache &cache) {
     detail::check_basis(grid, ao, aux);
-    detail::check_field(grid, c, ao, aux, 'C');
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, g0, ao, aux, 'G');
     detail::check_field(grid, g1, ao, aux, 'G');
     DevicePanelScope collectives(grid);

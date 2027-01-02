@@ -6,6 +6,9 @@
 #include "SuperAtom_Clusters.h"
 #include <gdla/gdla_config.h>
 #include <memory>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace gdla::contractions::detail {
 // Real Gamma RPA adapter. Select the basis with use_atom_pairs and call
@@ -92,6 +95,37 @@ public:
         Base::set_Cs(input, threshold, suffix);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         superatom_caches_.erase(suffix);
+        if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+            superatom_caches_[suffix] = Pair2D::build_superatom_cache(
+                *grid_, ao_, aux_, positions_, inputs_.at("Cs_" + suffix), superatom_cluster_size_);
+            inputs_.erase("Cs_" + suffix);
+#ifdef __GLIBC__
+            malloc_trim(0);
+#endif
+        }
+#endif
+    }
+    bool has_superatom_cache(const std::string& suffix = "") const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        auto it = superatom_caches_.find(suffix);
+        return it != superatom_caches_.end() && bool(it->second);
+#else
+        (void)suffix;
+        return false;
+#endif
+    }
+    Pair2D::SuperAtomCache take_superatom_cache(const std::string& suffix = "") {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        auto it = superatom_caches_.find(suffix);
+        if (it == superatom_caches_.end() || !it->second) return {};
+        auto out = std::move(it->second);
+        superatom_caches_.erase(it);
+        inputs_.erase("Cs_" + suffix);
+        Pair2D::release_superatom_d2h_scratch(out);
+        return out;
+#else
+        (void)suffix;
+        return {};
 #endif
     }
     void free_Cs(const std::string& suffix = "") {
@@ -106,11 +140,17 @@ public:
     bool try_cal_chi0s_local_upper() {
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
-            const auto &c = field("Cs_");
+            static const Tiles kEmptyTiles;
+            auto &cache = superatom_caches_[""];
+            const auto cit = inputs_.find("Cs_");
+            int present = (cache || cit != inputs_.end()) ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
+            if (!present) throw std::invalid_argument("Missing 2D contraction input Cs_");
+            const auto &c = (cit != inputs_.end()) ? cit->second : kEmptyTiles;
             const auto &pos = field("Gs_pos_");
             const auto &neg = field("Gs_neg_");
             chi0s = native_output(Pair2D::chi0_superatom_upper_device(
-                *grid_, ao_, aux_, positions_, c, pos, neg, superatom_cluster_size_, superatom_caches_[""]));
+                *grid_, ao_, aux_, positions_, c, pos, neg, superatom_cluster_size_, cache));
             chi0_dispatch_ = {"superatom-local-upper", grid_->size() == 1 ? "none" : "device"};
             return true;
         }
@@ -123,15 +163,24 @@ public:
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto positive = inputs_.find("Gs_pos_" + suffix[1]);
         const auto negative = inputs_.find("Gs_neg_" + suffix[2]);
-        int present = c != inputs_.end() && positive != inputs_.end() && negative != inputs_.end();
+        const bool sa_active =
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+            gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2;
+#else
+            false;
+#endif
+        const bool has_c = (c != inputs_.end()) || (sa_active && has_superatom_cache(suffix[0]));
+        int present = has_c && positive != inputs_.end() && negative != inputs_.end();
         MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!present)
             throw std::invalid_argument("Missing C or signed G for Loop3 chi0");
         Chi0Dispatch path;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        if (gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+        if (sa_active) {
+            static const Tiles kEmptyTiles;
+            const auto &c_ref = (c != inputs_.end()) ? c->second : kEmptyTiles;
             chi0s = native_output(Pair2D::chi0_superatom_device(*grid_, ao_, aux_, positions_,
-                                                                c->second, positive->second, negative->second,
+                                                                c_ref, positive->second, negative->second,
                                                                 superatom_cluster_size_, superatom_caches_[suffix[0]]));
             chi0_dispatch_ = {"superatom-cluster-blocking", grid_->size() == 1 ? "none" : "device"};
             return;
@@ -156,13 +205,14 @@ public:
         if (suffixes.empty()) return results;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+            static const Tiles kEmptyTiles;
             std::size_t i = 0;
             while (i < suffixes.size()) {
                 const std::string& c_suf = suffixes[i][0];
                 std::size_t j = i;
                 while (j < suffixes.size() && suffixes[j][0] == c_suf) ++j;
                 const auto c = inputs_.find("Cs_" + c_suf);
-                int present = (c != inputs_.end()) ? 1 : 0;
+                int present = (c != inputs_.end() || has_superatom_cache(c_suf)) ? 1 : 0;
                 std::vector<const Pair2D::Map*> pos_ptrs, neg_ptrs;
                 pos_ptrs.reserve(j - i);
                 neg_ptrs.reserve(j - i);
@@ -179,8 +229,9 @@ public:
                 MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
                 if (!present)
                     throw std::invalid_argument("Missing C or signed G for Loop3 chi0 batch");
+                const auto &c_ref = (c != inputs_.end()) ? c->second : kEmptyTiles;
                 auto maps = Pair2D::chi0_superatom_batch_device(
-                    *grid_, ao_, aux_, positions_, c->second, pos_ptrs, neg_ptrs,
+                    *grid_, ao_, aux_, positions_, c_ref, pos_ptrs, neg_ptrs,
                     superatom_cluster_size_, superatom_caches_[c_suf]);
                 for (auto& m : maps) results.push_back(native_output(std::move(m)));
                 i = j;
