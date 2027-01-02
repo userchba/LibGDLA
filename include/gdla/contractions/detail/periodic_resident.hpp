@@ -7,6 +7,7 @@
 #include "gw_placement.hpp"
 #include <memory>
 #include <gdla/gdla_config.h>
+#include <gdla/options.hpp>
 #if GDLA_HAS_CHI0_KERNELS
 #include "periodic_cg.hpp"
 #endif

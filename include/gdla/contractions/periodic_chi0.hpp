@@ -171,6 +171,7 @@ public:
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>& lattice,Cell period) {
         using namespace periodic_detail;
         const gdla::Options opts=explicit_options_ ? *explicit_options_ : gdla::default_options();
+        gdla::detail::ScopedOptions scope(opts);
         const bool use_libri_backend=libri_detail::resolve_use_libri(comm,libri_requested_,opts);
         if (use_libri_backend) {
 #if GDLA_HAS_LIBRI_BACKEND
@@ -480,6 +481,7 @@ private:
     void calculate(const std::array<std::string,3>& names,bool check_spinor) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
+        gdla::detail::ScopedOptions scope(resolved_options_);
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
         auto& c_input=cs_.at(names[0]);
