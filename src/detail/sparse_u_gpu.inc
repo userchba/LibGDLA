@@ -140,6 +140,18 @@ inline const char *su_transport_label(const Grid &grid) {
 #endif
 }
 
+// Collectively ensure RCCL/NCCL panel groups are attached to grid.comm() ONCE before
+// any panel-local loops (so su_reduce_scatter never runs a world MPI_Allreduce inside loops).
+inline void su_ensure_panel_groups(const Grid &grid) {
+    if (grid.size() <= 1) return;
+#ifdef GDLA_HAS_PANEL_CCL
+    int dev = 0;
+    check(GPU_RUNTIME(GetDevice)(&dev));
+    bool reused = false;
+    (void)rccl_panels::retain_panel_groups(grid, dev, reused);
+#endif
+}
+
 inline void su_reduce_scatter(const Grid &grid, const double *d_send, double *d_recv,
                               size_t recv_count, bool row) {
     if (recv_count == 0) return;
@@ -152,15 +164,10 @@ inline void su_reduce_scatter(const Grid &grid, const double *d_send, double *d_
         return;
     }
 #ifdef GDLA_HAS_PANEL_CCL
-    {
-        int dev = 0;
-        check(GPU_RUNTIME(GetDevice)(&dev));
-        bool reused = false;
-        auto &pg = rccl_panels::retain_panel_groups(grid, dev, reused);
-        if (pg.enabled()) {
-            pg.reduce_scatter(d_send, d_recv, recv_count, row, nullptr);
-            return;
-        }
+    if (auto *pg = rccl_panels::grid_panel_groups(grid.comm(), rccl_panels::panel_groups_key());
+        pg && pg->enabled()) {
+        pg->reduce_scatter(d_send, d_recv, recv_count, row, nullptr);
+        return;
     }
 #endif
     // Fallback when ranks share a single GPU (e.g. single-GPU unit tests) or CCL is disabled.
@@ -203,15 +210,10 @@ inline void su_world_alltoallv(const Grid &grid, const double *d_send,
         return;
     }
 #ifdef GDLA_HAS_PANEL_CCL
-    {
-        int dev = 0;
-        check(GPU_RUNTIME(GetDevice)(&dev));
-        bool reused = false;
-        auto &pg = rccl_panels::retain_panel_groups(grid, dev, reused);
-        if (pg.enabled()) {
-            pg.world_alltoallv(d_send, scounts, sdispls, d_recv, rcounts, rdispls, myrank, nullptr);
-            return;
-        }
+    if (auto *pg = rccl_panels::grid_panel_groups(grid.comm(), rccl_panels::panel_groups_key());
+        pg && pg->enabled()) {
+        pg->world_alltoallv(d_send, scounts, sdispls, d_recv, rcounts, rdispls, myrank, nullptr);
+        return;
     }
 #endif
     const size_t stot = sdispls.back() + scounts.back();
@@ -462,6 +464,7 @@ inline double env_double_default(const char *name, double def_val) {
 
 inline void mirror_chi0_upper_device(const Grid &grid, const SuperAtomCoefficients &sc,
                                      Buffer<double> &chi0_dev) {
+    su_ensure_panel_groups(grid);
     const int nprocs = grid.size();
     const size_t n_rc = sc.row_clusters.size();
     const size_t n_cc = sc.col_clusters.size();
@@ -573,6 +576,7 @@ inline void shrink_chi0_device_impl(const Grid &grid, const SuperAtomCoefficient
         return std::chrono::steady_clock::now();
     };
     const auto t0 = now();
+    su_ensure_panel_groups(grid);
 
     if (upper_only) mirror_chi0_upper_device(grid, sc, chi0_dev);
     const auto t1 = now();
@@ -717,6 +721,7 @@ inline void mirror_w_upper_device(const Grid &grid, const SuperAtomCoefficients 
                                   const superatom_gpu::FarW *far,
                                   superatom_gpu::NearWStore *near_w,
                                   Buffer<double> *w_dev) {
+    su_ensure_panel_groups(grid);
     const int nprocs = grid.size();
     const size_t n_r = sc.local_row_atoms.size();
     const size_t n_c = sc.local_col_atoms.size();
@@ -855,13 +860,15 @@ inline void unfold_w_device_impl(const Grid &grid, const SuperAtomCoefficients &
                                  bool w_small_on_device, bool symmetric_w,
                                  const superatom_gpu::FarW *far,
                                  superatom_gpu::NearWStore *near_w,
-                                 Buffer<double> *w_dev) {
+                                 Buffer<double> *w_dev,
+                                 bool do_mirror = true) {
     const bool audit = experiment_flag("GDLA_SUPERATOM_AUDIT");
     auto now = [&]() {
         if (audit) check(GPU_RUNTIME(DeviceSynchronize)());
         return std::chrono::steady_clock::now();
     };
     const auto t0 = now();
+    su_ensure_panel_groups(grid);
 
     const int nr = plan.nr, nc = plan.nc, myrow = plan.myrow, mycol = plan.mycol;
     const int M = sc.num_clusters();
@@ -912,10 +919,11 @@ inline void unfold_w_device_impl(const Grid &grid, const SuperAtomCoefficients &
     }
     for (int q = 0; q < nc; ++q) max_per_q = std::max(max_per_q, cl_by_q[q].size());
 
-    // Choose wave width w_cl (clusters per q) so Step-1 send buffer stays <= 256 MiB.
+    // Choose wave width w_cl (clusters per q) identically across all ranks using global m_s_max
+    // so col_comm ranks always execute the exact same wave schedule.
     const size_t send_budget_words = (size_t(256) << 20) / sizeof(double);
     const size_t one_cl_send_words =
-        std::max<size_t>(1, static_cast<size_t>(nc) * max_u_cl * std::max<size_t>(1, m_s_loc));
+        std::max<size_t>(1, static_cast<size_t>(nc) * max_u_cl * std::max<size_t>(1, static_cast<size_t>(plan.m_s_max)));
     const size_t w_cl = std::max<size_t>(1, std::min(max_per_q, send_budget_words / one_cl_send_words));
 
     double ms_s1 = 0.0, ms_s2 = 0.0;
@@ -1119,7 +1127,7 @@ inline void unfold_w_device_impl(const Grid &grid, const SuperAtomCoefficients &
     d_w_small_owned.release();
 
     const auto tm0 = now();
-    if (symmetric_w) mirror_w_upper_device(grid, sc, far, near_w, w_dev);
+    if (symmetric_w && do_mirror) mirror_w_upper_device(grid, sc, far, near_w, w_dev);
     const auto tm1 = now();
 
     if (grid.rank() == 0 && audit) {
@@ -1590,6 +1598,496 @@ void contract_superatom_pair_from_small_w_device(
         const auto t_far = std::chrono::steady_clock::now();
 
         superatom_gpu::contract_cwcg_prepared_impl(grid, sc, target_cluster_size, far, W_dev, near_w, w_far,
+                                                   2, G_dev, Sigma_dev, s_maps, t0, t_cache, t_upload, t_far);
+    });
+}
+
+// ---------- Streamed W-Stage Near/Far Split Accumulator ----------
+
+struct StreamedSplitWImpl {
+    int n_slots = 0;
+    int far_rank = 0;
+    bool layout_ready = false;
+    size_t near_upper_words = 0;
+    size_t far_upper_words = 0;
+    size_t near_max_block_words = 0;
+    size_t far_max_block_words = 0;
+    std::vector<sparse_u_gpu::NearCopyDesc> near_pack_descs;
+    std::vector<sparse_u_gpu::NearCopyDesc> near_unpack_descs;
+    std::vector<sparse_u_gpu::BlockPackDesc> far_upper_descs;
+    SparseUPlanHandle plan_far;
+    std::vector<std::vector<double>> near_bufs;
+    std::vector<std::vector<double>> far_bufs;
+};
+
+namespace sparse_u_gpu {
+
+// Build compact GPU SparseUPlan for U_Q = U * Q (cluster-diagonal Q_a per atom) directly from
+// plan_near (WcUnfold) and the cached FarW basis Q. Runs once after ifreq == 0 builds FarW.
+inline SparseUPlanHandle build_far_sparse_u_plan_device(const Grid &grid,
+                                                        const SuperAtomCoefficients &sc,
+                                                        const superatom_gpu::FarW &far,
+                                                        const SparseUPlanImpl &plan_near) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto &small = *far.coefficients;
+    const int M = sc.num_clusters();
+    const auto handle = sc.blas_ctx.handle();
+    const double one = 1.0, zero = 0.0;
+
+    // Gather per-atom Q_a (row-major u_a x f_a) for all clusters 0..M-1.
+    std::map<int, std::vector<double>> atom_Q;
+    for (int k = 0; k < M; ++k) {
+        const int root = (k % sc.nr) * sc.nc + (k % sc.nc);
+        for (int atom : sc.part.clusters[k].members) {
+            const size_t u = sc.aux_sizes.at(atom);
+            const size_t f = small.aux_sizes.at(atom);
+            std::vector<double> q(u * f, 0.0);
+            if (grid.rank() == root && u * f > 0) {
+                const size_t r = sc.row_atom_pos.at(atom);
+                check(GPU_RUNTIME(Memcpy)(q.data(), far.row.q.ptr() + far.row.off[r],
+                                          u * f * sizeof(double), gpu::device_to_host));
+            }
+            if (u * f > 0) {
+                MPI_Bcast(q.data(), safe_int(u * f, "streamed far plan Q"), MPI_DOUBLE, root, grid.comm());
+            }
+            atom_Q.emplace(atom, std::move(q));
+        }
+    }
+
+    auto plan_far = std::make_shared<SparseUPlanImpl>();
+    plan_far->mode = SparseUMode::WcUnfold;
+    plan_far->nr = plan_near.nr;
+    plan_far->nc = plan_near.nc;
+    plan_far->myrow = plan_near.myrow;
+    plan_far->mycol = plan_near.mycol;
+    plan_far->n_small = plan_near.n_small;
+    plan_far->n_large = static_cast<int>(small.part.clusters.empty() ? 0 : 0);
+    {
+        size_t tot_far = 0;
+        for (int c = 0; c < M; ++c) tot_far += small.part.clusters[c].aux_total;
+        plan_far->n_large = static_cast<int>(tot_far);
+    }
+    plan_far->mb = plan_near.mb;
+    plan_far->nb = plan_near.nb;
+    plan_far->m_s_loc = plan_near.m_s_loc;
+    plan_far->n_s_loc = plan_near.n_s_loc;
+    plan_far->m_s_max = plan_near.m_s_max;
+    plan_far->n_s_max = plan_near.n_s_max;
+    plan_far->m_s_by_row = plan_near.m_s_by_row;
+    plan_far->n_s_by_col = plan_near.n_s_by_col;
+    plan_far->num_clusters = M;
+    plan_far->density = plan_near.density;
+
+    // Helper: copy device index array verbatim (active small indices per cluster are identical).
+    auto copy_idx_table = [&](const CompactUTable &src, CompactUTable &dst, size_t &total_val_words) {
+        dst.entries.resize(M);
+        total_val_words = 0;
+        size_t total_idx = 0;
+        for (int c = 0; c < M; ++c) {
+            dst.entries[c].k = src.entries[c].k;
+            dst.entries[c].u_cl = static_cast<int>(small.part.clusters[c].aux_total);
+            dst.entries[c].idx_off = src.entries[c].idx_off;
+            dst.entries[c].val_off = total_val_words;
+            total_val_words += static_cast<size_t>(dst.entries[c].k) * static_cast<size_t>(dst.entries[c].u_cl);
+            if (dst.entries[c].k > 0)
+                total_idx = std::max(total_idx, dst.entries[c].idx_off + static_cast<size_t>(dst.entries[c].k));
+        }
+        if (total_idx > 0) {
+            dst.d_idx.reserve(total_idx);
+            check(GPU_RUNTIME(Memcpy)(dst.d_idx.ptr(), src.d_idx.ptr(),
+                                      total_idx * sizeof(int), gpu::device_to_device));
+        }
+        if (total_val_words > 0) {
+            dst.d_vals.reserve(total_val_words);
+            check(GPU_RUNTIME(Memset)(dst.d_vals.ptr(), 0, total_val_words * sizeof(double)));
+        }
+    };
+
+    size_t row_words = 0, col_words = 0;
+    copy_idx_table(plan_near.wc_row, plan_far->wc_row, row_words);
+    copy_idx_table(plan_near.wc_col, plan_far->wc_col, col_words);
+
+    Buffer<double> d_q;
+    for (int c = 0; c < M; ++c) {
+        const auto &er_src = plan_near.wc_row.entries[c];
+        const auto &er_dst = plan_far->wc_row.entries[c];
+        const auto &ec_src = plan_near.wc_col.entries[c];
+        const auto &ec_dst = plan_far->wc_col.entries[c];
+        if (er_src.k == 0 && ec_src.k == 0) continue;
+
+        const size_t u_cl = sc.part.clusters[c].aux_total;
+        const size_t f_cl = small.part.clusters[c].aux_total;
+        for (int atom : sc.part.clusters[c].members) {
+            const size_t u_a = sc.aux_sizes.at(atom);
+            const size_t f_a = small.aux_sizes.at(atom);
+            const size_t u_off = sc.part.atom_aux_off.at(atom);
+            const size_t f_off = small.part.atom_aux_off.at(atom);
+            if (u_a == 0 || f_a == 0) continue;
+            const auto &hq = atom_Q.at(atom);
+            d_q.upload(hq);
+
+            // wc_row: src is col-major (k_r x u_cl), Q_a is row-major (u_a x f_a) == col-major (f_a x u_a)^T.
+            // dst_atom(k_r x f_a) = src_atom(k_r x u_a) * (Q_a^T)^T.
+            if (er_src.k > 0) {
+                const size_t k_r = static_cast<size_t>(er_src.k);
+                const double *src_p = plan_near.wc_row.d_vals.ptr() + er_src.val_off + u_off * k_r;
+                double *dst_p = plan_far->wc_row.d_vals.ptr() + er_dst.val_off + f_off * k_r;
+                blas(GPU_BLAS(Dgemm)(handle, gpu::no_transpose, gpu::transpose,
+                                     safe_int(k_r, "far_u_r m"), safe_int(f_a, "far_u_r n"),
+                                     safe_int(u_a, "far_u_r k"),
+                                     &one, src_p, safe_int(k_r, "far_u_r lda"),
+                                     d_q.ptr(), safe_int(f_a, "far_u_r ldb"),
+                                     &zero, dst_p, safe_int(k_r, "far_u_r ldc")));
+            }
+            // wc_col: src is col-major (u_cl x k_c), dst is col-major (f_cl x k_c).
+            // dst_atom(f_a x k_c, ld=f_cl) = Q_a^T(f_a x u_a, ld=f_a) * src_atom(u_a x k_c, ld=u_cl).
+            if (ec_src.k > 0) {
+                const size_t k_c = static_cast<size_t>(ec_src.k);
+                const double *src_p = plan_near.wc_col.d_vals.ptr() + ec_src.val_off + u_off;
+                double *dst_p = plan_far->wc_col.d_vals.ptr() + ec_dst.val_off + f_off;
+                blas(GPU_BLAS(Dgemm)(handle, gpu::no_transpose, gpu::no_transpose,
+                                     safe_int(f_a, "far_u_c m"), safe_int(k_c, "far_u_c n"),
+                                     safe_int(u_a, "far_u_c k"),
+                                     &one, d_q.ptr(), safe_int(f_a, "far_u_c lda"),
+                                     src_p, safe_int(u_cl, "far_u_c ldb"),
+                                     &zero, dst_p, safe_int(f_cl, "far_u_c ldc")));
+            }
+        }
+    }
+    check(GPU_RUNTIME(DeviceSynchronize)());
+    if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const size_t bytes = plan_far->wc_row.device_bytes() + plan_far->wc_col.device_bytes();
+        std::fprintf(stderr, "GDLA_STREAM_SPLIT_FAR_PLAN M=%d rank=%d dev_MB=%.1f init=%.1fms\n",
+                     M, far.rank, bytes / 1048576.0, ms);
+    }
+    return plan_far;
+}
+
+inline void init_streamed_upper_layout(const SuperAtomCoefficients &sc,
+                                       const superatom_gpu::FarW &far,
+                                       const superatom_gpu::NearWStore &near_w,
+                                       StreamedSplitWImpl &st) {
+    const auto &small = *far.coefficients;
+    const size_t n_r = sc.local_row_atoms.size();
+    const size_t n_c = sc.local_col_atoms.size();
+    st.near_pack_descs.clear();
+    st.near_unpack_descs.clear();
+    st.near_upper_words = 0;
+    st.near_max_block_words = 0;
+    for (size_t r = 0; r < n_r; ++r) {
+        const int a = sc.local_row_atoms[r];
+        const int ca = sc.part.atom_to_cluster.at(a);
+        const int u_a = sc.row_atom_aux[r];
+        for (size_t c = 0; c < n_c; ++c) {
+            if (!far.near[r * n_c + c]) continue;
+            const int b = sc.local_col_atoms[c];
+            const int cb = sc.part.atom_to_cluster.at(b);
+            if (ca > cb) continue;
+            const int u_b = sc.col_atom_aux[c];
+            const size_t words = static_cast<size_t>(u_a) * static_cast<size_t>(u_b);
+            const size_t nw_off = near_w.block_off[r * n_c + c];
+            st.near_pack_descs.push_back({nw_off, st.near_upper_words, u_a, u_b});
+            st.near_unpack_descs.push_back({st.near_upper_words, nw_off, u_a, u_b});
+            st.near_upper_words += words;
+            st.near_max_block_words = std::max(st.near_max_block_words, words);
+        }
+    }
+
+    st.far_upper_descs.clear();
+    st.far_upper_words = 0;
+    st.far_max_block_words = 0;
+    const size_t n_rc = small.row_clusters.size();
+    const size_t n_cc = small.col_clusters.size();
+    for (size_t ri = 0; ri < n_rc; ++ri) {
+        const int ca = small.row_clusters[ri];
+        const int f_a = static_cast<int>(small.part.clusters[ca].aux_total);
+        const size_t r0 = small.row_cl_aux_off[ri];
+        for (size_t ci = 0; ci < n_cc; ++ci) {
+            const int cb = small.col_clusters[ci];
+            if (ca > cb) continue;
+            const int f_b = static_cast<int>(small.part.clusters[cb].aux_total);
+            const size_t c0 = small.col_cl_aux_off[ci];
+            const size_t words = static_cast<size_t>(f_a) * static_cast<size_t>(f_b);
+            st.far_upper_descs.push_back({st.far_upper_words, r0, c0, f_a, f_b});
+            st.far_upper_words += words;
+            st.far_max_block_words = std::max(st.far_max_block_words, words);
+        }
+    }
+    st.far_rank = far.rank;
+    st.layout_ready = true;
+}
+
+} // namespace sparse_u_gpu
+
+bool query_streamed_split_w_stats(const Grid &grid, const SuperAtomCache &cache,
+                                  StreamedSplitWStats &stats) {
+    stats = StreamedSplitWStats{};
+    int ok = cache ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (!ok) return false;
+    const auto &sc = *cache;
+    const int far_rank = superatom_gpu::far_w_rank(grid);
+    if (far_rank <= 0 || !superatom_gpu::has_any_far_pair(grid, sc)) return false;
+
+    const size_t n_r = sc.local_row_atoms.size();
+    const size_t n_c = sc.local_col_atoms.size();
+    uint64_t loc_near_pairs = 0, loc_tot_pairs = static_cast<uint64_t>(n_r) * static_cast<uint64_t>(n_c);
+    uint64_t loc_near_upper_words = 0, loc_far_upper_words = 0;
+    for (size_t r = 0; r < n_r; ++r) {
+        const int a = sc.local_row_atoms[r];
+        const int ca = sc.part.atom_to_cluster.at(a);
+        const size_t u_a = static_cast<size_t>(sc.row_atom_aux[r]);
+        const size_t f_a = std::min<size_t>(u_a, static_cast<size_t>(far_rank));
+        for (size_t c = 0; c < n_c; ++c) {
+            const int b = sc.local_col_atoms[c];
+            const int cb = sc.part.atom_to_cluster.at(b);
+            const size_t u_b = static_cast<size_t>(sc.col_atom_aux[c]);
+            const size_t f_b = std::min<size_t>(u_b, static_cast<size_t>(far_rank));
+            const bool is_near = sc.part.atom_c_has(a, b) || sc.part.atom_c_has(b, a);
+            if (is_near) ++loc_near_pairs;
+            if (ca <= cb) {
+                if (is_near) loc_near_upper_words += u_a * u_b;
+                loc_far_upper_words += f_a * f_b;
+            }
+        }
+    }
+    uint64_t glob[4] = {loc_near_pairs, loc_tot_pairs, loc_near_upper_words, loc_far_upper_words};
+    MPI_Allreduce(MPI_IN_PLACE, glob, 4, MPI_UINT64_T, MPI_SUM, grid.comm());
+    stats.far_rank = far_rank;
+    stats.near_pair_fraction = glob[1] ? static_cast<double>(glob[0]) / static_cast<double>(glob[1]) : 1.0;
+    stats.near_upper_gib = static_cast<double>(glob[2]) * sizeof(double) / 1073741824.0;
+    stats.far_upper_gib = static_cast<double>(glob[3]) * sizeof(double) / 1073741824.0;
+    return true;
+}
+
+StreamedSplitWHandle create_streamed_split_w(const Grid &grid, const SuperAtomCache &cache,
+                                             int n_freqs) {
+    if (!cache || n_freqs <= 0) return {};
+    const int far_rank = superatom_gpu::far_w_rank(grid);
+    if (far_rank <= 0 || !superatom_gpu::has_any_far_pair(grid, *cache)) return {};
+    auto st = std::make_shared<StreamedSplitWImpl>();
+    st->n_slots = n_freqs;
+    st->far_rank = far_rank;
+    st->near_bufs.resize(static_cast<size_t>(n_freqs));
+    st->far_bufs.resize(static_cast<size_t>(n_freqs));
+    return st;
+}
+
+void streamed_split_w_push_freq_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                       const std::map<int, std::array<double, 3>> &positions,
+                                       SuperAtomCache &cache,
+                                       const SparseUPlanHandle &plan_near,
+                                       const StreamedSplitWHandle &streamed,
+                                       int ifreq,
+                                       const double *w_small_ptr, int lld_s,
+                                       bool w_small_on_device, bool symmetric_w) {
+    if (!cache || !plan_near || plan_near->mode != SparseUMode::WcUnfold || !streamed)
+        throw std::invalid_argument("streamed_split_w_push_freq_device: invalid handles");
+    if (ifreq < 0 || ifreq >= streamed->n_slots)
+        throw std::out_of_range("streamed_split_w_push_freq_device: ifreq out of range");
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "streamed W-stage near/far split", [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto &sc = *cache;
+        const int far_rank = streamed->far_rank;
+        superatom_gpu::NearWStore near_w;
+        Buffer<double> w_far;
+
+        if (!streamed->layout_ready) {
+            Buffer<double> W_dev;
+            sparse_u_gpu::unfold_w_device_impl(grid, sc, *plan_near, w_small_ptr, lld_s,
+                                               w_small_on_device, symmetric_w, nullptr, nullptr, &W_dev,
+                                               /*do_mirror=*/true);
+            if (!sc.far_w || sc.far_w->rank != far_rank)
+                sc.far_w = superatom_gpu::make_far_w(grid, sc, ao, aux, positions, {}, far_rank, W_dev.ptr());
+            if (!sc.far_w || !sc.far_w->any)
+                throw std::logic_error("streamed_split_w_push_freq_device: FarW inactive");
+            streamed->plan_far = sparse_u_gpu::build_far_sparse_u_plan_device(grid, sc, *sc.far_w, *plan_near);
+            superatom_gpu::split_far_w_from_device(sc, *sc.far_w, W_dev.ptr(), near_w, w_far);
+            W_dev.release();
+            sparse_u_gpu::init_streamed_upper_layout(sc, *sc.far_w, near_w, *streamed);
+        } else {
+            const auto &far = *sc.far_w;
+            // Upper-cluster only unfold for both NearW and w_far (no full W_dev, no mirroring!).
+            sparse_u_gpu::unfold_w_device_impl(grid, sc, *plan_near, w_small_ptr, lld_s,
+                                               w_small_on_device, /*symmetric_w=*/true, &far, &near_w, nullptr,
+                                               /*do_mirror=*/false);
+            sparse_u_gpu::unfold_w_device_impl(grid, *far.coefficients, *streamed->plan_far,
+                                               w_small_ptr, lld_s, w_small_on_device,
+                                               /*symmetric_w=*/true, nullptr, nullptr, &w_far,
+                                               /*do_mirror=*/false);
+            superatom_gpu::subtract_far_from_near_w(sc, far, w_far, near_w, /*upper_cluster_only=*/true);
+        }
+
+        // Pack upper-cluster NearW and w_far to Host buffers for this frequency.
+        const auto &small = *sc.far_w->coefficients;
+        Buffer<double> d_pack;
+        if (streamed->near_upper_words > 0) {
+            d_pack.reserve(streamed->near_upper_words);
+            Buffer<sparse_u_gpu::NearCopyDesc> d_descs;
+            d_descs.upload(streamed->near_pack_descs);
+            dim3 blk(sparse_u_gpu::grid1d(streamed->near_max_block_words),
+                     static_cast<unsigned int>(std::min<size_t>(streamed->near_pack_descs.size(), 65535u)));
+            GPU_LAUNCH(sparse_u_gpu::su_copy_flat_blocks, blk, 256, 0, 0,
+                       near_w.data.ptr(), d_pack.ptr(), d_descs.ptr(),
+                       streamed->near_pack_descs.size(), 0);
+            check(GPU_RUNTIME(GetLastError)());
+            streamed->near_bufs[static_cast<size_t>(ifreq)].resize(streamed->near_upper_words);
+            check(GPU_RUNTIME(Memcpy)(streamed->near_bufs[static_cast<size_t>(ifreq)].data(),
+                                      d_pack.ptr(),
+                                      streamed->near_upper_words * sizeof(double),
+                                      gpu::device_to_host));
+        }
+        if (streamed->far_upper_words > 0) {
+            d_pack.reserve(streamed->far_upper_words);
+            Buffer<sparse_u_gpu::BlockPackDesc> d_descs;
+            d_descs.upload(streamed->far_upper_descs);
+            dim3 blk(sparse_u_gpu::grid1d(streamed->far_max_block_words),
+                     static_cast<unsigned int>(std::min<size_t>(streamed->far_upper_descs.size(), 65535u)));
+            GPU_LAUNCH(sparse_u_gpu::su_pack_rm_blocks, blk, 256, 0, 0,
+                       w_far.ptr(), small.U_C, d_descs.ptr(),
+                       streamed->far_upper_descs.size(), d_pack.ptr());
+            check(GPU_RUNTIME(GetLastError)());
+            streamed->far_bufs[static_cast<size_t>(ifreq)].resize(streamed->far_upper_words);
+            check(GPU_RUNTIME(Memcpy)(streamed->far_bufs[static_cast<size_t>(ifreq)].data(),
+                                      d_pack.ptr(),
+                                      streamed->far_upper_words * sizeof(double),
+                                      gpu::device_to_host));
+        }
+        if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "GDLA_STREAM_SPLIT_PUSH ifreq=%d near_upper_MB=%.1f far_upper_MB=%.1f time=%.1fms\n",
+                         ifreq, streamed->near_upper_words * sizeof(double) / 1048576.0,
+                         streamed->far_upper_words * sizeof(double) / 1048576.0, ms);
+        }
+    });
+}
+
+void streamed_split_w_release_device(const StreamedSplitWHandle &streamed) {
+    if (streamed) streamed->plan_far.reset();
+}
+
+void streamed_split_w_transform_f2t(const StreamedSplitWHandle &streamed,
+                                    int n_tau, int n_freqs, const double *weights_rm) {
+    if (!streamed || !streamed->layout_ready) return;
+    if (n_tau != n_freqs || n_freqs != streamed->n_slots)
+        throw std::invalid_argument("streamed_split_w_transform_f2t requires n_tau == n_freqs == n_slots");
+    auto transform_inplace = [&](std::vector<std::vector<double>> &bufs, size_t n_elem) {
+        if (n_elem == 0) return;
+        std::vector<double *> ptrs(static_cast<size_t>(n_freqs));
+        for (int k = 0; k < n_freqs; ++k) ptrs[static_cast<size_t>(k)] = bufs[static_cast<size_t>(k)].data();
+#pragma omp parallel if (n_elem >= 4096)
+        {
+            std::vector<double> w(static_cast<size_t>(n_freqs));
+#pragma omp for schedule(static)
+            for (size_t idx = 0; idx < n_elem; ++idx) {
+                for (int k = 0; k < n_freqs; ++k) w[static_cast<size_t>(k)] = ptrs[static_cast<size_t>(k)][idx];
+                for (int it = 0; it < n_tau; ++it) {
+                    const double *row = weights_rm + static_cast<size_t>(it) * static_cast<size_t>(n_freqs);
+                    double acc = 0.0;
+                    for (int k = 0; k < n_freqs; ++k) acc += row[k] * w[static_cast<size_t>(k)];
+                    ptrs[static_cast<size_t>(it)][idx] = acc;
+                }
+            }
+        }
+    };
+    transform_inplace(streamed->near_bufs, streamed->near_upper_words);
+    transform_inplace(streamed->far_bufs, streamed->far_upper_words);
+}
+
+void contract_superatom_pair_from_streamed_split_w_device(
+    const Grid &grid, const Sizes &ao, const Sizes &aux,
+    const std::map<int, std::array<double, 3>> &positions,
+    const Map &c, const StreamedSplitWHandle &streamed,
+    int itau, bool consume_slot,
+    const Map &g0, const Map &g1,
+    std::array<Map, 2> &sigma, int target_cluster_size, SuperAtomCache &cache) {
+    if (!streamed || !streamed->layout_ready)
+        throw std::invalid_argument("contract_superatom_pair_from_streamed_split_w_device: invalid streamed handle");
+    if (itau < 0 || itau >= streamed->n_slots)
+        throw std::out_of_range("contract_superatom_pair_from_streamed_split_w_device: itau out of range");
+    detail::check_basis(grid, ao, aux);
+    if (!cache || !c.empty()) detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "super-atom paired CWCG from streamed split-W", [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        SuperAtomCoefficients &sc = superatom_gpu::ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
+        if (!sc.far_w || !sc.far_w->any || sc.far_w->rank != streamed->far_rank)
+            throw std::logic_error("Streamed split-W contraction requires matching cached FarW");
+        const auto &far = *sc.far_w;
+        const auto &small = *far.coefficients;
+        const auto t_cache = std::chrono::steady_clock::now();
+
+        Buffer<double> W_dev;
+        superatom_gpu::NearWStore near_w;
+        Buffer<double> w_far;
+        near_w.init(sc, far);
+        const size_t w_far_words = small.U_R * small.U_C;
+        w_far.reserve(w_far_words);
+        if (w_far_words > 0)
+            check(GPU_RUNTIME(Memset)(w_far.ptr(), 0, w_far_words * sizeof(double)));
+
+        {
+            Buffer<double> d_pack;
+            if (streamed->near_upper_words > 0) {
+                const auto &h_near = streamed->near_bufs[static_cast<size_t>(itau)];
+                if (h_near.size() != streamed->near_upper_words)
+                    throw std::logic_error("Streamed split-W near slot already consumed or invalid");
+                d_pack.reserve(streamed->near_upper_words);
+                check(GPU_RUNTIME(Memcpy)(d_pack.ptr(), h_near.data(),
+                                          streamed->near_upper_words * sizeof(double),
+                                          gpu::host_to_device));
+                Buffer<sparse_u_gpu::NearCopyDesc> d_descs;
+                d_descs.upload(streamed->near_unpack_descs);
+                dim3 blk(sparse_u_gpu::grid1d(streamed->near_max_block_words),
+                         static_cast<unsigned int>(std::min<size_t>(streamed->near_unpack_descs.size(), 65535u)));
+                GPU_LAUNCH(sparse_u_gpu::su_copy_flat_blocks, blk, 256, 0, 0,
+                           d_pack.ptr(), near_w.data.ptr(), d_descs.ptr(),
+                           streamed->near_unpack_descs.size(), 0);
+                check(GPU_RUNTIME(GetLastError)());
+            }
+            if (consume_slot) std::vector<double>().swap(streamed->near_bufs[static_cast<size_t>(itau)]);
+            if (streamed->far_upper_words > 0) {
+                const auto &h_far = streamed->far_bufs[static_cast<size_t>(itau)];
+                if (h_far.size() != streamed->far_upper_words)
+                    throw std::logic_error("Streamed split-W far slot already consumed or invalid");
+                d_pack.reserve(streamed->far_upper_words);
+                check(GPU_RUNTIME(Memcpy)(d_pack.ptr(), h_far.data(),
+                                          streamed->far_upper_words * sizeof(double),
+                                          gpu::host_to_device));
+                Buffer<sparse_u_gpu::BlockPackDesc> d_descs;
+                d_descs.upload(streamed->far_upper_descs);
+                dim3 blk(sparse_u_gpu::grid1d(streamed->far_max_block_words),
+                         static_cast<unsigned int>(std::min<size_t>(streamed->far_upper_descs.size(), 65535u)));
+                GPU_LAUNCH(sparse_u_gpu::su_unpack_rm_blocks, blk, 256, 0, 0,
+                           d_pack.ptr(), d_descs.ptr(), streamed->far_upper_descs.size(),
+                           w_far.ptr(), small.U_C, 0);
+                check(GPU_RUNTIME(GetLastError)());
+            }
+            if (consume_slot) std::vector<double>().swap(streamed->far_bufs[static_cast<size_t>(itau)]);
+        }
+        sparse_u_gpu::mirror_w_upper_device(grid, sc, &far, &near_w, nullptr);
+        sparse_u_gpu::mirror_w_upper_device(grid, small, nullptr, nullptr, &w_far);
+        const auto t_upload = std::chrono::steady_clock::now();
+
+        Buffer<double> G_dev[2], Sigma_dev[2];
+        const Map *g_maps[2] = {&g0, &g1};
+        Map *s_maps[2] = {&sigma[0], &sigma[1]};
+        for (int gi = 0; gi < 2; ++gi) {
+            superatom_gpu::upload_matrix_2d(grid, sc, *g_maps[gi], false, G_dev[gi]);
+            Sigma_dev[gi].reserve(sc.A_R * sc.A_C);
+            if (sc.A_R * sc.A_C > 0)
+                check(GPU_RUNTIME(Memset)(Sigma_dev[gi].ptr(), 0, sc.A_R * sc.A_C * sizeof(double)));
+        }
+        check(GPU_RUNTIME(DeviceSynchronize)());
+        const auto t_far = std::chrono::steady_clock::now();
+
+        superatom_gpu::contract_cwcg_prepared_impl(grid, sc, target_cluster_size, &far, W_dev, near_w, w_far,
                                                    2, G_dev, Sigma_dev, s_maps, t0, t_cache, t_upload, t_far);
     });
 }

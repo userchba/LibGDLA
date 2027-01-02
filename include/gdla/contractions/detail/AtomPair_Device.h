@@ -140,4 +140,42 @@ void contract_superatom_pair_from_small_w_device(
     const Map *w_far_map, const Map &g0, const Map &g1,
     std::array<Map, 2> &sigma, int target_cluster_size, SuperAtomCache &cache,
     const std::function<void()> &on_w_small_consumed = {});
+
+struct StreamedSplitWStats {
+    int far_rank = 0;
+    double near_pair_fraction = 1.0;
+    double near_upper_gib = 0.0;
+    double far_upper_gib = 0.0;
+};
+
+bool query_streamed_split_w_stats(const Grid &grid, const SuperAtomCache &cache,
+                                  StreamedSplitWStats &stats);
+
+struct StreamedSplitWImpl;
+using StreamedSplitWHandle = std::shared_ptr<StreamedSplitWImpl>;
+
+StreamedSplitWHandle create_streamed_split_w(const Grid &grid, const SuperAtomCache &cache,
+                                             int n_freqs);
+
+void streamed_split_w_push_freq_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                       const std::map<int, std::array<double, 3>> &positions,
+                                       SuperAtomCache &cache,
+                                       const SparseUPlanHandle &plan_near,
+                                       const StreamedSplitWHandle &streamed,
+                                       int ifreq,
+                                       const double *w_small_ptr, int lld_s,
+                                       bool w_small_on_device, bool symmetric_w);
+
+void streamed_split_w_release_device(const StreamedSplitWHandle &streamed);
+
+void streamed_split_w_transform_f2t(const StreamedSplitWHandle &streamed,
+                                    int n_tau, int n_freqs, const double *weights_rm);
+
+void contract_superatom_pair_from_streamed_split_w_device(
+    const Grid &grid, const Sizes &ao, const Sizes &aux,
+    const std::map<int, std::array<double, 3>> &positions,
+    const Map &c, const StreamedSplitWHandle &streamed,
+    int itau, bool consume_slot,
+    const Map &g0, const Map &g1,
+    std::array<Map, 2> &sigma, int target_cluster_size, SuperAtomCache &cache);
 } // namespace gdla::contractions::detail::Pair2D

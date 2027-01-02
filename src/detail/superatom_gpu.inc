@@ -4301,10 +4301,17 @@ inline std::shared_ptr<FarW> make_far_w(const Grid &grid, const SuperAtomCoeffic
 
 // Subtract P_r * w_far(r, c) * P_c^T from near blocks only (<= 32 MiB temporary buffer).
 inline void subtract_far_from_near_w(const SuperAtomCoefficients &sc, const FarW &far,
-                                     const Buffer<double> &w_far, NearWStore &near_w) {
+                                     const Buffer<double> &w_far, NearWStore &near_w,
+                                     bool upper_cluster_only = false) {
     const auto &small = *far.coefficients;
     const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
     if (!sc.U_R || !sc.U_C || !near_w.total_words) return;
+    const auto include_pair = [&](size_t r, size_t c) {
+        if (!far.near[r * n_c + c]) return false;
+        if (!upper_cluster_only) return true;
+        return sc.part.atom_to_cluster.at(sc.local_row_atoms[r]) <=
+               sc.part.atom_to_cluster.at(sc.local_col_atoms[c]);
+    };
     const auto handle = sc.blas_ctx.handle();
     BatchedGemmQueue bg;
     const size_t max_tmp_words = 4ULL * 1024ULL * 1024ULL;
@@ -4315,7 +4322,7 @@ inline void subtract_far_from_near_w(const SuperAtomCoefficients &sc, const FarW
             size_t add = 0;
             const size_t k_r = small.row_atom_aux[r_end];
             for (size_t c = 0; c < n_c; ++c)
-                if (far.near[r_end * n_c + c]) add += k_r * sc.col_atom_aux[c];
+                if (include_pair(r_end, c)) add += k_r * sc.col_atom_aux[c];
             if (r_end > r_beg && tmp_words + add > max_tmp_words) break;
             tmp_words += add;
             ++r_end;
@@ -4327,7 +4334,7 @@ inline void subtract_far_from_near_w(const SuperAtomCoefficients &sc, const FarW
                 const size_t k_r = small.row_atom_aux[r];
                 const size_t w_r0 = small.row_atom_aux_off[r] * small.U_C;
                 for (size_t c = 0; c < n_c; ++c) {
-                    if (!far.near[r * n_c + c]) continue;
+                    if (!include_pair(r, c)) continue;
                     const size_t v_c = sc.col_atom_aux[c], k_c = small.col_atom_aux[c];
                     bg.push(false, true, k_r, v_c, k_c,
                             w_far.ptr() + w_r0 + small.col_atom_aux_off[c], small.U_C,
@@ -4342,7 +4349,7 @@ inline void subtract_far_from_near_w(const SuperAtomCoefficients &sc, const FarW
                 const size_t u_r = sc.row_atom_aux[r], k_r = small.row_atom_aux[r];
                 const double *p_r = far.row.p.ptr() + far.row.off[r];
                 for (size_t c = 0; c < n_c; ++c) {
-                    if (!far.near[r * n_c + c]) continue;
+                    if (!include_pair(r, c)) continue;
                     const size_t v_c = sc.col_atom_aux[c];
                     bg.push(false, false, u_r, v_c, k_r,
                             p_r, k_r, d_tmp.ptr() + off, v_c,

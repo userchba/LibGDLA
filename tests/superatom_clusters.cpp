@@ -1107,6 +1107,108 @@ int main(int argc, char **argv) {
             if (rank == 0) std::printf("PASS case=sparse_u_wc_far_tau1_n16_c4 max_err=%.2e\n", err1);
             require_true(MPI_COMM_WORLD, err1 < 1e-11, "sparse_u wc far tau1 error exceeded 1e-11");
         }
+
+        // 7b-3: Streamed W-stage near/far split across 4 frequencies + in-place f2t + GW contraction
+        {
+            const int nfreq = 4;
+            std::vector<std::vector<double>> ws_freq(nfreq), wl_freq_glo(nfreq);
+            std::vector<Native> wl_freq_nat(nfreq);
+            for (int k = 0; k < nfreq; ++k)
+                make_w_from_small(20 + k, true, ws_freq[k], lld_w, wl_freq_nat[k], wl_freq_glo[k]);
+
+            // Row-major f2t weights (nfreq x nfreq)
+            std::vector<double> f2t(size_t(nfreq) * nfreq);
+            for (int it = 0; it < nfreq; ++it)
+                for (int k = 0; k < nfreq; ++k)
+                    f2t[size_t(it) * nfreq + k] = std::cos(0.37 * (it + 1) * (k + 0.5)) / nfreq;
+
+            // Producer GW (mirrors chi0 -> shared_superatom_cache -> epsilon stage)
+            Polarizability rpa_prod;
+            rpa_prod.use_atom_pairs(ao, aux); rpa_prod.use_gpu(true); rpa_prod.use_superatom_clusters(4);
+            rpa_prod.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+            rpa_prod.set_Cs(C_loc, 0.0);
+            auto prod_cache = rpa_prod.take_superatom_cache();
+            require_true(MPI_COMM_WORLD, bool(prod_cache), "streamed split-W take_superatom_cache failed");
+
+            GW gw_prod;
+            gw_prod.use_atom_pairs(ao, aux); gw_prod.use_gpu(true); gw_prod.use_superatom_clusters(4);
+            gw_prod.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+            require_true(MPI_COMM_WORLD, gw_prod.adopt_superatom_cache(prod_cache),
+                         "streamed split-W prod adopt_superatom_cache failed");
+            double dens_s = 1.0;
+            require_true(MPI_COMM_WORLD, gw_prod.try_build_superatom_sparse_u(u_in, &dens_s),
+                         "streamed split-W try_build_superatom_sparse_u failed");
+            gdla::contractions::detail::Pair2D::StreamedSplitWStats st_stats{};
+            require_true(MPI_COMM_WORLD, gw_prod.query_streamed_split_w_stats(st_stats) && st_stats.far_rank == 3,
+                         "streamed split-W query_streamed_split_w_stats failed");
+            require_true(MPI_COMM_WORLD, gw_prod.begin_streamed_split_w(nfreq),
+                         "streamed split-W begin_streamed_split_w failed");
+            for (int k = 0; k < nfreq; ++k)
+                gw_prod.push_streamed_split_w_freq(k, ws_freq[k].data(), lld_w, false, true);
+            gw_prod.finish_streamed_split_w_f2t(nfreq, nfreq, f2t.data());
+            auto streamed_handle = gw_prod.take_streamed_split_w();
+            require_true(MPI_COMM_WORLD, bool(streamed_handle), "take_streamed_split_w returned empty");
+
+            // Consumer GW (adopts same prod_cache which now holds FarW built from ifreq=0, plus streamed_handle)
+            GW gw_cons, gw_ref_f;
+            gw_cons.use_atom_pairs(ao, aux); gw_cons.use_gpu(true); gw_cons.use_superatom_clusters(4);
+            gw_cons.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+            require_true(MPI_COMM_WORLD, gw_cons.adopt_superatom_cache(prod_cache),
+                         "streamed split-W cons adopt_superatom_cache failed");
+            require_true(MPI_COMM_WORLD, gw_cons.adopt_streamed_split_w(std::move(streamed_handle)),
+                         "streamed split-W cons adopt_streamed_split_w failed");
+            gw_cons.set_Gs_pair(Gp_sym, Gn_sym, 0.0, {"p", "n"});
+
+            // Reference GW: runs exact FarW built from ifreq=0 (same basis Q!) on transformed W(tau)
+            gw_ref_f.use_atom_pairs(ao, aux); gw_ref_f.use_gpu(true); gw_ref_f.use_superatom_clusters(4);
+            gw_ref_f.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+            gw_ref_f.set_Cs(C_loc, 0.0);
+            gw_ref_f.set_Gs_pair(Gp_sym, Gn_sym, 0.0, {"p", "n"});
+            // Trigger FarW build on wl_freq_nat[0] so gw_ref_f has the IDENTICAL FarW basis as gw_prod!
+            {
+                gw_ref_f.set_Ws(wl_freq_nat[0], 0.0);
+                std::array<Native, 2> dummy_out;
+                require_true(MPI_COMM_WORLD, gw_ref_f.try_cal_Sigmas_pair("", "", {"p", "n"}, dummy_out),
+                             "streamed split-W ref init failed");
+            }
+
+            double max_stream_err = 0.0;
+            for (int it = 0; it < nfreq; ++it) {
+                // Build exact transformed W_large(it) = sum_k f2t[it, k] * W_large(k)
+                Native wl_tau;
+                for (int a = rank; a < n; a += nprocs) {
+                    for (int b = 0; b < n; ++b) {
+                        const int r0 = atom_large_range[a].first, ua = atom_large_range[a].second;
+                        const int c0 = atom_large_range[b].first, ub = atom_large_range[b].second;
+                        Tensor<double> tw({size_t(ua), size_t(ub)});
+                        std::fill_n(tw.ptr(), size_t(ua) * ub, 0.0);
+                        for (int k = 0; k < nfreq; ++k) {
+                            const double wt = f2t[size_t(it) * nfreq + k];
+                            for (int u = 0; u < ua; ++u)
+                                for (int v = 0; v < ub; ++v)
+                                    tw.ptr()[size_t(u) * ub + v] +=
+                                        wt * wl_freq_glo[k][size_t(r0 + u) * n_large + c0 + v];
+                        }
+                        wl_tau[a][{b, {0, 0, 0}}] = std::move(tw);
+                    }
+                }
+                gw_ref_f.set_Ws(wl_tau, 0.0);
+                std::array<Native, 2> ref_t, st_t;
+                require_true(MPI_COMM_WORLD, gw_ref_f.try_cal_Sigmas_pair("", "", {"p", "n"}, ref_t),
+                             "streamed split-W ref tau failed");
+                require_true(MPI_COMM_WORLD,
+                             gw_cons.try_cal_Sigmas_pair_from_streamed_split_w(it, true, {"p", "n"}, st_t),
+                             "streamed split-W cons tau failed");
+                max_stream_err = std::max(max_stream_err,
+                                          std::max(max_diff_native(MPI_COMM_WORLD, ref_t[0], st_t[0]),
+                                                   max_diff_native(MPI_COMM_WORLD, ref_t[1], st_t[1])));
+            }
+            if (rank == 0)
+                std::printf("PASS case=streamed_split_w_4freq_n16_c4 max_err=%.2e near_frac=%.2f\n",
+                            max_stream_err, st_stats.near_pair_fraction);
+            require_true(MPI_COMM_WORLD, max_stream_err < 1e-11,
+                         "streamed split-W error exceeded 1e-11");
+        }
         unsetenv("GDLA_SIGMA_FAR_RANK");
         unsetenv("GDLA_SPARSE_U_FORCE");
     }

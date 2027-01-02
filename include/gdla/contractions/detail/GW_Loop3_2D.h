@@ -200,7 +200,10 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
-            if (suffix.empty()) superatom_sparse_u_.reset();
+            if (suffix.empty()) {
+                superatom_sparse_u_.reset();
+                streamed_split_w_.reset();
+            }
             if (block_gpu_ && superatom_cluster_size_ >= 2) {
                 superatom_caches_[suffix] = Pair2D::build_superatom_cache(
                     *grid_, ao_, aux_, positions_, inputs_.at("Cs_" + suffix), superatom_cluster_size_);
@@ -433,6 +436,111 @@ public:
 #endif
     }
 
+    // Streamed W-stage near/far split helpers (Gamma GPU superatom + SparseU).
+    bool query_streamed_split_w_stats(Pair2D::StreamedSplitWStats &stats) const {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2) return false;
+        auto it = superatom_caches_.find("");
+        if (it == superatom_caches_.end() || !it->second) return false;
+        return Pair2D::query_streamed_split_w_stats(*grid_, it->second, stats);
+#else
+        (void)stats;
+        return false;
+#endif
+    }
+    bool begin_streamed_split_w(int n_freqs) {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        streamed_split_w_.reset();
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2 || !superatom_sparse_u_)
+            return false;
+        auto it = superatom_caches_.find("");
+        if (it == superatom_caches_.end() || !it->second) return false;
+        streamed_split_w_ = Pair2D::create_streamed_split_w(*grid_, it->second, n_freqs);
+        return bool(streamed_split_w_);
+#else
+        (void)n_freqs;
+        return false;
+#endif
+    }
+    void push_streamed_split_w_freq(int ifreq, const double *w_small_ptr, int lld_s,
+                                    bool w_small_on_device, bool symmetric_w) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (periodic_ || !grid_ || !streamed_split_w_ || !superatom_sparse_u_)
+            throw std::logic_error("push_streamed_split_w_freq requires active streamed split-W session");
+        auto &sa_cache = superatom_caches_.at("");
+        Pair2D::streamed_split_w_push_freq_device(
+            *grid_, ao_, aux_, positions_, sa_cache, superatom_sparse_u_,
+            streamed_split_w_, ifreq, w_small_ptr, lld_s, w_small_on_device, symmetric_w);
+#else
+        (void)ifreq; (void)w_small_ptr; (void)lld_s; (void)w_small_on_device; (void)symmetric_w;
+        throw std::logic_error("push_streamed_split_w_freq requires GPU LibGDLA");
+#endif
+    }
+    void finish_streamed_split_w_f2t(int n_tau, int n_freqs, const double *weights_rm) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!streamed_split_w_) return;
+        Pair2D::streamed_split_w_release_device(streamed_split_w_);
+        superatom_sparse_u_.reset();
+        Pair2D::streamed_split_w_transform_f2t(streamed_split_w_, n_tau, n_freqs, weights_rm);
+#else
+        (void)n_tau; (void)n_freqs; (void)weights_rm;
+#endif
+    }
+    Pair2D::StreamedSplitWHandle take_streamed_split_w() {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        return std::move(streamed_split_w_);
+#else
+        return {};
+#endif
+    }
+    bool adopt_streamed_split_w(Pair2D::StreamedSplitWHandle handle) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (periodic_ || !handle) return false;
+        streamed_split_w_ = std::move(handle);
+        return true;
+#else
+        (void)handle;
+        return false;
+#endif
+    }
+    bool has_streamed_split_w() const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        return !periodic_ && bool(streamed_split_w_);
+#else
+        return false;
+#endif
+    }
+    bool try_cal_Sigmas_pair_from_streamed_split_w(int itau, bool consume_slot,
+                                                   const std::array<std::string, 2> &g_names,
+                                                   std::array<Native, 2> &result) {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2 || !streamed_split_w_)
+            return false;
+        static const Tiles kEmptyTiles;
+        const auto cit = inputs_.find("Cs_");
+        auto &sa_cache = superatom_caches_[""];
+        int c_present = (cit != inputs_.end() || bool(sa_cache)) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &c_present, 1, MPI_INT, MPI_MIN, grid_->comm());
+        if (!c_present) throw std::invalid_argument("Missing 2D contraction input Cs_");
+        const auto &c = (cit != inputs_.end()) ? cit->second : kEmptyTiles;
+        const auto &g0 = field("Gs_" + g_names[0]);
+        const auto &g1 = field("Gs_" + g_names[1]);
+        std::array<Tiles, 2> tiles;
+        Pair2D::contract_superatom_pair_from_streamed_split_w_device(
+            *grid_, ao_, aux_, positions_, c, streamed_split_w_, itau, consume_slot,
+            g0, g1, tiles, superatom_cluster_size_, sa_cache);
+        for (auto &sign : tiles) Block2D::detail::drop_zero_sigma_blocks(sign);
+        result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
+        return true;
+#else
+        (void)itau; (void)consume_slot; (void)g_names; (void)result;
+        return false;
+#endif
+    }
+
     void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
         inputs_.erase("Ws_far_" + suffix);
@@ -451,7 +559,10 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
-            if (suffix.empty()) superatom_sparse_u_.reset();
+            if (suffix.empty()) {
+                superatom_sparse_u_.reset();
+                streamed_split_w_.reset();
+            }
 #endif
             return;
         }
@@ -623,6 +734,7 @@ private:
     Pair2D::MpiDenseCache mpi_dense_coefficients_;
     std::map<std::string, Pair2D::SuperAtomCache> superatom_caches_;
     Pair2D::SparseUPlanHandle superatom_sparse_u_;
+    Pair2D::StreamedSplitWHandle streamed_split_w_;
 #endif
 #endif
 
