@@ -55,8 +55,22 @@ public:
     using Core::compact_profile;
 #endif
 
+    // Configure solver options before set_parallel.
+    void set_options(const gdla::Options& opts) {
+        if (Core::comm_handle() != MPI_COMM_NULL || libri_active_) {
+            throw std::logic_error("Configure GW options before set_parallel");
+        }
+        Core::set_options(opts);
+        explicit_options_ = opts;
+    }
+
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return (Core::comm_handle() != MPI_COMM_NULL || libri_active_) ? resolved_options_ : gdla::default_options();
+    }
+
     // Opt into the LibRI contraction driver (requires GDLA_ENABLE_LIBRI_BACKEND=ON).
-    // Overrides LIBGDLA_CONTRACTION_BACKEND when called before set_parallel.
+    // Overrides Options::backend when called before set_parallel.
     void use_libri(bool enabled = true) {
         if (Core::comm_handle() != MPI_COMM_NULL || libri_active_) {
             throw std::logic_error("Select the LibRI backend before set_parallel");
@@ -82,13 +96,15 @@ public:
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>& lattice, Cell period) {
-        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        const gdla::Options opts = explicit_options_ ? *explicit_options_ : gdla::default_options();
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_, opts);
         if (use_libri_backend) {
 #if GDLA_HAS_LIBRI_BACKEND
             auto next = std::make_unique<libri_detail::GwBackend<T>>();
             next->set_parallel(comm, positions, lattice, period, Core::ao_basis(), Core::using_gpu());
             libri_ = std::move(next);
             libri_active_ = true;
+            resolved_options_ = opts;
             Sigmas.clear();
             host_sigma_valid_ = false;
             return;
@@ -98,6 +114,7 @@ public:
         libri_.reset();
 #endif
         libri_active_ = false;
+        resolved_options_ = opts;
         Core::set_parallel(comm, positions, lattice, period);
         Sigmas.clear();
         host_sigma_valid_ = false;
@@ -259,6 +276,8 @@ public:
     }
 
 private:
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::optional<bool> libri_requested_;
     bool libri_active_ = false;
 #if GDLA_HAS_LIBRI_BACKEND

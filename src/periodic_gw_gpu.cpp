@@ -1,5 +1,6 @@
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/exx_slice.hpp"
+#include <gdla/options.hpp>
 #include <gdla/contractions/detail/periodic_chi_copy.hpp>
 #include <algorithm>
 #include <array>
@@ -250,15 +251,12 @@ bool periodic_batch_default_vbatched() noexcept {
 }
 
 int periodic_batch_stream_limit() {
-    const char* raw = std::getenv("LIBGDLA_PERIODIC_GW_BATCH_STREAMS");
-    if (!raw || !*raw) return default_batch_streams();
-    errno = 0;
-    char* end = nullptr;
-    const long val = std::strtol(raw, &end, 10);
-    if (errno != 0 || end == raw || *end != '\0' || val < 1 || val > kMaxBatchStreams)
+    const int val = gdla::detail::active_options().periodic_gw.batch_streams;
+    if (val == 0) return default_batch_streams();
+    if (val < 1 || val > kMaxBatchStreams)
         throw std::invalid_argument(
-            std::string("Invalid LIBGDLA_PERIODIC_GW_BATCH_STREAMS='") + raw + "' (expected 1..8)");
-    return int(val);
+            "Invalid Options::periodic_gw.batch_streams=" + std::to_string(val) + " (expected 0 or 1..8)");
+    return val;
 }
 
 void release_periodic_batch_pool(void* queue_handle) noexcept {

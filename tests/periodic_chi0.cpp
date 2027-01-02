@@ -21,8 +21,6 @@ const std::array<Point,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
 Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
 std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
 template<class T> using Input=typename PeriodicPolarizability<T>::Native;
-constexpr const char* layout_env="LIBGDLA_PERIODIC_CHI0_LAYOUT";
-constexpr const char* symmetry_env="LIBGDLA_PERIODIC_CHI0_SYMMETRY";
 // The GPU default shares X only when the build has a device transport for it.
 constexpr bool default_shared_x=GDLA_HAS_SHARED_X;
 
@@ -272,13 +270,13 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     auto field=[&](int f){ return prepare(f,fixture<T>(f,rank,ranks,period,true)); };
     PeriodicPolarizability<T> solver(ao,aux);
     configure(solver,gpu,layout,symmetry);
-    if (layout==Layout::env_atom_pair) setenv(layout_env,"atom-pair",1);
-    if (env_shared) setenv(layout_env,"shared-x",1);
-    if (symmetry==Symmetry::env_off) setenv(symmetry_env,"off",1);
-    if (symmetry==Symmetry::env_hermitian) setenv(symmetry_env,"hermitian",1);
+    gdla::Options opts=gdla::default_options();
+    if (layout==Layout::env_atom_pair) opts.periodic_chi0.layout=gdla::PeriodicChi0Layout::AtomPair;
+    if (env_shared) opts.periodic_chi0.layout=gdla::PeriodicChi0Layout::SharedX;
+    if (symmetry==Symmetry::env_off) opts.periodic_chi0.symmetry=gdla::PeriodicChi0Symmetry::Off;
+    if (symmetry==Symmetry::env_hermitian) opts.periodic_chi0.symmetry=gdla::PeriodicChi0Symmetry::Hermitian;
+    solver.set_options(opts);
     solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
-    unsetenv(layout_env);
-    unsetenv(symmetry_env);
     solver.set_Cs(field(0),.15,"c"); solver.set_Gs_pos(field(1),.15,"w"); solver.set_Gs_neg(field(2),.15,"g");
     solver.cal_chi0s({"c","w","g"});
     int ledger=ledger_bad<T>(solver.chi0s,gpu,expect_mirror);
@@ -394,11 +392,12 @@ void verify_small_arena(int rank,int ranks,Cell period,Layout layout,Symmetry sy
     verify<T>(rank,ranks,period,true,layout,symmetry,0);
     const long long x=ledger.peak(ChiBuffer::DeviceX)/word,y=ledger.peak(ChiBuffer::DeviceY)/word;
     const long long room=std::max(panel,(x+panel)/2);
-    char value[64];
-    std::snprintf(value,sizeof value,"%.17g",double((y+room)*word)/(1024.0*1024.0));
-    setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",value,1);
-    verify<T>(rank,ranks,period,true,layout,symmetry,0);
-    unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+    {
+        gdla::Options opts=gdla::default_options();
+        opts.periodic_chi0.device_x_mib=double((y+room)*word)/(1024.0*1024.0);
+        gdla::ScopedDefaultOptions guard(opts);
+        verify<T>(rank,ranks,period,true,layout,symmetry,0);
+    }
     const long long small=ledger.peak(ChiBuffer::DeviceX)/word;
     int bad=small>room,batched=small<x;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
@@ -452,11 +451,12 @@ void verify_held_c(int rank,int ranks,bool gpu) {
         const long long x=ledger.peak(ChiBuffer::DeviceX)/word,y=ledger.peak(ChiBuffer::DeviceY)/word;
         long long arena=x/2+y+1;
         MPI_Allreduce(MPI_IN_PLACE,&arena,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
-        char value[64];
-        std::snprintf(value,sizeof value,"%.17g",double(arena*word)/(1024.0*1024.0));
-        setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",value,1);
-        verify<T>(rank,ranks,period,gpu,Layout::automatic,Symmetry::transpose,1);
-        unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+        {
+            gdla::Options opts=gdla::default_options();
+            opts.periodic_chi0.device_x_mib=double(arena*word)/(1024.0*1024.0);
+            gdla::ScopedDefaultOptions guard(opts);
+            verify<T>(rank,ranks,period,gpu,Layout::automatic,Symmetry::transpose,1);
+        }
         held=std::max(held,ledger.peak(ChiBuffer::CLeft));
         batched=ledger.peak(ChiBuffer::DeviceX)/word<x;
         MPI_Allreduce(MPI_IN_PLACE,&batched,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
@@ -615,12 +615,11 @@ void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
         MPI_Allreduce(MPI_IN_PLACE,&arenas,1,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
         if (4*budget*ranks>5*arenas) bad=1;
         budget+=(long long)sizeof(T);
-        char value[64];
-        std::snprintf(value,sizeof value,"%.17g",double(budget)/(1024.0*1024.0));
-        setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",value,1);
         PeriodicPolarizability<T> capped(ao,aux);
+        gdla::Options opts=gdla::default_options();
+        opts.periodic_chi0.device_out_mib=double(budget)/(1024.0*1024.0);
+        capped.set_options(opts);
         run(capped);
-        unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB");
         error=std::max(error,reference_error<T>(rank,period,capped.chi0s,ref,bad));
         if (budget>=arenas) bad=1;
     }
@@ -729,26 +728,6 @@ void verify_uneven_c(int rank,int ranks,bool gpu) {
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
-// Sets (or, with nullptr, clears) one variable for its lifetime, then restores it.
-class EnvValue {
-public:
-    EnvValue(const char* name,const char* value) : name_(name) {
-        if (const char* old=std::getenv(name)) { had_=true; old_=old; }
-        if (value) setenv(name,value,1);
-        else unsetenv(name);
-    }
-    EnvValue(const EnvValue&)=delete;
-    EnvValue& operator=(const EnvValue&)=delete;
-    ~EnvValue() {
-        if (had_) setenv(name_,old_.c_str(),1);
-        else unsetenv(name_);
-    }
-private:
-    const char* name_;
-    bool had_=false;
-    std::string old_;
-};
-
 // A plan within 1.25 times the mean whose outputs exceed the device output
 // arena (review of #23), on the first two ranks. With on-site C only, right
 // atom 0 has 6 left atoms, 1 has 10 and 2 has 4, at four translations: atom
@@ -811,10 +790,9 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
     long long arena=0;
     int bad=0,errors[2]={},kept=0,retried=0;
     if (pair!=MPI_COMM_NULL) {
-        char value[64];
-        std::snprintf(value,sizeof value,"%.17g",double(limit)/(1024.0*1024.0));
-        std::optional<EnvValue> budget;
-        if (gpu) budget.emplace("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",value);
+        gdla::Options opts=gdla::default_options();
+        if (gpu) opts.periodic_chi0.device_out_mib=double(limit)/(1024.0*1024.0);
+        solver.set_options(opts);
         configure(solver,gpu,Layout::automatic,Symmetry::off);
         solver.set_parallel(pair,positions,lattice,period);
         solver.set_Cs(tiles(0,false),.15,"c");
@@ -901,7 +879,9 @@ void check_x_stars(int rank,int ranks,bool gpu,int atoms) {
     using Solver=PeriodicPolarizability<T>;
     // The two translations must share a round for restoration. The split
     // case is covered separately in check_rounds.
-    EnvValue room("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","1");
+    gdla::Options x_opts=gdla::default_options();
+    x_opts.periodic_chi0.x_round_mib=1.0;
+    gdla::ScopedDefaultOptions room(x_opts);
     constexpr bool spin=!std::is_same_v<T,double>;
     Basis basis;
     std::map<int,Point> sites;
@@ -1159,16 +1139,13 @@ void rejects_budgets(int rank,int ranks,bool gpu) {
     };
     run();
     const auto previous=values(solver.chi0s);
-    const char* active[]={"LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",nullptr};
-    const char* device[]={"LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB"};
-    const char* const* names=gpu ? device : active;
-    const char* inactive=gpu ? "LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB" : "LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB";
     int failures=0,cases=0;
-    auto expect_failure=[&](const char* variable,const char* value,int victim) {
+    auto expect_failure=[&](const gdla::Options& bad_opts,int victim) {
         int caught=0;
         {
-            std::optional<EnvValue> env;
-            if (rank==victim) env.emplace(variable,value);
+            gdla::Options local=gdla::default_options();
+            if (rank==victim) local=bad_opts;
+            gdla::ScopedDefaultOptions guard(local);
             try { solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period); }
             catch (const std::exception&) { caught=1; }
         }
@@ -1178,14 +1155,31 @@ void rejects_budgets(int rank,int ranks,bool gpu) {
         ++cases;
         if (!caught || !kept) ++failures;
     };
-    for (int i=0;i<2 && names[i];++i)
-        for (const char* value:{"1garbage","inf","nan","1e999","1e-400","0","-1"," ",""})
-            expect_failure(names[i],value,ranks-1);
-    // Flip the report on rank 0 only, whether or not the run sets it.
-    if (ranks>1) expect_failure("LIBGDLA_CHI0_MEMORY",std::getenv("LIBGDLA_CHI0_MEMORY") ? nullptr : "1",0);
-    // An inactive budget is never parsed, and the retry succeeds.
+    const double bad_values[]={
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::quiet_NaN(),
+        0.0,
+        -1.0
+    };
+    for (double bad : bad_values) {
+        if (gpu) {
+            gdla::Options o1; o1.periodic_chi0.device_x_mib=bad; expect_failure(o1,ranks-1);
+            gdla::Options o2; o2.periodic_chi0.device_out_mib=bad; expect_failure(o2,ranks-1);
+        } else {
+            gdla::Options o1; o1.periodic_chi0.x_round_mib=bad; expect_failure(o1,ranks-1);
+        }
+    }
+    if (ranks>1) {
+        gdla::Options mem_opts;
+        mem_opts.periodic_chi0.memory_report=!gdla::default_options().periodic_chi0.memory_report;
+        expect_failure(mem_opts,0);
+    }
+    // An inactive budget is never validated, and the retry succeeds.
     {
-        EnvValue env(inactive,"garbage");
+        gdla::Options inactive;
+        if (gpu) inactive.periodic_chi0.x_round_mib=-1.0;
+        else inactive.periodic_chi0.device_x_mib=-1.0;
+        gdla::ScopedDefaultOptions guard(inactive);
         run();
     }
     int same=values(solver.chi0s)==previous;
@@ -1194,35 +1188,39 @@ void rejects_budgets(int rank,int ranks,bool gpu) {
     if (failures || !same) MPI_Abort(MPI_COMM_WORLD,3);
 }
 
-// An unknown environment value fails set_parallel on every rank.
-void rejects(int rank,bool gpu,const char* variable) {
+// An unknown option value fails set_parallel on every rank.
+void rejects(int rank,bool gpu,bool test_symmetry) {
     PeriodicPolarizability<double> solver(ao,aux);
     solver.use_gpu(gpu);
-    setenv(variable,"unknown",1);
+    gdla::Options opts;
+    if (test_symmetry) opts.periodic_chi0.symmetry=static_cast<gdla::PeriodicChi0Symmetry>(99);
+    else opts.periodic_chi0.layout=static_cast<gdla::PeriodicChi0Layout>(99);
+    solver.set_options(opts);
     int caught=0;
     try { solver.set_parallel(MPI_COMM_WORLD,positions,lattice,Cell{3,2,1}); }
     catch (const std::exception&) { caught=1; }
-    unsetenv(variable);
     MPI_Allreduce(MPI_IN_PLACE,&caught,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
-    if (!rank) std::cout<<"Rejected "<<variable<<"=unknown caught="<<caught<<std::endl;
+    if (!rank) std::cout<<"Rejected bad "<<(test_symmetry ? "symmetry" : "layout")<<" caught="<<caught<<std::endl;
     if (!caught) MPI_Abort(MPI_COMM_WORLD,3);
 }
 
 // Without a device transport for X, set_parallel rejects GPU shared X on every
-// rank, whether the caller or the environment asks for it.
+// rank, whether the caller or Options asks for it.
 void rejects_gpu_shared_x(int rank) {
-    for (bool env:{false,true}) {
+    for (bool via_opts:{false,true}) {
         PeriodicPolarizability<double> solver(ao,aux);
         solver.use_gpu();
-        if (env) setenv(layout_env,"shared-x",1);
-        else solver.use_translation_grid(true,true);
+        if (via_opts) {
+            gdla::Options opts;
+            opts.periodic_chi0.layout=gdla::PeriodicChi0Layout::SharedX;
+            solver.set_options(opts);
+        } else solver.use_translation_grid(true,true);
         int caught=0;
         std::string message;
         try { solver.set_parallel(MPI_COMM_WORLD,positions,lattice,Cell{3,2,1}); }
         catch (const std::invalid_argument& e) { caught=1; message=e.what(); }
-        unsetenv(layout_env);
         MPI_Allreduce(MPI_IN_PLACE,&caught,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
-        if (!rank) std::cout<<"Rejected GPU shared X from the "<<(env ? "environment" : "caller")
+        if (!rank) std::cout<<"Rejected GPU shared X from "<<(via_opts ? "Options" : "caller")
                             <<" caught="<<caught<<" ("<<message<<")"<<std::endl;
         if (!caught) MPI_Abort(MPI_COMM_WORLD,3);
     }
@@ -1385,9 +1383,7 @@ int main(int argc,char** argv) {
     MPI_Init(&argc,&argv);
     int rank,ranks;
     MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
-    // Test the built-in defaults. The environment cases set their own values.
-    unsetenv(layout_env);
-    unsetenv(symmetry_env);
+    gdla::reset_default_options();
     // --shared-x is kept as an alias: the GPU default already exchanges X.
     const std::string mode=argc==2 ? argv[1] : "";
     const bool gpu=mode=="--gpu" || mode=="--shared-x";
@@ -1433,8 +1429,8 @@ int main(int argc,char** argv) {
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::hermitian);
     verify<double>(rank,ranks,Cell{3,2,1},gpu,Layout::automatic,Symmetry::env_hermitian);
     rejects_complex_c(rank,ranks,gpu);
-    rejects(rank,gpu,symmetry_env);
-    rejects(rank,gpu,layout_env);
+    rejects(rank,gpu,true);
+    rejects(rank,gpu,false);
     rejects_budgets(rank,ranks,gpu);
     check_output_keys(rank);
     check_producers();
@@ -1473,20 +1469,28 @@ int main(int argc,char** argv) {
     // Host X in rounds of a few panels, and closures that gather the right
     // layout of C from its left layout, on the shared, atom-pair and local-y routes.
     if (!gpu) {
-        setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","0.0005",1);
-        setenv("LIBGDLA_PERIODIC_CHI0_C","left",1);
-        verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::transpose);
-        verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off);
-        verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);
-        if (ranks>1) verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::local_y,Symmetry::transpose);
-        unsetenv("LIBGDLA_PERIODIC_CHI0_C");
-        verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::transpose);
-        unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+        {
+            gdla::Options opts;
+            opts.periodic_chi0.x_round_mib=0.0005;
+            opts.periodic_chi0.coeff_storage=gdla::PeriodicChi0CoeffStorage::LeftOnly;
+            gdla::ScopedDefaultOptions guard(opts);
+            verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::transpose);
+            verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off);
+            verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);
+            if (ranks>1) verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::local_y,Symmetry::transpose);
+        }
+        {
+            gdla::Options opts;
+            opts.periodic_chi0.x_round_mib=0.0005;
+            gdla::ScopedDefaultOptions guard(opts);
+            verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::transpose);
+        }
         // Every rank uses the smallest round set on any rank, here rank 0 only.
         if (ranks>1) {
-            if (!rank) setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","0.0005",1);
+            gdla::Options opts;
+            if (!rank) opts.periodic_chi0.x_round_mib=0.0005;
+            gdla::ScopedDefaultOptions guard(opts);
             verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
-            unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
         }
     }
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
@@ -1509,20 +1513,31 @@ int main(int argc,char** argv) {
                 // At 59x2 each atom's X is a 512-word and a 196-word panel and the
                 // largest Y group of a rank holds 118 to 236 words, so an arena of
                 // 780 words runs every atom in two X batches with its Y beside them.
-                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00595",1);
-                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
-                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
-                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.0119",1);
-                verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
+                {
+                    gdla::Options opts; opts.periodic_chi0.device_x_mib=0.00595;
+                    gdla::ScopedDefaultOptions guard(opts);
+                    verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                    verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
+                }
+                {
+                    gdla::Options opts; opts.periodic_chi0.device_x_mib=0.0119;
+                    gdla::ScopedDefaultOptions guard(opts);
+                    verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
+                }
                 // At 59x4 the first partner block (1024 words) exceeds an arena of
                 // 1100 words less Y, so it is cut between its panels.
-                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00839",1);
-                verify<double>(rank,ranks,Cell{59,4,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                {
+                    gdla::Options opts; opts.periodic_chi0.device_x_mib=0.00839;
+                    gdla::ScopedDefaultOptions guard(opts);
+                    verify<double>(rank,ranks,Cell{59,4,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                }
                 // Every rank uses the smallest arena set on any rank, here rank 0 only.
-                if (!rank) setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00595",1);
-                else unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
-                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
-                unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+                {
+                    gdla::Options opts;
+                    if (!rank) opts.periodic_chi0.device_x_mib=0.00595;
+                    gdla::ScopedDefaultOptions guard(opts);
+                    verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
+                }
             }
             verify_small_arena<std::complex<double>>(rank,ranks,Cell{59,2,1},Layout::local_y,Symmetry::transpose);
             verify_small_arena<double>(rank,ranks,Cell{59,4,1},Layout::translation,Symmetry::off);

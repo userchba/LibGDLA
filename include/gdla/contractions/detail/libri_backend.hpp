@@ -1,15 +1,15 @@
 // Optional LibRI contraction backend for LibGDLA solvers.
 // Enabled at configure time with -DGDLA_ENABLE_LIBRI_BACKEND=ON and selected
-// per solver with use_libri(true) or LIBGDLA_CONTRACTION_BACKEND=libri.
+// per solver with use_libri(true) or Options::backend = ContractionBackend::LibRI.
 #pragma once
 
 #include "periodic_distribution.hpp"
 #include <gdla/gdla_config.h>
+#include <gdla/options.hpp>
 
 #include <algorithm>
 #include <array>
 #include <climits>
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,17 +40,19 @@ using OutputSectors = periodic_detail::OutputSectors;
 inline constexpr bool available = (GDLA_HAS_LIBRI_BACKEND != 0);
 
 // Collectively resolve whether the LibRI contraction backend should be used.
-// An explicit use_libri(bool) call overrides LIBGDLA_CONTRACTION_BACKEND.
-inline bool resolve_use_libri(MPI_Comm comm, std::optional<bool> explicit_choice) {
+// An explicit use_libri(bool) call overrides opts.backend.
+inline bool resolve_use_libri(MPI_Comm comm, std::optional<bool> explicit_choice,
+                              const gdla::Options& opts) {
     bool valid = true;
     bool selected = false;
     if (explicit_choice) {
         selected = *explicit_choice;
-    } else if (const char* env = std::getenv("LIBGDLA_CONTRACTION_BACKEND")) {
-        const std::string_view value(env);
-        if (value == "libri") selected = true;
-        else if (value == "gdla") selected = false;
-        else valid = false;
+    } else if (opts.backend == gdla::ContractionBackend::LibRI) {
+        selected = true;
+    } else if (opts.backend == gdla::ContractionBackend::GDLA) {
+        selected = false;
+    } else {
+        valid = false;
     }
     std::array<int, 2> local{int(valid), int(selected)};
     auto root = local;
@@ -59,8 +61,7 @@ inline bool resolve_use_libri(MPI_Comm comm, std::optional<bool> explicit_choice
     MPI_Allreduce(MPI_IN_PLACE, &all_ok, 1, MPI_INT, MPI_MIN, comm);
     if (!all_ok) {
         throw std::invalid_argument(
-            "Invalid or inconsistent LibRI backend selection across MPI ranks "
-            "(LIBGDLA_CONTRACTION_BACKEND must be 'gdla' or 'libri')");
+            "Invalid or inconsistent LibRI backend selection across MPI ranks");
     }
     if (selected && !available) {
         throw std::invalid_argument(

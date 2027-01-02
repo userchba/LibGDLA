@@ -23,20 +23,6 @@ const Basis aux{{0, 1}, {1, 2}};
 const std::map<int, Point> positions{{0, {0.0, 0.0, 0.0}}, {1, {0.4, 0.2, 0.0}}};
 const std::array<Point, 3> lattice{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
 
-struct EnvGuard {
-    const char* name;
-    std::optional<std::string> saved;
-    explicit EnvGuard(const char* key) : name(key) {
-        if (const char* v = std::getenv(name)) saved = v;
-    }
-    void set(const char* value) const { setenv(name, value, 1); }
-    void unset() const { unsetenv(name); }
-    ~EnvGuard() {
-        if (saved) set(saved->c_str());
-        else unset();
-    }
-};
-
 template<class T>
 Input<T> make_field(Field f, int seed, int rank, int ranks, Cell period, bool real_only = false) {
     Input<T> data;
@@ -137,13 +123,53 @@ void expect_throw_all(Fn&& fn, const char* label) {
 
 void check_common_errors(int rank, int ranks) {
     const Cell period{1, 1, 1};
+    // Verify gdla::Options default/scoped/per-solver API semantics.
     {
-        EnvGuard env("LIBGDLA_CONTRACTION_BACKEND");
-        env.set("bogus");
+        gdla::reset_default_options();
+        const auto base = gdla::default_options();
+        if (base.backend != gdla::ContractionBackend::GDLA ||
+            base.periodic_gw.cpu_cache_mib.has_value() ||
+            base.periodic_chi0.x_round_mib != 1024.0)
+            throw std::runtime_error("Unexpected gdla::default_options() baseline");
+
+        gdla::Options scoped;
+        scoped.periodic_gw.cpu_cache_mib = 64;
+        scoped.periodic_chi0.x_round_mib = 32.0;
+        {
+            gdla::ScopedDefaultOptions guard(scoped);
+            const auto cur = gdla::default_options();
+            if (!cur.periodic_gw.cpu_cache_mib || *cur.periodic_gw.cpu_cache_mib != 64 ||
+                cur.periodic_chi0.x_round_mib != 32.0)
+                throw std::runtime_error("ScopedDefaultOptions did not update default_options()");
+
+            PeriodicGW<double> gw(ao, aux);
+            if (!gw.options().periodic_gw.cpu_cache_mib || *gw.options().periodic_gw.cpu_cache_mib != 64)
+                throw std::runtime_error("Solver did not snapshot default_options() at construction");
+
+            gdla::Options local;
+            local.periodic_gw.cpu_cache_mib = 0;
+            gw.set_options(local);
+            if (!gw.options().periodic_gw.cpu_cache_mib || *gw.options().periodic_gw.cpu_cache_mib != 0)
+                throw std::runtime_error("Solver set_options() did not override snapshot");
+            // Modifying per-solver options must not mutate global defaults.
+            if (*gdla::default_options().periodic_gw.cpu_cache_mib != 64)
+                throw std::runtime_error("Solver set_options() mutated default_options()");
+
+            gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            expect_throw_all([&] { gw.set_options(local); }, "set_options after set_parallel");
+        }
+        if (gdla::default_options().periodic_gw.cpu_cache_mib.has_value() ||
+            gdla::default_options().periodic_chi0.x_round_mib != 1024.0)
+            throw std::runtime_error("ScopedDefaultOptions did not restore default_options()");
+    }
+    {
+        gdla::Options bad_opts;
+        bad_opts.backend = static_cast<gdla::ContractionBackend>(99);
         expect_throw_all([&] {
             PeriodicGW<double> gw(ao, aux);
+            gw.set_options(bad_opts);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
-        }, "invalid LIBGDLA_CONTRACTION_BACKEND");
+        }, "invalid Options::backend");
     }
     if (ranks > 1) {
         expect_throw_all([&] {
@@ -151,6 +177,13 @@ void check_common_errors(int rank, int ranks) {
             gw.use_libri(rank == 0);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
         }, "rank disagreement on use_libri");
+        expect_throw_all([&] {
+            PeriodicGW<double> gw(ao, aux);
+            gdla::Options opts;
+            opts.backend = rank == 0 ? gdla::ContractionBackend::LibRI : gdla::ContractionBackend::GDLA;
+            gw.set_options(opts);
+            gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+        }, "rank disagreement on Options::backend");
     }
 }
 
@@ -186,13 +219,14 @@ void check_disabled_backend(int rank, int ranks) {
         exx.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
     }, "PeriodicEXX use_libri when disabled");
     {
-        EnvGuard env("LIBGDLA_CONTRACTION_BACKEND");
-        env.set("libri");
+        gdla::Options opts;
+        opts.backend = gdla::ContractionBackend::LibRI;
+        gdla::ScopedDefaultOptions guard(opts);
         expect_throw_all([&] {
             PeriodicGW<double> gw(ao, aux);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
-        }, "env LIBGDLA_CONTRACTION_BACKEND=libri when disabled");
-        // Explicit use_libri(false) overrides the environment.
+        }, "default Options::backend=LibRI when disabled");
+        // Explicit use_libri(false) overrides Options::backend.
         PeriodicGW<double> gw(ao, aux);
         gw.use_libri(false);
         gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
@@ -416,23 +450,24 @@ void check_gamma_facades_and_env(int rank, int ranks) {
     double err = max_diff(got_exx, ref_exx, ao, ao, gamma);
     if (!(err < 1e-11)) throw std::runtime_error("GW/raw_exchange LibRI Gamma mismatch");
 
-    // Environment variable switches even a dense-configured GW solver to LibRI.
+    // Options::backend switches even a dense-configured GW solver to LibRI.
     {
-        EnvGuard env("LIBGDLA_CONTRACTION_BACKEND");
-        env.set("libri");
+        gdla::Options opts;
+        opts.backend = gdla::ContractionBackend::LibRI;
+        gdla::ScopedDefaultOptions guard(opts);
         env_gw.use_dense_blocks(ao, aux, 64);
         env_gw.set_parallel(MPI_COMM_WORLD, positions, lattice, gamma);
-        if (!env_gw.using_libri()) throw std::runtime_error("Env LIBGDLA_CONTRACTION_BACKEND=libri did not activate");
+        if (!env_gw.using_libri()) throw std::runtime_error("Options::backend=LibRI did not activate");
         env_gw.set_Cs(c, 0.0); env_gw.set_Ws(w, 0.0); env_gw.set_Gs(g, 0.0);
         env_gw.cal_Sigmas();
         err = std::max(err, max_diff(env_gw.Sigmas, ref_exx, ao, ao, gamma));
 
-        // Explicit use_libri(false) overrides env.
+        // Explicit use_libri(false) overrides Options::backend.
         GW override_gw;
         override_gw.use_atom_pairs(ao, aux);
         override_gw.use_libri(false);
         override_gw.set_parallel(MPI_COMM_WORLD, positions, lattice, gamma);
-        if (override_gw.using_libri()) throw std::runtime_error("use_libri(false) must override env");
+        if (override_gw.using_libri()) throw std::runtime_error("use_libri(false) must override Options::backend");
     }
 
     // Polarizability facade (Gamma + batch).

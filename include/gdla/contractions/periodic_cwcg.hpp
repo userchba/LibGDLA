@@ -30,6 +30,9 @@ public:
     PeriodicCWCG(Basis ao, Basis aux, std::size_t panel_terms)
         : engine_(std::move(ao), std::move(aux), panel_terms) {}
 
+    void set_options(const gdla::Options& opts) { engine_.set_options(opts); }
+    gdla::Options options() const { return engine_.options(); }
+
     void use_gpu(bool enabled = true) { engine_.use_gpu(enabled); }
     bool using_gpu() const noexcept { return engine_.using_gpu(); }
 
@@ -64,16 +67,6 @@ public:
     }
 
 protected:
-    static int read_budget(const char* name, int mib) {
-        const char* value = std::getenv(name);
-        if (!value) return mib;
-        const auto end = value + std::char_traits<char>::length(value);
-        const auto parsed = std::from_chars(value, end, mib);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0)
-            throw std::invalid_argument(std::string(name) + " must be a nonnegative integer");
-        return mib;
-    }
-
     template<class Select>
     void set_cpu_halos(std::size_t words, Select select) {
         engine_.set_cpu_halos(words, select);
@@ -83,6 +76,7 @@ protected:
     // two-field communication cost model.
     void setup(MPI_Comm comm, const std::map<int, Position>& positions, Cell period, bool allow_pair) {
         using namespace periodic_detail;
+        const gdla::Options opts = engine_.options();
         Verdict verdict(comm);
         // Scale with the team to keep the node total independent of the rank
         // layout. Teams may differ between ranks, but the budget must agree.
@@ -98,44 +92,35 @@ protected:
         bool direct = false;
         verdict.run([&] {
             if (!engine_.using_gpu()) {
-                const char* trans = allow_pair ? std::getenv("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE") : nullptr;
-                if (trans) {
-                    const std::string_view option(trans);
-                    if (option != "0" && option != "1")
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE must be 0 or 1");
-                    transpose = option == "1";
+                transpose = allow_pair && opts.periodic_gw.cpu_transpose;
+                hermitian = opts.periodic_gw.cpu_hermitian;
+                if (cpu_exx) {
+                    switch (opts.periodic_exx.cpu_local) {
+                    case gdla::PeriodicExxCpuLocal::Auto:
+                    case gdla::PeriodicExxCpuLocal::On:
+                        local = true; direct = false; break;
+                    case gdla::PeriodicExxCpuLocal::Off:
+                        local = false; direct = false; break;
+                    case gdla::PeriodicExxCpuLocal::Rank:
+                        local = true; direct = true; break;
+                    default:
+                        throw std::invalid_argument("Invalid Options::periodic_exx.cpu_local");
+                    }
                 }
-                const char* herm = std::getenv("LIBGDLA_PERIODIC_CPU_HERMITIAN");
-                if (herm) {
-                    const std::string_view option(herm);
-                    if (option != "0" && option != "1")
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_CPU_HERMITIAN must be 0 or 1");
-                    hermitian = option == "1";
+                if (opts.periodic_gw.cpu_cache_mib) {
+                    if (*opts.periodic_gw.cpu_cache_mib < 0)
+                        throw std::invalid_argument("Options::periodic_gw.cpu_cache_mib must be nonnegative");
+                    cache_mib = *opts.periodic_gw.cpu_cache_mib;
                 }
-                // Compare with output-owned CPU panels using the same geometry cache.
-                const char* owner = cpu_exx ? std::getenv("LIBGDLA_PERIODIC_EXX_CPU_LOCAL") : nullptr;
-                if (owner) {
-                    const std::string_view option(owner);
-                    if (option != "0" && option != "1" && option != "rank")
-                        throw std::invalid_argument("LIBGDLA_PERIODIC_EXX_CPU_LOCAL must be 0, 1 or rank");
-                    local = option != "0";
-                    direct = option == "rank"; // Force direct routing for comparisons.
-                }
-                cache_mib = read_budget("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB", cache_mib);
             }
         });
         verdict.agree();
-        const char* mode = engine_.using_gpu() ? std::getenv("LIBGDLA_PERIODIC_GW_COMPACT") : nullptr;
-        const bool compact = mode ? std::string_view(mode) == "1"
-                                  : engine_.using_gpu() && prefer_compact_ && GDLA_HAS_CHI0_KERNELS;
-        require(comm, !mode || compact || std::string_view(mode) == "0",
-                "LIBGDLA_PERIODIC_GW_COMPACT must be 0 or 1");
+        const bool compact = engine_.using_gpu() &&
+            (opts.periodic_gw.compact_gpu ? *opts.periodic_gw.compact_gpu
+                                          : (prefer_compact_ && GDLA_HAS_CHI0_KERNELS));
         require(comm, !compact || GDLA_HAS_CHI0_KERNELS, "Compact CWCG requires device kernels");
         const bool can_pair = allow_pair && (!engine_.using_gpu() || compact);
-        const char* pair = can_pair ? std::getenv("LIBGDLA_PERIODIC_GW_PAIR") : nullptr;
-        const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
-        require(comm, !pair || paired || std::string_view(pair) == "0",
-                "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
+        const bool paired = can_pair && opts.periodic_gw.pair.value_or(true);
         // An explicit width of 32 and automatic CPU panels initially have
         // the same limit but can choose different MPI exchanges.
         const bool automatic = !engine_.using_gpu() && engine_.default_panel_;

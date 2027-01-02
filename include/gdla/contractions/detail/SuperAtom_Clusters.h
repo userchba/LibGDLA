@@ -349,20 +349,13 @@ inline SuperAtomPartition build_superatom_partition(const Pair2D_Grid &grid,
     return part;
 }
 
-inline int superatom_env_cluster_size(MPI_Comm comm) {
-    int rank = 0;
-    MPI_Comm_rank(comm, &rank);
-    int value = 0;
-    if (rank == 0) {
-        if (const char *env = std::getenv("GDLA_SUPERATOM_CLUSTER")) {
-            char *end = nullptr;
-            const long parsed = std::strtol(env, &end, 10);
-            if (end && end != env && parsed >= 0 && parsed <= 1000000)
-                value = static_cast<int>(parsed);
-        }
-    }
-    MPI_Bcast(&value, 1, MPI_INT, 0, comm);
-    return value;
+inline int superatom_option_cluster_size(MPI_Comm comm, int configured) {
+    int lo = configured, hi = configured;
+    MPI_Allreduce(MPI_IN_PLACE, &lo, 1, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(MPI_IN_PLACE, &hi, 1, MPI_INT, MPI_MAX, comm);
+    if (lo != hi || lo < 0 || lo > 1000000)
+        throw std::invalid_argument("Invalid or inconsistent super-atom cluster size across MPI ranks");
+    return lo;
 }
 
 } // namespace gdla::contractions::detail::Pair2D

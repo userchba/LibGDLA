@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gdla/factor.hpp>
+#include <gdla/options.hpp>
 #include <gdla/pgemm.hpp>
 #include <array>
 #include <exception>

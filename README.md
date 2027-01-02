@@ -86,12 +86,32 @@ Include `<gdla/contractions.hpp>`. The dense Gamma solvers support real FP64 and
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
+### Runtime options (`gdla::Options`)
+
+LibGDLA does not read runtime environment variables. Configure contraction behavior programmatically through `gdla::Options` (defined in `<gdla/options.hpp>` and included by `<gdla/gdla.hpp>` and `<gdla/contractions.hpp>`):
+
+```cpp
+gdla::Options opts = gdla::default_options();
+opts.backend = gdla::ContractionBackend::GDLA;          // or ContractionBackend::LibRI
+opts.periodic_gw.cpu_cache_mib = 4096;                  // std::nullopt = 512 MiB * min team size
+opts.periodic_chi0.layout = gdla::PeriodicChi0Layout::SharedX;
+opts.periodic_chi0.symmetry = gdla::PeriodicChi0Symmetry::Transpose;
+
+// Per-solver configuration (call before set_parallel on all ranks):
+solver.set_options(opts);
+
+// Or process-wide defaults (snapshotted by solvers at construction; RAII override via ScopedDefaultOptions):
+gdla::set_default_options(opts);
+```
+
+Explicit solver methods (`use_libri`, `use_superatom_clusters`, `use_translation_grid`, `use_local_crossed_half`, `use_transpose_symmetry`, `use_hermitian_symmetry`) take precedence over the corresponding `gdla::Options` fields; per-solver `set_options(opts)` takes precedence over `gdla::default_options()`.
+
 ### Optional LibRI contraction backend
 
 Configure LibGDLA with `-DGDLA_ENABLE_LIBRI_BACKEND=ON` (requiring `LIBCOMM_INCLUDE_DIR` and OpenMP) to allow consumers to route contractions through LibRI (`RI::GW`, `RI::RPA`, `RI::Exx`) using the same LibGDLA solver APIs (`GW`, `PeriodicGW<T>`, `Polarizability`, `PeriodicPolarizability<T>`, and `PeriodicEXX<T>`), without depending on LibRI physics drivers directly.
 
 - Check compile-time availability with `GDLA_HAS_LIBRI_BACKEND` (in `<gdla/gdla_config.h>`) or `gdla::contractions::has_libri_backend`.
-- Call `solver.use_libri(true)` on every rank before `set_parallel`, or set `LIBGDLA_CONTRACTION_BACKEND=libri` (`gdla` selects the native backend; an explicit `use_libri(bool)` takes precedence).
+- Call `solver.use_libri(true)` on every rank before `set_parallel`, or set `opts.backend = gdla::ContractionBackend::LibRI` via `solver.set_options(opts)` / `gdla::set_default_options(opts)` (`ContractionBackend::GDLA` selects the native backend; an explicit `use_libri(bool)` takes precedence).
 - The LibRI backend supports `set_symmetry(active, sectors)` with output-only filtering (matching LibGDLA's centered-cell and empty-sector semantics), automatically enables `RI::LRI_Cal_Mode::CPU_fine_grained_lock` and weighted atom balancing when supported by the configured LibRI headers, and enables `RI::LRI_Cal_Mode::GPU` when compiled with `__GPU_RI` and `use_gpu(true)`. As in upstream LibRI, distributed LibRI outputs are additive across MPI ranks (unlike native LibGDLA's single-owner outputs).
 - Installed CMake packages built with `-DGDLA_ENABLE_LIBRI_BACKEND=ON` export `LIBCOMM_INCLUDE_DIR` alongside `LIBRI_INCLUDE_DIR` and `CEREAL_INCLUDE_DIR` on `gdla::gdla`. See [the LibRI backend test](tests/libri_backend.cpp).
 
@@ -127,7 +147,7 @@ distinct device per local MPI rank for RCCL or NCCL. Enable
 corresponding headers and library. With a verified CUDA-aware or ROCm-aware
 MPI runtime, enable `-DGDLA_ENABLE_GPU_AWARE_MPI=ON` and link a LibDDLA build
 that provides `ddlaBroadcast` and `ddlaExchange`. When both transports are
-built, LibDDLA MPI is the default. Set `GDLA_GAMMA_GPU_TRANSPORT=ccl` to select
+built, LibDDLA MPI is the default. Set `opts.gamma_gw.transport = gdla::GammaGpuTransport::CCL` to select
 the collective library. MPI panel offsets are host metadata. Numerical
 buffers are device-resident with either transport. Each GPU grid retains
 its panel transport across contractions. With the public buffer APIs and a
@@ -145,11 +165,11 @@ at least 80 percent of the atom pairs in C, W and each G field. With full
 W and G fields, it also accepts C coverage of at least 60 percent when
 the symmetry check passes and both triangular closures are enabled.
 It halves the default panel width as needed to fit the largest live
-contraction workspace on every rank. An explicit `GDLA_MPI_DENSE_PANEL`
+contraction workspace on every rank. A nonzero `opts.gamma_gw.mpi_dense_panel`
 fixes the width. A declined
 pair can be evaluated with two calls to `cal_Sigmas()`. Set
-`GDLA_MPI_DENSE_PAIR=0` to disable distributed pairing
-or `GDLA_MPI_DENSE_PAIR=1` to bypass the automatic density and workspace checks
+`opts.gamma_gw.mpi_dense_pair = gdla::GammaDensePairMode::Off` to disable distributed pairing
+or `gdla::GammaDensePairMode::On` to bypass the automatic density and workspace checks
 on a supported layout. Single-rank Dense/Fixed pairing still requires full
 atom-pair blocks.
 
@@ -157,7 +177,7 @@ The paired path retains both device layouts of the most recently used coefficien
 across signed time pairs. Both transports share one device broadcast buffer
 per rank across the contraction phases. GPU-aware MPI can also retain it
 with the coefficient cache. Its capacity follows the largest local owner
-contribution for the selected panel width. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
+contribution for the selected panel width. `opts.gamma_gw.mpi_dense_cache_c = false` selects the original
 per-call upload. Replacing or freeing that coefficient field releases its
 device cache.
 
@@ -168,29 +188,29 @@ When the check passes, it obtains the 12 contribution by transposing 21
 and computes the upper atom pairs for 22 and the 11 closure. Each diagonal
 AO block is computed in full. A failed check uses the full paired solver
 when all four fields meet the 80 percent coverage requirement.
-Set `GDLA_TEST_SYMMETRIC_CWCG=0` to select the full solver explicitly.
-`GDLA_TEST_TRIANGULAR_TERM22=0` disables both triangular closures, and
-`GDLA_TEST_TRIANGULAR_H11=0` disables the triangular 11 closure.
+Set `opts.gamma_gw.symmetric_cwcg = false` to select the full solver explicitly.
+`opts.gamma_gw.triangular_term22 = false` disables both triangular closures, and
+`opts.gamma_gw.triangular_h11 = false` disables the triangular 11 closure.
 
 Real Γ GPU polarizability uses atom-pair tiled products by default
-(`GDLA_DENSE_CHI0=0`). For uniform atom shapes, `GDLA_DENSE_CHI0=3`
+(`opts.gamma_chi0.dense_mode = 0`). For uniform atom shapes, `opts.gamma_chi0.dense_mode = 3`
 selects distributed dense half-products and atom-pair closures.
 
-- In mode 3, `GDLA_CHI0_CACHE=1` retains device coefficients and packed direct panels
+- In mode 3, `opts.gamma_chi0.cache = true` retains device coefficients and packed direct panels
   across calls on the same grid. The cache keeps one host copy of C to detect
   changes in its values or sparse keys, including in-place changes on one rank.
   Releasing C through the adapter or destroying the grid releases the cache.
-- In mode 3, `GDLA_CHI0_J_GROUP` sets the number of inner atoms J processed
+- In mode 3, `opts.gamma_chi0.j_group` sets the number of inner atoms J processed
   together in the direct term. Supported widths are 1 (default), 2, 4 and 8.
   Each output pair contracts only its contributing J atoms, including in a
   partial final group. The triangle and coefficient-cache options also apply.
-- In single-rank mode 3, `GDLA_CHI0_REUSE_Y=1` obtains the crossed term's
+- In single-rank mode 3, `opts.gamma_chi0.reuse_y = true` obtains the crossed term's
   Y blocks from the reversed atom pairs of the signed X products. This
   requires the combined transpose and mirroring error bound to pass.
-- In mode 3, `GDLA_CHI0_PACK_OUTPUT=1` compacts the live upper response tiles
+- In mode 3, `opts.gamma_chi0.pack_output = true` compacts the live upper response tiles
   before device-to-host transfer. It applies to HIP and single-rank CUDA
   when the triangle check succeeds.
-- In tiled mode and mode 3, `GDLA_CHI0_TRIANGLE=1` computes upper atom pairs
+- In tiled mode and mode 3, `opts.gamma_chi0.triangle = true` computes upper atom pairs
   in the direct and crossed closures and restores the lower output blocks
   after accumulating both signs. The tiled path supports unequal atom basis
   sizes. It also skips lower blocks of the Y half-product, while all X blocks
@@ -267,8 +287,8 @@ exchange the choices before sending data. Close21 and Close12
 keep walk order to reuse packed W·X products.
 
 CPU PeriodicGW keeps remote inputs across panels within one stage.
-Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same nonnegative integer
-on every rank before `set_parallel`. The default per rank is 512 MiB times
+Set `opts.periodic_gw.cpu_cache_mib` to the same nonnegative integer
+on every rank before `set_parallel`. The default (`std::nullopt`) is 512 MiB times
 the smallest OpenMP team of all ranks. When the paired stage fits the
 budget and MPI request limits, each rank fetches the remote blocks it needs
 once and computes its panels locally.
@@ -517,7 +537,7 @@ as it is when it already holds every atom a call needs, even if it holds
 more. A call that has to pack new C first drops the atoms this rank no
 longer holds. The packed bytes can therefore exceed those of the current
 held atoms; they are not capped. With
-`LIBGDLA_PERIODIC_CHI0_C=left` a CPU rank also keeps only the left layout
+`opts.periodic_chi0.coeff_storage = gdla::PeriodicChi0CoeffStorage::LeftOnly` a CPU rank also keeps only the left layout
 and gathers the right-hand window of each neighbour in the closure. This
 saves one copy of C, and a MgO k888 call took 2.6% longer.
 It fetches the required subsets of both signed G fields on each call.
@@ -533,7 +553,7 @@ folding and screening at every time point, including for blocks that map
 to themselves. See
 [when mirroring is valid](docs/contraction-tuning.md#when-is-mirroring-valid).
 
-The mirror symmetries are off unless the caller enables one, because the solver does not check the relation against the inputs. With `chi.use_transpose_symmetry()` before `set_parallel`, both Green functions must satisfy G_IJ(R) = G_JI(−R)ᵀ. Real Green functions built from a Hermitian density matrix do. The output then obeys χ_AB(R) = χ_BA(−R)ᵀ, so the solver contracts one block of each mirror pair and returns the transpose of that block as the other. This halves the direct and crossed closures; the half products are unchanged. Within each atom pair the contracted block alternates between the two orientations, so both atom-grid owners share the work. The rank that contracts a block also returns its mirror, and each block still has one owner. An output whose mirror is absent, for example after screening, is contracted directly. For complex `T` the plain transpose does not hold for a Hermitian G. `chi.use_hermitian_symmetry()` instead assumes G_IJ(R) = G_JI(−R)ᴴ, as a Hermitian G(k) gives, and needs every C to be real. The output then obeys χ_AB(R) = χ_BA(−R)ᴴ, and the mirror is returned as a conjugate transpose. `set_Cs` records whether C is real on all ranks, and the Hermitian choice with complex C makes `cal_chi0s` throw on every rank. For real `T` the Hermitian choice is the transpose symmetry. If the caller has not chosen, `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off`, `transpose` or `hermitian`, set on all ranks, selects one. With MgO k888 inputs the transpose symmetry shortened a χ₀ call by 25–39%: from 437.9 to 277.7 s for the CPU atom-pair layout on 4 ranks × 7 cores, and on four gfx906 DCUs from 20.40 to 15.18 s for atom-pair and from 14.82 to 9.07 s for shared X.
+The mirror symmetries are off unless the caller enables one, because the solver does not check the relation against the inputs. With `chi.use_transpose_symmetry()` before `set_parallel`, both Green functions must satisfy G_IJ(R) = G_JI(−R)ᵀ. Real Green functions built from a Hermitian density matrix do. The output then obeys χ_AB(R) = χ_BA(−R)ᵀ, so the solver contracts one block of each mirror pair and returns the transpose of that block as the other. This halves the direct and crossed closures; the half products are unchanged. Within each atom pair the contracted block alternates between the two orientations, so both atom-grid owners share the work. The rank that contracts a block also returns its mirror, and each block still has one owner. An output whose mirror is absent, for example after screening, is contracted directly. For complex `T` the plain transpose does not hold for a Hermitian G. `chi.use_hermitian_symmetry()` instead assumes G_IJ(R) = G_JI(−R)ᴴ, as a Hermitian G(k) gives, and needs every C to be real. The output then obeys χ_AB(R) = χ_BA(−R)ᴴ, and the mirror is returned as a conjugate transpose. `set_Cs` records whether C is real on all ranks, and the Hermitian choice with complex C makes `cal_chi0s` throw on every rank. For real `T` the Hermitian choice is the transpose symmetry. If the caller has not chosen via setter, `opts.periodic_chi0.symmetry` (`Off`, `Transpose`, or `Hermitian`), set consistently on all ranks, selects one. With MgO k888 inputs the transpose symmetry shortened a χ₀ call by 25–39%: from 437.9 to 277.7 s for the CPU atom-pair layout on 4 ranks × 7 cores, and on four gfx906 DCUs from 20.40 to 15.18 s for atom-pair and from 14.82 to 9.07 s for shared X.
 
 With `chi.use_gpu()` and no explicit layout, the solver defaults to shared X
 when `GDLA_HAS_SHARED_X` is 1 in `gdla/gdla_config.h`. Both GPU transports
@@ -547,9 +567,9 @@ transport, GPU runs default to atom-pair and `set_parallel` rejects an
 explicit shared-X request on every rank. See the
 [build requirements](docs/contraction-tuning.md#periodic-polarizability).
 
-On four gfx906 DCUs with MgO k888 inputs and the MPI exchange, the shared-X layout took 9.1 s per χ₀ call with the transpose symmetry, against 15.2 s for the atom-pair layout. On the GPU, X and the crossed half product Y share an arena of `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` (default 2048 MiB), in every layout. X is produced in batches that leave room for Y: the Y of one atom pair with the translation-grid and local-y layouts, the whole Y of the rank with atom-pair. If one X panel and that Y do not fit, `cal_chi0s` throws on every rank. The outputs a rank owns must fit `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` (default 1024 MiB). If the translation-grid planner finds no candidate that fits, `cal_chi0s` throws on every rank. CPU runs share X by default through host MPI. The X panels are ordered by translation and cut into rounds of at most `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` (default 1024 MiB). A translation larger than a round is split between its tiles, so only a single X tile larger than the budget can make a round exceed it. `set_parallel` reads these budgets for the selected backend, and every rank uses the smallest value set on any rank. A value that is not a finite positive number of MiB makes it throw on every rank. In each round the panels go, largest estimated GEMM cost first, to the least loaded rank allowed to produce them, `MPI_Allgatherv` gives every rank the whole round, and the closures add the terms that read it before the next round starts. A rank therefore holds one round of X instead of the whole X. With the same inputs and symmetry on 4 ranks × 7 cores, a χ₀ call took 180 s, against 278 s for the atom-pair layout. With the full auxiliary basis (647 functions on Mg and 514 on O), the rounds and the one-neighbour scratch reduced the peak node memory of a k888 χ₀ call from 85.6 to 7.6 GiB on four nodes with one 28-core rank each and cut its time from 556 to 506 s. On eight such nodes, peak memory fell from 84.1 to 6.8 GiB and the time from 317 to 276 s. On 12 gfx906 DCUs the same call took 22.5 s with at most 6.0 GiB per device. Set `LIBGDLA_PERIODIC_CHI0_LAYOUT=atom-pair`, `local-y` or `shared-x` on all ranks to replace the default, or select a layout with `use_translation_grid` or `use_local_crossed_half` before `set_parallel`. The exchange runs only when every rank has the same left atoms and, on the GPU, a device output buffer; otherwise each rank computes its own X. A rank that owns no output of an atom still produces and receives its share of that atom's X. The translation-grid and local-y layouts build the crossed half-product Y only for the outputs a rank owns. On the CPU, local-y keeps the atom-pair owners and took 239 s at 19.7 GiB in the same test. `chi.last_dispatch()` reports the route of the last call on that rank, including whether X was exchanged, whether mirrors were conjugated and how many blocks were returned as mirrors. With `LIBGDLA_CHI0_MEMORY` set on every rank before `set_parallel`, each call prints on standard error the largest and smallest peak over the ranks of each internal buffer class, the time of each stage, and the timeline of the rank with the largest host peak. With NCCL or RCCL, the report waits for each X exchange to finish, so the exchange time is not counted in the closures. The ledger counts the buffers the solver holds during the call, not process RSS or all device memory, and leaves out the stored inputs and the previous result. The report is collective, so `set_parallel` throws on every rank if only some ranks set the variable.
+On four gfx906 DCUs with MgO k888 inputs and the MPI exchange, the shared-X layout took 9.1 s per χ₀ call with the transpose symmetry, against 15.2 s for the atom-pair layout. On the GPU, X and the crossed half product Y share an arena of `opts.periodic_chi0.device_x_mib` (default 2048 MiB), in every layout. X is produced in batches that leave room for Y: the Y of one atom pair with the translation-grid and local-y layouts, the whole Y of the rank with atom-pair. If one X panel and that Y do not fit, `cal_chi0s` throws on every rank. The outputs a rank owns must fit `opts.periodic_chi0.device_out_mib` (default 1024 MiB). If the translation-grid planner finds no candidate that fits, `cal_chi0s` throws on every rank. CPU runs share X by default through host MPI. The X panels are ordered by translation and cut into rounds of at most `opts.periodic_chi0.x_round_mib` (default 1024 MiB). A translation larger than a round is split between its tiles, so only a single X tile larger than the budget can make a round exceed it. `set_parallel` reads these budgets for the selected backend, and every rank uses the smallest value set on any rank. A value that is not a finite positive number of MiB makes it throw on every rank. In each round the panels go, largest estimated GEMM cost first, to the least loaded rank allowed to produce them, `MPI_Allgatherv` gives every rank the whole round, and the closures add the terms that read it before the next round starts. A rank therefore holds one round of X instead of the whole X. With the same inputs and symmetry on 4 ranks × 7 cores, a χ₀ call took 180 s, against 278 s for the atom-pair layout. With the full auxiliary basis (647 functions on Mg and 514 on O), the rounds and the one-neighbour scratch reduced the peak node memory of a k888 χ₀ call from 85.6 to 7.6 GiB on four nodes with one 28-core rank each and cut its time from 556 to 506 s. On eight such nodes, peak memory fell from 84.1 to 6.8 GiB and the time from 317 to 276 s. On 12 gfx906 DCUs the same call took 22.5 s with at most 6.0 GiB per device. Set `opts.periodic_chi0.layout` to `PeriodicChi0Layout::AtomPair`, `LocalY`, or `SharedX` on all ranks to replace the default, or select a layout with `use_translation_grid` or `use_local_crossed_half` before `set_parallel`. The exchange runs only when every rank has the same left atoms and, on the GPU, a device output buffer; otherwise each rank computes its own X. A rank that owns no output of an atom still produces and receives its share of that atom's X. The translation-grid and local-y layouts build the crossed half-product Y only for the outputs a rank owns. On the CPU, local-y keeps the atom-pair owners and took 239 s at 19.7 GiB in the same test. `chi.last_dispatch()` reports the route of the last call on that rank, including whether X was exchanged, whether mirrors were conjugated and how many blocks were returned as mirrors. With `opts.periodic_chi0.memory_report = true` on every rank before `set_parallel`, each call prints on standard error the largest and smallest peak over the ranks of each internal buffer class, the time of each stage, and the timeline of the rank with the largest host peak. With NCCL or RCCL, the report waits for each X exchange to finish, so the exchange time is not counted in the closures. The ledger counts the buffers the solver holds during the call, not process RSS or all device memory, and leaves out the stored inputs and the previous result. The report is collective, so `set_parallel` throws on every rank if only some ranks enable it.
 
-With the translation grid (the default shared-X layout and `use_translation_grid`), the outputs of each atom pair (A,B) are placed in one of three ways. A pair whose outputs give every rank at least eight translations and that costs more than half of a rank's share of A is dealt round-robin over all ranks; with MgO k888 every pair is. Any other pair goes whole to the rank of its right atom B. Every rank gets the same number of right atoms of each species (equal auxiliary and AO sizes), dealt round-robin in atom order. The planner also tries assigning the most expensive atoms first to the least loaded rank. It prefers the plan that fits the device budget, then the one within the balance limit, then the lower maximum estimated closure cost. Ties keep atom order. The atoms left over when a species does not divide by the rank count are cut, per left atom, by estimated cost. Only outputs that get a direct or crossed term are planned. This plan is kept unless it gives a rank more than 1.25 times the mean estimated closure cost or output bytes, or, on the GPU, more output bytes than `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB`. That happens, for example, when screening leaves most pairs with one right atom or when one atom has far more neighbours than the rest. The outputs are then cut again. The right atoms are laid end to end and cut into one range per rank of equal estimated cost, of equal bytes, or of an equal sum of the two shares; in the last cut, a range mixes the species in proportion. A right atom then spans one or two ranks, more only if it alone exceeds a rank's share. Every output dealt round-robin is the last alternative. The planner ranks these candidates by device budget compliance, the 1.25 balance limit, peak per-rank packed C for right atoms, and finally imbalance. With shared X on several ranks a rank then holds the C of its right atoms and of the atoms whose X it produces. The producers of an atom are the ranks that close it as a right atom, widened to neighbouring ranks until the atom has its share of the X work; an atom that no rank closes as a right atom is produced by every rank. When every rank produces every atom, as with k888, every rank holds every atom as before. On eight CPU nodes with exact folds of the MgO k444 inputs into 16-, 32- and 64-atom cells, this cut the host memory per rank by 67–73% and the time by about 2%. On four gfx906 DCUs the 16-atom cell took 20.5 instead of 32.7 s. The 32- and 64-atom cells ran on one 4-DCU node with `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` raised to 2048 and 4096 MiB; with the default their outputs do not fit.
+With the translation grid (the default shared-X layout and `use_translation_grid`), the outputs of each atom pair (A,B) are placed in one of three ways. A pair whose outputs give every rank at least eight translations and that costs more than half of a rank's share of A is dealt round-robin over all ranks; with MgO k888 every pair is. Any other pair goes whole to the rank of its right atom B. Every rank gets the same number of right atoms of each species (equal auxiliary and AO sizes), dealt round-robin in atom order. The planner also tries assigning the most expensive atoms first to the least loaded rank. It prefers the plan that fits the device budget, then the one within the balance limit, then the lower maximum estimated closure cost. Ties keep atom order. The atoms left over when a species does not divide by the rank count are cut, per left atom, by estimated cost. Only outputs that get a direct or crossed term are planned. This plan is kept unless it gives a rank more than 1.25 times the mean estimated closure cost or output bytes, or, on the GPU, more output bytes than `opts.periodic_chi0.device_out_mib`. That happens, for example, when screening leaves most pairs with one right atom or when one atom has far more neighbours than the rest. The outputs are then cut again. The right atoms are laid end to end and cut into one range per rank of equal estimated cost, of equal bytes, or of an equal sum of the two shares; in the last cut, a range mixes the species in proportion. A right atom then spans one or two ranks, more only if it alone exceeds a rank's share. Every output dealt round-robin is the last alternative. The planner ranks these candidates by device budget compliance, the 1.25 balance limit, peak per-rank packed C for right atoms, and finally imbalance. With shared X on several ranks a rank then holds the C of its right atoms and of the atoms whose X it produces. The producers of an atom are the ranks that close it as a right atom, widened to neighbouring ranks until the atom has its share of the X work; an atom that no rank closes as a right atom is produced by every rank. When every rank produces every atom, as with k888, every rank holds every atom as before. On eight CPU nodes with exact folds of the MgO k444 inputs into 16-, 32- and 64-atom cells, this cut the host memory per rank by 67–73% and the time by about 2%. On four gfx906 DCUs the 16-atom cell took 20.5 instead of 32.7 s. The 32- and 64-atom cells ran on one 4-DCU node with `opts.periodic_chi0.device_out_mib` raised to 2048 and 4096 MiB; with the default their outputs do not fit.
 
 ## Build and test
 

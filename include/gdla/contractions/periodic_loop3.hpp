@@ -6,6 +6,7 @@
 #include "detail/periodic_gw_stars.hpp"
 #include "detail/periodic_gw_cost.hpp"
 #include <ddla/ddla_config.h>
+#include <gdla/options.hpp>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -132,6 +133,16 @@ public:
     PeriodicLoop3(Basis ao, Basis aux, std::size_t panel_terms)
         : PeriodicLoop3(Dims{aux, ao, ao}, Dims{aux, ao, ao}, panel_terms) {}
 
+    void set_options(const gdla::Options& opts) {
+        if (comm_) throw std::logic_error("Configure periodic Loop3 options before set_parallel");
+        explicit_options_ = opts;
+    }
+
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return comm_ ? resolved_options_ : gdla::default_options();
+    }
+
     void use_gpu(bool enabled = true) {
         if (comm_) throw std::logic_error("Select the periodic Loop3 backend before set_parallel");
         gpu_requested_ = enabled;
@@ -157,6 +168,8 @@ private:
     void setup(MPI_Comm comm, const std::map<int, Position>& positions,
                Cell period, [[maybe_unused]] bool compact, [[maybe_unused]] bool paired) {
         using namespace periodic_detail;
+        const gdla::Options opts = explicit_options_ ? *explicit_options_ : gdla::default_options();
+        gdla::detail::ScopedOptions scope(opts);
         int rank, ranks;
         MPI_Comm_rank(comm, &rank);
         MPI_Comm_size(comm, &ranks);
@@ -188,10 +201,9 @@ private:
         require(comm, std::size_t(size) == spec.size(), "Inconsistent periodic Loop3 atom count");
         MPI_Bcast(reference.data(), size, MPI_INT, 0, comm);
         if (gpu_requested_) {
-            const char* setting = std::getenv("LIBGDLA_PERIODIC_DEVICE_RESIDENCY");
-            ok = !setting || std::string_view(setting) == "1";
+            ok = opts.periodic_gw.device_residency;
         }
-        require(comm, ok, "Periodic GPU Loop3 requires device residency; unset LIBGDLA_PERIODIC_DEVICE_RESIDENCY");
+        require(comm, ok, "Periodic GPU Loop3 requires Options::periodic_gw.device_residency = true");
         auto panel_terms = limit_;
         if (gpu_requested_ && default_panel_) {
             std::size_t max_tile = 1;
@@ -206,12 +218,17 @@ private:
             const auto fitting = (64u << 20) / sizeof(T) / 2 / std::max<std::size_t>(1, max_tile * max_nbr);
             panel_terms = std::clamp<std::size_t>(fitting, limit_, 1024);
         }
-        const char* layout = compact ? std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") : nullptr;
-        const std::string_view mode = layout ? layout : "auto";
-        const auto gw_layout = mode == "row" ? GwLayout::Row :
-                               mode == "3d" ? GwLayout::Grid : GwLayout::Auto;
-        if (compact) require(comm, gw_layout != GwLayout::Auto || mode == "auto",
-                "LIBGDLA_PERIODIC_GW_LAYOUT must be auto, 3d or row");
+        GwLayout gw_layout = GwLayout::Auto;
+        bool valid_layout = true;
+        if (compact) {
+            switch (opts.periodic_gw.layout) {
+            case gdla::PeriodicGwLayout::Auto: gw_layout = GwLayout::Auto; break;
+            case gdla::PeriodicGwLayout::Grid3D: gw_layout = GwLayout::Grid; break;
+            case gdla::PeriodicGwLayout::Row: gw_layout = GwLayout::Row; break;
+            default: valid_layout = false; break;
+            }
+            require(comm, valid_layout, "Options::periodic_gw.layout must be Auto, Grid3D or Row");
+        }
         std::array<int, 6> config{period[0], period[1], period[2], int(panel_terms),
                                   int(gpu_requested_), int(gw_layout)}, root = config;
         MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
@@ -253,6 +270,7 @@ private:
         transport_ = std::move(next_transport);
 #endif
         comm_ = std::move(next);
+        resolved_options_ = opts;
         rank_ = rank;
         ranks_ = ranks;
         period_ = period;
@@ -796,8 +814,7 @@ private:
                 // availability of the reverse output sector.
                 if constexpr (std::is_same_v<T,std::complex<double>>) {
                     if (!check_spinor_ || sectors_.active()) {
-                        const char* mode=std::getenv("LIBGDLA_GW_SECTOR_REAL_C");
-                        int real=mode && std::string_view(mode)=="1" && finite_real(input->store);
+                        int real=resolved_options_.periodic_gw.sector_real_c && finite_real(input->store);
                         MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
                         input->sector_real=real!=0;
                     }
@@ -805,10 +822,9 @@ private:
                 compact_gw_->classify_coeff(*input->device, input->store, verdict);
             }
             // A complex density is often contracted with real C and W.
-            // Set LIBGDLA_PERIODIC_REAL_CW=0 to keep the complex products.
+            // Set Options::periodic_gw.real_cw = false to keep complex products.
             if (compact_gw_ && std::is_same_v<T,std::complex<double>> && (role==Link::a || role==Link::a0b0)) {
-                const char* mode=std::getenv("LIBGDLA_PERIODIC_REAL_CW");
-                int real=!(mode && std::string_view(mode)=="0") && finite_real(input->store);
+                int real=resolved_options_.periodic_gw.real_cw && finite_real(input->store);
                 MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
                 input->exact_real=real!=0;
             }
@@ -1159,6 +1175,7 @@ private:
                  periodic_detail::CpuForceTrace<T>* trace = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
+        gdla::detail::ScopedOptions scope(resolved_options_);
 
         // Local failures are agreed before every exchange and before return.
         Verdict verdict(comm_->value);
@@ -3249,6 +3266,8 @@ private:
     GpuPlan gpu_plan_;
     std::uint64_t gpu_plan_gen_ = 0;
 #endif
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::map<RoleKey, std::shared_ptr<Input>, RoleKeyLess> fields_;
 };
 

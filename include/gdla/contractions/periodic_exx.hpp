@@ -44,6 +44,19 @@ public:
     PeriodicEXX() : Core({}, {}) {}
     explicit PeriodicEXX(Basis ao, Basis aux) : Core(std::move(ao), std::move(aux)) {}
 
+    void set_options(const gdla::Options& opts) {
+        if (Core::comm_handle() != MPI_COMM_NULL || libri_active_) {
+            throw std::logic_error("Configure EXX options before set_parallel");
+        }
+        Core::set_options(opts);
+        explicit_options_ = opts;
+    }
+
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return (Core::comm_handle() != MPI_COMM_NULL || libri_active_) ? resolved_options_ : gdla::default_options();
+    }
+
     void use_gpu(bool enabled = true) {
         if (libri_active_) throw std::logic_error("Select the EXX backend before set_parallel");
         Core::use_gpu(enabled);
@@ -102,7 +115,7 @@ public:
     }
 
     // Reuse remote CPU inputs across calls. An explicit per-rank MiB limit
-    // overrides LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB (default 4096, zero disables).
+    // overrides Options::periodic_exx.cpu_cache_mib (default 4096, zero disables).
     // Force and stress derivatives cover all 3 or 9 components respectively.
     struct CpuCache {
         bool C = true, V = true;
@@ -125,7 +138,7 @@ public:
             Verdict verdict(handle);
             int mib = 0;
             verdict.run([&] {
-                mib = config.mib ? *config.mib : Core::read_budget("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB", 4096);
+                mib = config.mib ? *config.mib : resolved_options_.periodic_exx.cpu_cache_mib;
             });
             verdict.agree();
             const std::array<int, 7> spec{mib, config.C, config.V, config.dC, config.dV, config.dCR, config.dVR};
@@ -150,13 +163,15 @@ public:
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>& lattice, Cell period) {
-        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        const gdla::Options opts = explicit_options_ ? *explicit_options_ : gdla::default_options();
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_, opts);
         if (use_libri_backend) {
 #if GDLA_HAS_LIBRI_BACKEND
             auto next = std::make_unique<libri_detail::ExxBackend<T>>();
             next->set_parallel(comm, positions, lattice, period, ao_basis(), Core::using_gpu());
             libri_ = std::move(next);
             libri_active_ = true;
+            resolved_options_ = opts;
             raw_ = {};
             effective_.clear();
             Hs.clear();
@@ -173,6 +188,7 @@ public:
         libri_.reset();
 #endif
         libri_active_ = false;
+        resolved_options_ = opts;
         Core::setup(comm, positions, period, /*allow_pair=*/false);
         raw_ = {};
         effective_.clear();
@@ -415,6 +431,8 @@ public:
     Strain dHRs;
 
 private:
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::optional<bool> libri_requested_;
     bool libri_active_ = false;
 #if GDLA_HAS_LIBRI_BACKEND

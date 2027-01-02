@@ -4,6 +4,7 @@
 #include <gdla/contractions/detail/SuperAtom_Clusters.h>
 #include <gdla/pgemm.hpp>
 #include <gdla/gdla_config.h>
+#include <gdla/options.hpp>
 #include "detail/atom_pair_gpu_api.hpp"
 #include "detail/dense22_cuda.cuh"
 #ifdef GDLA_HAS_PANEL_CCL
@@ -755,8 +756,28 @@ class WeightedBatch {
 };
 
 bool experiment_flag(const char *name) {
-    const char *value = std::getenv(name);
-    return value && std::string_view(value) == "1";
+    const auto opts = gdla::detail::active_options();
+    const std::string_view key(name);
+    if (key == "GDLA_CHI0_CACHE") return opts.gamma_chi0.cache;
+    if (key == "GDLA_CHI0_PACK_OUTPUT") return opts.gamma_chi0.pack_output;
+    if (key == "GDLA_CHI0_REUSE_Y") return opts.gamma_chi0.reuse_y;
+    if (key == "GDLA_CHI0_TRIANGLE") return opts.gamma_chi0.triangle;
+    if (key == "GDLA_DENSE22_AUDIT") return opts.diagnostics.dense22_audit;
+    if (key == "GDLA_DENSE22_PROFILE") return opts.diagnostics.dense22_profile;
+    if (key == "GDLA_DENSE22_X") return opts.gamma_gw.dense22_x;
+    if (key == "GDLA_DENSE_CHI0_AUDIT") return opts.diagnostics.dense_chi0_audit;
+    if (key == "GDLA_EXPERIMENT_WEIGHT_ALGO0") return opts.gamma_gw.experiment_weight_algo0;
+    if (key == "GDLA_H11_DENSE") return opts.gamma_gw.h11_dense;
+    if (key == "GDLA_H11_PROFILE") return opts.diagnostics.h11_profile;
+    if (key == "GDLA_MPI_DENSE_REINIT") return opts.gamma_gw.mpi_dense_reinit;
+    if (key == "GDLA_SUPERATOM_AUDIT") return opts.diagnostics.superatom_audit;
+    if (key == "GDLA_SUPERATOM_NO_ASYNC") return !opts.superatom.async_pipeline;
+    if (key == "GDLA_SUPERATOM_NO_UPPER") return !opts.superatom.upper_only;
+    if (key == "GDLA_SUPERATOM_SUBTIMING") return opts.diagnostics.superatom_subtiming;
+    if (key == "GDLA_TERM22_DENSE") return opts.gamma_gw.term22_dense;
+    if (key == "GDLA_TERM22_DISABLE_NN") return opts.gamma_gw.term22_disable_nn;
+    if (key == "GDLA_TERM22_PROFILE") return opts.diagnostics.term22_profile;
+    return false;
 }
 
 bool has_fixed_basis(const Grid &grid, const Sizes &ao, const Sizes &aux) {
@@ -854,14 +875,12 @@ bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
 
 int dense22_panel(const Grid &grid, const Sizes &ao, const Sizes &aux,
                   const Map &c, const Map &w, const Map &g) {
-    const char *value = std::getenv("GDLA_DENSE22_PANEL");
-    if (!value || *value == '\0' || std::string_view(value) == "0") return 0;
-    char *end = nullptr;
-    const long width = std::strtol(value, &end, 10);
-    if (*end || width <= 0 || width > 128)
-        throw std::invalid_argument("GDLA_DENSE22_PANEL must be in [0,128]");
+    const int width = gdla::detail::active_options().gamma_gw.dense22_panel;
+    if (width == 0) return 0;
+    if (width < 0 || width > 128)
+        throw std::invalid_argument("Options::gamma_gw.dense22_panel must be in [0,128]");
     if (!supports_dense_fixed(grid, ao, aux, c, w, g)) return 0;
-    return std::min(static_cast<int>(grid.atoms().size()), static_cast<int>(width));
+    return std::min(static_cast<int>(grid.atoms().size()), width);
 }
 
 // Tile source/target offsets for [A,B,row,col] versus [(A,row),(B,col)].
@@ -1226,12 +1245,11 @@ void dense_term22_pair(const Grid &grid, const double *c, const double *w,
     const size_t bytes_per_j = size_t(2) * (n + 1) * tile * sizeof(double);
     int width = static_cast<int>(std::clamp<size_t>(free_bytes / 2 / bytes_per_j, 1, n));
     const bool tune_panel = n == 128 && supports_ct_pretranspose();
-    if (const char *value = std::getenv("GDLA_TERM22_J_PANEL")) {
-        char *end = nullptr;
-        const long requested = std::strtol(value, &end, 10);
-        if (end == value || *end || requested <= 0 || requested > 128)
-            throw std::invalid_argument("GDLA_TERM22_J_PANEL must be in [1,128]");
-        width = std::min(width, static_cast<int>(requested));
+    const int requested_j_panel = gdla::detail::active_options().gamma_gw.term22_j_panel;
+    if (requested_j_panel != 0) {
+        if (requested_j_panel < 0 || requested_j_panel > 128)
+            throw std::invalid_argument("Options::gamma_gw.term22_j_panel must be 0 or in [1,128]");
+        width = std::min(width, requested_j_panel);
     } else if (tune_panel) {
         // The 32-atom panel outperformed the full-width reduction for C128 on gfx906.
         width = std::min(width, 32);
@@ -1443,8 +1461,7 @@ public:
 #ifdef GDLA_HAS_PANEL_CCL
         int use_mpi = 1;
         if (grid.rank() == 0) {
-            const char *transport = std::getenv("GDLA_GAMMA_GPU_TRANSPORT");
-            use_mpi = !transport || std::string_view(transport) != "ccl";
+            use_mpi = gdla::detail::active_options().gamma_gw.transport != gdla::GammaGpuTransport::CCL;
         }
         MPI_Bcast(&use_mpi, 1, MPI_INT, 0, grid.comm());
         if (use_mpi && connect_ddla(grid,ddla::DdlaCommunication::MPI)) return;
@@ -1966,15 +1983,12 @@ static bool compute_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Size
         // The mirrored closures partition equal cyclic ownership into square slices.
         // H11 packing is a separate tuning choice for the measured shape.
         const bool can_mirror = supports_mpi_dense_symmetry(grid);
-        const auto enabled_by_default = [](const char *name) {
-            const auto *value = std::getenv(name);
-            return !value || std::string_view(value) == "1";
-        };
+        const auto gamma_opts = gdla::detail::active_options().gamma_gw;
         std::array<int, 4> options{
             int(n == 256 && grid.nrows() == 2 && grid.ncols() == 2 && width == 32 && supports_ct_pretranspose()),
-            int(can_mirror && enabled_by_default("GDLA_TEST_SYMMETRIC_CWCG")),
-            int(enabled_by_default("GDLA_TEST_TRIANGULAR_TERM22")),
-            int(enabled_by_default("GDLA_TEST_TRIANGULAR_H11"))};
+            int(can_mirror && gamma_opts.symmetric_cwcg),
+            int(gamma_opts.triangular_term22),
+            int(gamma_opts.triangular_h11)};
         if (MPI_Allreduce(MPI_IN_PLACE, options.data(), static_cast<int>(options.size()),
                           MPI_INT, MPI_MIN, grid.comm()) != MPI_SUCCESS)
             throw std::runtime_error("MPI failed to select the Gamma CWCG panel schedule");

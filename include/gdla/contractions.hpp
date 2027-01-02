@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gdla/options.hpp>
 #include "contractions/detail/GW_Loop3_2D.h"
 #include "contractions/detail/RPA_Loop3_2D.h"
 #include "contractions/periodic_chi0.hpp"
@@ -13,6 +14,7 @@
 
 namespace gdla::contractions {
 
+using Options = gdla::Options;
 inline constexpr bool has_libri_backend = libri_detail::available;
 
 // All MPI ranks call the setters and contraction in the same order.

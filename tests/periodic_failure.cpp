@@ -211,9 +211,15 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        const std::string mode = argc == 2 ? argv[1] : "";
-        if (argc > 2 || (argc == 2 && mode != "--gpu"))
-            throw std::runtime_error("usage: periodic_failure_test [--gpu]");
+        std::string mode;
+        gdla::Options cli_opts;
+        for (int arg = 1; arg < argc; ++arg) {
+            const std::string flag = argv[arg];
+            if (flag == "--gpu") mode = flag;
+            else if (flag == "--compact") cli_opts.periodic_gw.compact_gpu = true;
+            else throw std::runtime_error("usage: periodic_failure_test [--gpu] [--compact]");
+        }
+        gdla::ScopedDefaultOptions cli_guard(cli_opts);
         // The solver, including any GPU context, ends before MPI_Finalize.
         {
             // Two terms per batch give many exchanges for a failure to interrupt.
@@ -1001,13 +1007,15 @@ int main(int argc, char** argv) {
             const Cell cells{4, 1, 1};
             const int threads = omp_get_max_threads();
             omp_set_num_threads(1);
-            setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB", "0.002", 1);
-            setenv("LIBGDLA_CHI0_MEMORY", "1", 1);
+            gdla::Options chi_opts;
+            chi_opts.periodic_chi0.x_round_mib = 0.002;
+            chi_opts.periodic_chi0.memory_report = true;
             const std::array<std::string, 3> names{"", "", ""}, negated_names{"", "", "negated"};
             for (int pass = 0; pass < 3; ++pass) {
                 const bool shared = pass < 2, cold = pass == 1;
                 if (shared && ranks == 1) continue;
                 PeriodicPolarizability<double> chi(ao, aux);
+                chi.set_options(chi_opts);
                 chi.use_translation_grid(shared, shared);
                 chi.set_parallel(MPI_COMM_WORLD, positions, lattice, cells);
                 const auto c = fixture(0, rank, ranks, cells);
@@ -1066,8 +1074,6 @@ int main(int argc, char** argv) {
                     std::printf("Periodic chi0 allocation sweep passed (CPU, %s%s, %llu of %llu allocations)\n",
                                 shared ? "shared X in rounds" : "atom-pair", cold ? ", cold C" : "", swept, total);
             }
-            unsetenv("LIBGDLA_CHI0_MEMORY");
-            unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
             omp_set_num_threads(threads);
         } else {
             // An X arena too small for any panel, set on one rank, becomes every
@@ -1083,9 +1089,12 @@ int main(int argc, char** argv) {
                     PeriodicPolarizability<double> chi(ao, aux);
                     chi.use_gpu();
                     chi.use_translation_grid(layout == 1, layout == 1);
-                    if (tiny && rank == ranks - 1) setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB", "0.00001", 1);
+                    if (tiny && rank == ranks - 1) {
+                        gdla::Options tiny_opts;
+                        tiny_opts.periodic_chi0.device_x_mib = 0.00001;
+                        chi.set_options(tiny_opts);
+                    }
                     chi.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
-                    unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
                     chi.set_Cs(fixture(0, rank, ranks), 0);
                     chi.set_Gs_pos(fixture(2, rank, ranks), 0);
                     chi.set_Gs_neg(fixture(2, rank, ranks), 0);
