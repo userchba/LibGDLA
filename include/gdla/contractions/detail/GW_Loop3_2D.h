@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string_view>
 #ifdef __GLIBC__
@@ -81,6 +82,7 @@ public:
         mpi_dense_coefficients_.reset();
         mpi_dense_c_name_.clear();
         superatom_caches_.clear();
+        superatom_sparse_u_.reset();
 #endif
         if (!superatom_explicit_) {
             superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
@@ -198,6 +200,7 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
+            if (suffix.empty()) superatom_sparse_u_.reset();
             if (block_gpu_ && superatom_cluster_size_ >= 2) {
                 superatom_caches_[suffix] = Pair2D::build_superatom_cache(
                     *grid_, ao_, aux_, positions_, inputs_.at("Cs_" + suffix), superatom_cluster_size_);
@@ -224,6 +227,7 @@ public:
             return false;
         inputs_.erase("Cs_" + suffix);
         superatom_caches_[suffix] = std::move(cache);
+        if (suffix.empty()) superatom_sparse_u_.reset();
         return true;
 #else
         (void)cache; (void)suffix;
@@ -340,6 +344,95 @@ public:
         inputs_["Ws_far_"] = std::move(far_tiles);
     }
 
+    // Build GPU-direct block-sparse U plan for full-VRAM Wc unfold (U^T * W_small * U).
+    bool try_build_superatom_sparse_u(const Pair2D::SparseUInput &input, double *out_density = nullptr) {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_sparse_u_.reset();
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2) return false;
+        auto it = superatom_caches_.find("");
+        if (it == superatom_caches_.end() || !it->second) return false;
+        superatom_sparse_u_ = Pair2D::build_sparse_u_plan_device(
+            *grid_, it->second, input, Pair2D::SparseUMode::WcUnfold, out_density);
+        return bool(superatom_sparse_u_);
+#else
+        (void)input; (void)out_density;
+        return false;
+#endif
+    }
+    bool has_superatom_sparse_u() const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        return !periodic_ && bool(superatom_sparse_u_);
+#else
+        return false;
+#endif
+    }
+    void release_superatom_sparse_u() {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_sparse_u_.reset();
+#endif
+    }
+    // Set only w_far = Q^T W Q for GPU-direct unfold of NearWStore from W_small.
+    void set_local_superatom_Ws_far_only(const Native &w_far_in, int far_rank, double threshold) {
+        if (!grid_ || !gpu_requested_ || selected_ || superatom_cluster_size_ < 2 || far_rank <= 0)
+            throw std::logic_error("Local far W requires Gamma GPU superatom GW with active FarW");
+        Tiles far_tiles;
+        bool valid = true;
+        for (const auto &[a, row] : w_far_in) for (const auto &[key, t] : row) {
+            if (t.empty()) continue;
+            const int b = key.first;
+            const size_t ka = aux_.count(a) ? std::min<size_t>(aux_.at(a), static_cast<size_t>(far_rank)) : 0;
+            const size_t kb = aux_.count(b) ? std::min<size_t>(aux_.at(b), static_cast<size_t>(far_rank)) : 0;
+            if (key.second != Cell{} || !ka || !kb ||
+                t.shape.size() != 2 || t.shape[0] != ka || t.shape[1] != kb ||
+                !t.data || t.shape.get_shape_all() != t.data->size()) {
+                valid = false;
+                continue;
+            }
+            if (t.norm(std::numeric_limits<double>::max()) > threshold)
+                far_tiles.emplace(std::make_pair(a, b), t);
+        }
+        periodic_detail::require(grid_->comm(), valid, "Invalid local far superatom W block");
+        inputs_.erase("Ws_");
+        inputs_["Ws_far_"] = std::move(far_tiles);
+    }
+    // Collective. Unfolds W_small directly into GPU NearWStore (or W_dev on tau=0) via RCCL/NCCL
+    // and contracts both G signs without ever materializing host W_large.
+    bool try_cal_Sigmas_pair_from_small_w(const double *w_small_ptr, int lld_s,
+                                          bool w_small_on_device, bool symmetric_w,
+                                          const std::array<std::string, 2> &g_names,
+                                          std::array<Native, 2> &result,
+                                          const std::function<void()> &on_w_small_consumed = {}) {
+        if (periodic_) return false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2 || !superatom_sparse_u_)
+            return false;
+        static const Tiles kEmptyTiles;
+        const auto cit = inputs_.find("Cs_");
+        auto &sa_cache = superatom_caches_[""];
+        int c_present = (cit != inputs_.end() || bool(sa_cache)) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &c_present, 1, MPI_INT, MPI_MIN, grid_->comm());
+        if (!c_present) throw std::invalid_argument("Missing 2D contraction input Cs_");
+        const auto &c = (cit != inputs_.end()) ? cit->second : kEmptyTiles;
+        const auto &g0 = field("Gs_" + g_names[0]);
+        const auto &g1 = field("Gs_" + g_names[1]);
+        const auto fit = inputs_.find("Ws_far_");
+        const Tiles *w_far_ptr = (fit != inputs_.end()) ? &fit->second : nullptr;
+        std::array<Tiles, 2> tiles;
+        Pair2D::contract_superatom_pair_from_small_w_device(
+            *grid_, ao_, aux_, positions_, c, superatom_sparse_u_,
+            w_small_ptr, lld_s, w_small_on_device, symmetric_w, w_far_ptr,
+            g0, g1, tiles, superatom_cluster_size_, sa_cache, on_w_small_consumed);
+        for (auto &sign : tiles) Block2D::detail::drop_zero_sigma_blocks(sign);
+        result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
+        return true;
+#else
+        (void)w_small_ptr; (void)lld_s; (void)w_small_on_device; (void)symmetric_w;
+        (void)g_names; (void)result; (void)on_w_small_consumed;
+        return false;
+#endif
+    }
+
     void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
         inputs_.erase("Ws_far_" + suffix);
@@ -358,6 +451,7 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
             superatom_caches_.erase(suffix);
+            if (suffix.empty()) superatom_sparse_u_.reset();
 #endif
             return;
         }
@@ -528,6 +622,7 @@ private:
     std::string mpi_dense_c_name_;
     Pair2D::MpiDenseCache mpi_dense_coefficients_;
     std::map<std::string, Pair2D::SuperAtomCache> superatom_caches_;
+    Pair2D::SparseUPlanHandle superatom_sparse_u_;
 #endif
 #endif
 

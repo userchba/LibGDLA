@@ -9,6 +9,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <map>
@@ -52,8 +53,21 @@ class PanelGroups {
     const MPI_Comm comm_;
     const int device_;
     std::array<ncclComm_t, 2> group_{};
+    ncclComm_t world_ = nullptr;
     bool enabled_ = false;
     std::map<int, ncclComm_t> transpose_groups_;
+
+    void ensure_world() {
+        if (!enabled_ || world_) return;
+        int rank = 0, size = 1;
+        check_mpi(MPI_Comm_rank(comm_, &rank));
+        check_mpi(MPI_Comm_size(comm_, &size));
+        if (size <= 1) return;
+        ncclUniqueId id{};
+        if (rank == 0) check_rccl(ncclGetUniqueId(&id));
+        check_mpi(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, comm_));
+        check_rccl(ncclCommInitRank(&world_, size, id, rank));
+    }
 
   public:
     PanelGroups(const Grid &grid, int device) : comm_(grid.comm()), device_(device) {
@@ -82,7 +96,22 @@ class PanelGroups {
         if (current != device_ && GPU_RUNTIME(SetDevice)(device_) != gpu::success)
             MPI_Abort(comm_, 74);
         for (auto comm : group_)
-            if (comm && ncclCommDestroy(comm) != ncclSuccess) MPI_Abort(comm_, 74);
+            if (comm) {
+                const auto rc = ncclCommDestroy(comm);
+                if (rc != ncclSuccess) {
+                    std::fprintf(stderr, "PanelGroups dtor ncclCommDestroy(group) failed: %s\n", ncclGetErrorString(rc));
+                    std::fflush(stderr);
+                    MPI_Abort(comm_, 74);
+                }
+            }
+        if (world_) {
+            const auto rc = ncclCommDestroy(world_);
+            if (rc != ncclSuccess) {
+                std::fprintf(stderr, "PanelGroups dtor ncclCommDestroy(world) failed: %s\n", ncclGetErrorString(rc));
+                std::fflush(stderr);
+                MPI_Abort(comm_, 74);
+            }
+        }
         for (const auto &[peer, comm] : transpose_groups_)
             if (comm && ncclCommDestroy(comm) != ncclSuccess) MPI_Abort(comm_, 74);
         if (current != device_ && GPU_RUNTIME(SetDevice)(current) != gpu::success)
@@ -95,6 +124,49 @@ class PanelGroups {
     void broadcast(double *data, size_t count, int root, bool row) const {
         if (auto comm = group_[row ? 0 : 1])
             check_rccl(ncclBroadcast(data, data, count, ncclDouble, root, comm, 0));
+    }
+
+    void reduce_scatter(const double *send, double *recv, size_t recv_count, bool row,
+                        gpu::Stream stream = nullptr) const {
+        if (recv_count == 0) return;
+        if (auto comm = group_[row ? 0 : 1]) {
+            check_rccl(ncclReduceScatter(send, recv, recv_count, ncclDouble, ncclSum, comm, stream));
+        } else if (send != recv) {
+            if (GPU_RUNTIME(MemcpyAsync)(recv, send, recv_count * sizeof(double),
+                                         gpu::device_to_device, stream) != gpu::success)
+                throw std::runtime_error("device reduce_scatter local copy failed");
+        }
+    }
+
+    void world_alltoallv(const double *send, const std::vector<size_t> &scounts,
+                         const std::vector<size_t> &sdispls, double *recv,
+                         const std::vector<size_t> &rcounts, const std::vector<size_t> &rdispls,
+                         int myrank, gpu::Stream stream = nullptr) {
+        const int nprocs = static_cast<int>(scounts.size());
+        if (scounts[myrank] > 0) {
+            if (GPU_RUNTIME(MemcpyAsync)(recv + rdispls[myrank], send + sdispls[myrank],
+                                         scounts[myrank] * sizeof(double),
+                                         gpu::device_to_device, stream) != gpu::success)
+                throw std::runtime_error("device world_alltoallv self copy failed");
+        }
+        if (nprocs <= 1) return;
+        ensure_world();
+        check_rccl(ncclGroupStart());
+        ncclResult_t op_status = ncclSuccess;
+        for (int p = 0; p < nprocs; ++p) {
+            if (p == myrank) continue;
+            if (rcounts[p] > 0) {
+                const auto r = ncclRecv(recv + rdispls[p], rcounts[p], ncclDouble, p, world_, stream);
+                if (op_status == ncclSuccess && r != ncclSuccess) op_status = r;
+            }
+            if (scounts[p] > 0) {
+                const auto s = ncclSend(send + sdispls[p], scounts[p], ncclDouble, p, world_, stream);
+                if (op_status == ncclSuccess && s != ncclSuccess) op_status = s;
+            }
+        }
+        const auto end_status = ncclGroupEnd();
+        check_rccl(op_status);
+        check_rccl(end_status);
     }
 
     void exchange_transpose(int rank, int peer, const double *send, double *recv, size_t words) {

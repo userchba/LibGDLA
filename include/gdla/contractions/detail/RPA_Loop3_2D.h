@@ -22,6 +22,7 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     bool superatom_explicit_ = false;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
     std::map<std::string, Pair2D::SuperAtomCache> superatom_caches_;
+    Pair2D::SparseUPlanHandle superatom_sparse_u_;
 #endif
 
     struct GPUSolver {
@@ -80,6 +81,7 @@ public:
         chi0_dispatch_ = {};
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         superatom_caches_.clear();
+        superatom_sparse_u_.reset();
 #endif
         Base::set_parallel(comm, positions, lattice, period);
         Pair2D::detail::check_basis(*grid_,ao_,aux_);
@@ -95,6 +97,7 @@ public:
         Base::set_Cs(input, threshold, suffix);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         superatom_caches_.erase(suffix);
+        if (suffix.empty()) superatom_sparse_u_.reset();
         if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
             superatom_caches_[suffix] = Pair2D::build_superatom_cache(
                 *grid_, ao_, aux_, positions_, inputs_.at("Cs_" + suffix), superatom_cluster_size_);
@@ -133,7 +136,60 @@ public:
         if (gpu_solver_) gpu_solver_->contractions.release_gpu_workspace();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         superatom_caches_.erase(suffix);
+        if (suffix.empty()) superatom_sparse_u_.reset();
 #endif
+    }
+    bool try_build_superatom_sparse_u(const Pair2D::SparseUInput &input, double *out_density = nullptr) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_sparse_u_.reset();
+        if (!grid_ || !gpu_requested_ || edge_ != 0 || superatom_cluster_size_ < 2) return false;
+        auto it = superatom_caches_.find("");
+        if (it == superatom_caches_.end() || !it->second) return false;
+        superatom_sparse_u_ = Pair2D::build_sparse_u_plan_device(
+            *grid_, it->second, input, Pair2D::SparseUMode::Chi0Shrink, out_density);
+        return bool(superatom_sparse_u_);
+#else
+        (void)input; (void)out_density;
+        return false;
+#endif
+    }
+    bool has_superatom_sparse_u() const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        return bool(superatom_sparse_u_);
+#else
+        return false;
+#endif
+    }
+    void release_superatom_sparse_u() {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_sparse_u_.reset();
+#endif
+    }
+    // Collective. Computes chi0 on GPU and directly shrinks factor * U * chi0 * U^T into the
+    // caller's local BLACS small-basis column-major tile without ever forming host chi0_large.
+    bool try_cal_chi0s_shrink_blacs(double factor, double *chi0_small_out, int lld_out) {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2 && superatom_sparse_u_) {
+            static const Tiles kEmptyTiles;
+            auto &cache = superatom_caches_[""];
+            const auto cit = inputs_.find("Cs_");
+            int present = (cache || cit != inputs_.end()) ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
+            if (!present) throw std::invalid_argument("Missing 2D contraction input Cs_");
+            const auto &c = (cit != inputs_.end()) ? cit->second : kEmptyTiles;
+            const auto &pos = field("Gs_pos_");
+            const auto &neg = field("Gs_neg_");
+            Pair2D::chi0_superatom_shrink_device(
+                *grid_, ao_, aux_, positions_, c, pos, neg, superatom_cluster_size_, cache,
+                superatom_sparse_u_, factor, chi0_small_out, lld_out);
+            chi0s.clear();
+            chi0_dispatch_ = {"superatom-gpu-direct-shrink", grid_->size() == 1 ? "none" : "device"};
+            return true;
+        }
+#else
+        (void)factor; (void)chi0_small_out; (void)lld_out;
+#endif
+        return false;
     }
     // Collective. A true result supplies each upper atom block exactly once,
     // on its producer rank. A false result leaves chi0s untouched.

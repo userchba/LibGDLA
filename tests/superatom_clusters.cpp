@@ -779,6 +779,338 @@ int main(int argc, char **argv) {
         require_true(MPI_COMM_WORLD, err < 1e-13, "shared_superatom_cache error exceeded 1e-13");
     }
 
+    // Case 7: Full-VRAM GPU-Direct Sparse-U chi0 shrink & Wc unfold (dense + FarW split, sym + non-sym)
+    if (use_gpu) {
+        int nprocs = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        int dims[2] = {0, 0};
+        MPI_Dims_create(nprocs, 2, dims);
+        const int nr = dims[0], nc = dims[1];
+        const int myrow = rank / nc, mycol = rank % nc;
+
+        const int n = 16;
+        Basis ao, aux;
+        std::map<int, Position> pos;
+        std::map<int, std::pair<int, int>> atom_large_range;
+        int n_large = 0;
+        for (int i = 0; i < n; ++i) {
+            ao[i] = 3 + (i % 3);
+            aux[i] = 6 + (i % 4);
+            pos[i] = {double(i % 4) * 2.3, double(i / 4) * 2.3, 0.0};
+            atom_large_range[i] = {n_large, static_cast<int>(aux[i])};
+            n_large += static_cast<int>(aux[i]);
+        }
+        const int n_small = n_large - 23; // non-multiple of mb=5
+        const int mb = 5, nb = 5;
+        auto numroc = [](int N, int B, int ip, int np) {
+            const int nbk = N / B;
+            int loc = (nbk / np) * B;
+            const int rem = nbk % np;
+            if (ip < rem) loc += B;
+            else if (ip == rem) loc += N % B;
+            return loc;
+        };
+        const int m_s_loc = numroc(n_small, mb, myrow, nr);
+        const int n_s_loc = numroc(n_small, nb, mycol, nc);
+        const int n_l_loc = numroc(n_large, nb, mycol, nc);
+        const auto g_row = [&](int lr) { return (lr / mb) * (nr * mb) + myrow * mb + (lr % mb); };
+        const auto g_col = [&](int lc) { return (lc / nb) * (nc * nb) + mycol * nb + (lc % nb); };
+
+        // Build global sparse U (n_small x n_large, ~22% block density) and its local BLACS CSC.
+        std::vector<double> U_glo(size_t(n_small) * n_large, 0.0);
+        for (int j = 0; j < n; ++j) {
+            const int j0 = atom_large_range[j].first, uj = atom_large_range[j].second;
+            for (int r = 0; r < n_small; ++r) {
+                const int r_grp = (r * n) / n_small;
+                if (dist2(pos[r_grp], pos[j]) <= 7.0 || r_grp == j) {
+                    for (int v = 0; v < uj; ++v) {
+                        U_glo[size_t(r) * n_large + j0 + v] =
+                            0.18 * std::sin(0.31 * (r + 1) + 0.17 * (j0 + v + 1));
+                    }
+                }
+            }
+        }
+        std::vector<std::size_t> u_col_ptr(n_l_loc + 1, 0);
+        std::vector<int> u_row_idx;
+        std::vector<double> u_vals;
+        for (int lc = 0; lc < n_l_loc; ++lc) {
+            const int gl = g_col(lc);
+            for (int lr = 0; lr < m_s_loc; ++lr) {
+                const int gs = g_row(lr);
+                const double val = U_glo[size_t(gs) * n_large + gl];
+                if (val != 0.0) {
+                    u_row_idx.push_back(lr);
+                    u_vals.push_back(val);
+                }
+            }
+            u_col_ptr[lc + 1] = u_vals.size();
+        }
+        gdla::contractions::detail::Pair2D::SparseUInput u_in;
+        u_in.n_small = n_small; u_in.n_large = n_large;
+        u_in.mb = mb; u_in.nb = nb;
+        u_in.m_loc = m_s_loc; u_in.n_loc = n_l_loc;
+        u_in.nprows = nr; u_in.npcols = nc;
+        u_in.myprow = myrow; u_in.mypcol = mycol;
+        u_in.atom_large_range = atom_large_range;
+        u_in.col_ptr = u_col_ptr.data();
+        u_in.row_idx = u_row_idx.data();
+        u_in.values = u_vals.data();
+
+        const std::array<Position, 3> lattice = {Position{9.2, 0, 0}, Position{0, 9.2, 0}, Position{0, 0, 9.2}};
+        const Cell period{1, 1, 1};
+        Native C_loc, Gp_sym, Gn_sym, Gp_asym, Gn_asym;
+        for (int a = rank; a < n; a += nprocs) {
+            for (int b = 0; b < n; ++b) {
+                if (a == b || dist2(pos[a], pos[b]) <= 6.0) {
+                    Tensor<double> tc({aux[a], ao[a], ao[b]});
+                    for (size_t k = 0; k < tc.shape.get_shape_all(); ++k)
+                        tc.ptr()[k] = 0.14 * std::sin(0.2 + 0.17 * (a * 19 + b * 23 + k + 1));
+                    C_loc[a][{b, {0, 0, 0}}] = std::move(tc);
+                }
+                Tensor<double> tps({ao[a], ao[b]}), tns({ao[a], ao[b]});
+                Tensor<double> tpa({ao[a], ao[b]}), tna({ao[a], ao[b]});
+                const int lo = std::min(a, b), hi = std::max(a, b);
+                for (size_t r = 0; r < ao[a]; ++r) {
+                    for (size_t c = 0; c < ao[b]; ++c) {
+                        const size_t rc = (a < b || (a == b && r <= c)) ? r : c;
+                        const size_t cc = (a < b || (a == b && r <= c)) ? c : r;
+                        tps.ptr()[r * ao[b] + c] = 0.19 * std::cos(0.3 + 0.11 * (lo * 29 + hi * 13 + rc * 7 + cc + 1));
+                        tns.ptr()[r * ao[b] + c] = 0.17 * std::sin(0.7 + 0.09 * (lo * 23 + hi * 19 + rc * 5 + cc + 1));
+                        tpa.ptr()[r * ao[b] + c] = 0.19 * std::sin(0.1 + 0.13 * (a * 17 + b * 31 + r * 5 + c + 1));
+                        tna.ptr()[r * ao[b] + c] = 0.17 * std::cos(0.4 + 0.11 * (a * 29 + b * 11 + r * 7 + c + 1));
+                    }
+                }
+                Gp_sym[a][{b, {0, 0, 0}}] = std::move(tps);
+                Gn_sym[a][{b, {0, 0, 0}}] = std::move(tns);
+                Gp_asym[a][{b, {0, 0, 0}}] = std::move(tpa);
+                Gn_asym[a][{b, {0, 0, 0}}] = std::move(tna);
+            }
+        }
+
+        // 7a: chi0 GPU-direct shrink (both upper_only=true symmetric AND upper_only=false asymmetric)
+        setenv("GDLA_SPARSE_U_FORCE", "1", 1);
+        Polarizability rpa;
+        rpa.use_atom_pairs(ao, aux);
+        rpa.use_gpu(true);
+        rpa.use_superatom_clusters(4);
+        rpa.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        rpa.set_Cs(C_loc, 0.0);
+        double u_dens = 1.0;
+        require_true(MPI_COMM_WORLD, rpa.try_build_superatom_sparse_u(u_in, &u_dens),
+                     "rpa.try_build_superatom_sparse_u failed");
+        for (int sym_mode = 0; sym_mode < 2; ++sym_mode) {
+            rpa.set_Gs_pos(sym_mode ? Gp_sym : Gp_asym, 0.0);
+            rpa.set_Gs_neg(sym_mode ? Gn_sym : Gn_asym, 0.0);
+            rpa.cal_chi0s();
+            // Gather full reference chi0_large on all ranks
+            std::vector<double> chi0_glo(size_t(n_large) * n_large, 0.0);
+            for (const auto &row : rpa.chi0s) {
+                const int a = row.first;
+                const int r0 = atom_large_range[a].first;
+                const int ua = atom_large_range[a].second;
+                for (const auto &col : row.second) {
+                    const int b = col.first.first;
+                    const int c0 = atom_large_range[b].first;
+                    const int ub = atom_large_range[b].second;
+                    const auto &t = col.second;
+                    for (int i = 0; i < ua; ++i)
+                        for (int j = 0; j < ub; ++j)
+                            chi0_glo[size_t(r0 + i) * n_large + c0 + j] = t.ptr()[i * ub + j];
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, chi0_glo.data(), static_cast<int>(chi0_glo.size()),
+                          MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            const double factor = sym_mode ? 2.0 : 1.5;
+            // Compute reference factor * U * chi0 * U^T on local BLACS tile
+            std::vector<double> tmp_ref(size_t(n_small) * n_large, 0.0);
+            for (int i = 0; i < n_small; ++i)
+                for (int k = 0; k < n_large; ++k) {
+                    const double uik = U_glo[size_t(i) * n_large + k];
+                    if (uik == 0.0) continue;
+                    for (int j = 0; j < n_large; ++j)
+                        tmp_ref[size_t(i) * n_large + j] += uik * chi0_glo[size_t(k) * n_large + j];
+                }
+            const int lld_pad = m_s_loc + 3; // test strided lld_out > m_s_loc
+            std::vector<double> got_small(size_t(lld_pad) * std::max(1, n_s_loc), -77.0);
+            require_true(MPI_COMM_WORLD, rpa.try_cal_chi0s_shrink_blacs(factor, got_small.data(), lld_pad),
+                         "rpa.try_cal_chi0s_shrink_blacs returned false");
+            double loc_err = 0.0, loc_scale = 1.0;
+            for (int lc = 0; lc < n_s_loc; ++lc) {
+                const int gc = g_col(lc);
+                for (int lr = 0; lr < m_s_loc; ++lr) {
+                    const int gr = g_row(lr);
+                    double ref_v = 0.0;
+                    for (int k = 0; k < n_large; ++k)
+                        ref_v += tmp_ref[size_t(gr) * n_large + k] * U_glo[size_t(gc) * n_large + k];
+                    ref_v *= factor;
+                    loc_scale = std::max(loc_scale, std::abs(ref_v));
+                    loc_err = std::max(loc_err, std::abs(ref_v - got_small[size_t(lc) * lld_pad + lr]));
+                }
+            }
+            double glo_err = 0.0, glo_scale = 1.0;
+            MPI_Allreduce(&loc_err, &glo_err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_scale, &glo_scale, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            const double rel = glo_err / glo_scale;
+            if (rank == 0)
+                std::printf("PASS case=sparse_u_chi0_shrink_sym%d_n16_c4 dens=%.2f%% rel_err=%.2e\n",
+                            sym_mode, 100.0 * u_dens, rel);
+            require_true(MPI_COMM_WORLD, rel < 1e-12, "sparse_u chi0 shrink error exceeded 1e-12");
+        }
+
+        // 7b: Wc GPU-direct unfold (dense + FarW tau=0/tau=1 split, symmetric & non-symmetric)
+        GW gw_ref, gw_su;
+        gw_ref.use_atom_pairs(ao, aux); gw_ref.use_gpu(true); gw_ref.use_superatom_clusters(4);
+        gw_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        gw_ref.set_Cs(C_loc, 0.0);
+        gw_ref.set_Gs_pair(Gp_asym, Gn_asym, 0.0, {"p", "n"});
+
+        gw_su.use_atom_pairs(ao, aux); gw_su.use_gpu(true); gw_su.use_superatom_clusters(4);
+        gw_su.set_parallel(MPI_COMM_WORLD, pos, lattice, period);
+        gw_su.adopt_superatom_cache(rpa.take_superatom_cache());
+        gw_su.set_Gs_pair(Gp_asym, Gn_asym, 0.0, {"p", "n"});
+        require_true(MPI_COMM_WORLD, gw_su.try_build_superatom_sparse_u(u_in),
+                     "gw_su.try_build_superatom_sparse_u failed");
+
+        auto make_w_from_small = [&](int tag, bool sym, std::vector<double> &w_small_loc,
+                                     int lld_w, Native &w_large_nat, std::vector<double> &w_large_glo) {
+            std::vector<double> ws_glo(size_t(n_small) * n_small, 0.0);
+            for (int i = 0; i < n_small; ++i)
+                for (int j = 0; j < n_small; ++j) {
+                    const int a = sym ? std::min(i, j) : i;
+                    const int b = sym ? std::max(i, j) : j;
+                    ws_glo[size_t(i) * n_small + j] =
+                        0.15 * std::cos(0.23 * tag + 0.11 * (a + 1) + 0.19 * (b + 1));
+                }
+            w_small_loc.assign(size_t(lld_w) * std::max(1, n_s_loc), -99.0);
+            for (int lc = 0; lc < n_s_loc; ++lc)
+                for (int lr = 0; lr < m_s_loc; ++lr)
+                    w_small_loc[size_t(lc) * lld_w + lr] = ws_glo[size_t(g_row(lr)) * n_small + g_col(lc)];
+            // W_large = U^T * W_small * U
+            std::vector<double> tmp(size_t(n_small) * n_large, 0.0);
+            for (int i = 0; i < n_small; ++i)
+                for (int k = 0; k < n_small; ++k) {
+                    const double wik = ws_glo[size_t(i) * n_small + k];
+                    for (int j = 0; j < n_large; ++j)
+                        tmp[size_t(i) * n_large + j] += wik * U_glo[size_t(k) * n_large + j];
+                }
+            w_large_glo.assign(size_t(n_large) * n_large, 0.0);
+            for (int a = 0; a < n_large; ++a)
+                for (int k = 0; k < n_small; ++k) {
+                    const double uka = U_glo[size_t(k) * n_large + a];
+                    if (uka == 0.0) continue;
+                    for (int b = 0; b < n_large; ++b)
+                        w_large_glo[size_t(a) * n_large + b] += uka * tmp[size_t(k) * n_large + b];
+                }
+            w_large_nat.clear();
+            if (rank == 0) {
+                for (int a = 0; a < n; ++a) {
+                    const int r0 = atom_large_range[a].first, ua = atom_large_range[a].second;
+                    for (int b = 0; b < n; ++b) {
+                        const int c0 = atom_large_range[b].first, ub = atom_large_range[b].second;
+                        Tensor<double> tw({size_t(ua), size_t(ub)});
+                        for (int i = 0; i < ua; ++i)
+                            for (int j = 0; j < ub; ++j)
+                                tw.ptr()[i * ub + j] = w_large_glo[size_t(r0 + i) * n_large + c0 + j];
+                        w_large_nat[a][{b, {0, 0, 0}}] = std::move(tw);
+                    }
+                }
+            }
+        };
+
+        // 7b-1: Non-FarW dense W_dev target, both non-symmetric and symmetric W_small
+        unsetenv("GDLA_SIGMA_FAR_RANK");
+        const int lld_w = m_s_loc + 2;
+        for (int sym = 0; sym < 2; ++sym) {
+            std::vector<double> ws_loc, wl_glo;
+            Native wl_nat;
+            make_w_from_small(1 + sym, sym != 0, ws_loc, lld_w, wl_nat, wl_glo);
+            gw_ref.set_Ws(wl_nat, 0.0);
+            std::array<Native, 2> ref_out, su_out;
+            require_true(MPI_COMM_WORLD, gw_ref.try_cal_Sigmas_pair("", "", {"p", "n"}, ref_out),
+                         "sparse_u gw_ref dense pair failed");
+            require_true(MPI_COMM_WORLD,
+                         gw_su.try_cal_Sigmas_pair_from_small_w(ws_loc.data(), lld_w, false, sym != 0,
+                                                                {"p", "n"}, su_out),
+                         "sparse_u gw_su dense pair failed");
+            const double err = std::max(max_diff_native(MPI_COMM_WORLD, ref_out[0], su_out[0]),
+                                        max_diff_native(MPI_COMM_WORLD, ref_out[1], su_out[1]));
+            if (rank == 0)
+                std::printf("PASS case=sparse_u_wc_dense_sym%d_n16_c4 max_err=%.2e\n", sym, err);
+            require_true(MPI_COMM_WORLD, err < 1e-12, "sparse_u wc dense error exceeded 1e-12");
+        }
+
+        // 7b-2: FarW active (rank=3): tau=0 builds FarW directly from GPU W_dev, tau=1 uses split w_far + NearWStore
+        setenv("GDLA_SIGMA_FAR_RANK", "3", 1);
+        {
+            std::vector<double> ws0, wl0_glo, ws1, wl1_glo;
+            Native wl0_nat, wl1_nat;
+            make_w_from_small(10, true, ws0, lld_w, wl0_nat, wl0_glo);
+            make_w_from_small(11, true, ws1, lld_w, wl1_nat, wl1_glo);
+
+            // tau=0
+            gw_ref.set_Ws(wl0_nat, 0.0);
+            std::array<Native, 2> ref0, su0;
+            require_true(MPI_COMM_WORLD, gw_ref.try_cal_Sigmas_pair("", "", {"p", "n"}, ref0),
+                         "sparse_u gw_ref far tau0 failed");
+            require_true(MPI_COMM_WORLD,
+                         gw_su.try_cal_Sigmas_pair_from_small_w(ws0.data(), lld_w, false, true,
+                                                                {"p", "n"}, su0),
+                         "sparse_u gw_su far tau0 failed");
+            const double err0 = std::max(max_diff_native(MPI_COMM_WORLD, ref0[0], su0[0]),
+                                         max_diff_native(MPI_COMM_WORLD, ref0[1], su0[1]));
+            if (rank == 0) std::printf("PASS case=sparse_u_wc_far_tau0_n16_c4 max_err=%.2e\n", err0);
+            require_true(MPI_COMM_WORLD, err0 < 1e-11, "sparse_u wc far tau0 error exceeded 1e-11");
+
+            // tau=1: query FarW from gw_su, build w_far_loc = Q^T W_large Q, feed ONLY w_far + ws1!
+            int q_rank = 0;
+            std::vector<std::pair<int, int>> q_near;
+            std::map<int, std::vector<double>> q_basis;
+            require_true(MPI_COMM_WORLD, gw_su.superatom_far_w_query(q_rank, q_near, q_basis) && q_rank == 3,
+                         "sparse_u superatom_far_w_query failed");
+            const auto axes = gw_su.superatom_w_axes();
+            Native w_far_loc;
+            for (int a = 0; a < n; ++a) {
+                const int r0 = atom_large_range[a].first, ua = atom_large_range[a].second;
+                const int ka = std::min(ua, q_rank);
+                const auto &qa = q_basis.at(a);
+                for (int b = 0; b < n; ++b) {
+                    if (axes.at(a)[0] + axes.at(b)[1] != rank) continue;
+                    const int c0 = atom_large_range[b].first, ub = atom_large_range[b].second;
+                    const int kb = std::min(ub, q_rank);
+                    const auto &qb = q_basis.at(b);
+                    std::vector<double> tmp(size_t(ka) * ub, 0.0);
+                    for (int i = 0; i < ka; ++i)
+                        for (int u = 0; u < ua; ++u)
+                            for (int v = 0; v < ub; ++v)
+                                tmp[size_t(i) * ub + v] += qa[size_t(u) * ka + i] *
+                                                           wl1_glo[size_t(r0 + u) * n_large + c0 + v];
+                    Tensor<double> tf({size_t(ka), size_t(kb)});
+                    std::fill_n(tf.ptr(), size_t(ka) * kb, 0.0);
+                    for (int i = 0; i < ka; ++i)
+                        for (int v = 0; v < ub; ++v)
+                            for (int j = 0; j < kb; ++j)
+                                tf.ptr()[size_t(i) * kb + j] += tmp[size_t(i) * ub + v] * qb[size_t(v) * kb + j];
+                    w_far_loc[a][{b, {0, 0, 0}}] = std::move(tf);
+                }
+            }
+            gw_ref.set_Ws(wl1_nat, 0.0);
+            gw_su.set_local_superatom_Ws_far_only(w_far_loc, q_rank, 0.0);
+            std::array<Native, 2> ref1, su1;
+            require_true(MPI_COMM_WORLD, gw_ref.try_cal_Sigmas_pair("", "", {"p", "n"}, ref1),
+                         "sparse_u gw_ref far tau1 failed");
+            require_true(MPI_COMM_WORLD,
+                         gw_su.try_cal_Sigmas_pair_from_small_w(ws1.data(), lld_w, false, true,
+                                                                {"p", "n"}, su1),
+                         "sparse_u gw_su far tau1 failed");
+            const double err1 = std::max(max_diff_native(MPI_COMM_WORLD, ref1[0], su1[0]),
+                                         max_diff_native(MPI_COMM_WORLD, ref1[1], su1[1]));
+            if (rank == 0) std::printf("PASS case=sparse_u_wc_far_tau1_n16_c4 max_err=%.2e\n", err1);
+            require_true(MPI_COMM_WORLD, err1 < 1e-11, "sparse_u wc far tau1 error exceeded 1e-11");
+        }
+        unsetenv("GDLA_SIGMA_FAR_RANK");
+        unsetenv("GDLA_SPARSE_U_FORCE");
+    }
+
     MPI_Barrier(MPI_COMM_WORLD);
     if (rank == 0) std::printf("ALL SUPERATOM TESTS PASSED (gpu=%d)\n", int(use_gpu));
     MPI_Finalize();

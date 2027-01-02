@@ -13,6 +13,7 @@
 #define GPU_BLAS(name) hipblas##name
 namespace gpu {
 using Status = hipError_t;
+using Stream = hipStream_t;
 using BlasStatus = hipblasStatus_t;
 using BlasHandle = hipblasHandle_t;
 constexpr auto success = hipSuccess;
@@ -30,6 +31,7 @@ constexpr auto transpose = HIPBLAS_OP_T;
 #define GPU_BLAS(name) cublas##name
 namespace gpu {
 using Status = cudaError_t;
+using Stream = cudaStream_t;
 using BlasStatus = cublasStatus_t;
 using BlasHandle = cublasHandle_t;
 constexpr auto success = cudaSuccess;

@@ -2394,5 +2394,6 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 
 
 #include "detail/superatom_gpu.inc"
+#include "detail/sparse_u_gpu.inc"
 
 } // namespace gdla::contractions::detail::Pair2D

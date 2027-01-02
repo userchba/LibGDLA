@@ -5,6 +5,7 @@
 #include <ddla/ddla.h>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -95,4 +96,48 @@ void contract_superatom_pair_split_device(const Grid &grid, const Sizes &ao, con
                                           const Map &g0, const Map &g1,
                                           std::array<Map, 2> &sigma, int target_cluster_size,
                                           SuperAtomCache &cache);
+
+enum class SparseUMode { Chi0Shrink = 0, WcUnfold = 1 };
+
+// Local BLACS CSC descriptor of a sparse real projection matrix U (n_small x n_large)
+// distributed on the same row-major 2D process grid as Pair2D_Grid.
+struct SparseUInput {
+    int n_small = 0;
+    int n_large = 0;
+    int mb = 0;
+    int nb = 0;
+    int m_loc = 0;
+    int n_loc = 0;
+    int nprows = 0;
+    int npcols = 0;
+    int myprow = 0;
+    int mypcol = 0;
+    std::map<int, std::pair<int, int>> atom_large_range;
+    const std::size_t *col_ptr = nullptr;
+    const int *row_idx = nullptr;
+    const double *values = nullptr;
+};
+
+struct SparseUPlanImpl;
+using SparseUPlanHandle = std::shared_ptr<SparseUPlanImpl>;
+
+SparseUPlanHandle build_sparse_u_plan_device(const Grid &grid, const SuperAtomCache &cache,
+                                             const SparseUInput &input, SparseUMode mode,
+                                             double *out_density = nullptr);
+
+void chi0_superatom_shrink_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                  const std::map<int, std::array<double, 3>> &positions,
+                                  const Map &c, const Map &positive, const Map &negative,
+                                  int target_cluster_size, SuperAtomCache &cache,
+                                  const SparseUPlanHandle &plan, double factor,
+                                  double *chi0_small_out, int lld_out);
+
+void contract_superatom_pair_from_small_w_device(
+    const Grid &grid, const Sizes &ao, const Sizes &aux,
+    const std::map<int, std::array<double, 3>> &positions,
+    const Map &c, const SparseUPlanHandle &plan,
+    const double *w_small_ptr, int lld_s, bool w_small_on_device, bool symmetric_w,
+    const Map *w_far_map, const Map &g0, const Map &g1,
+    std::array<Map, 2> &sigma, int target_cluster_size, SuperAtomCache &cache,
+    const std::function<void()> &on_w_small_consumed = {});
 } // namespace gdla::contractions::detail::Pair2D

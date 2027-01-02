@@ -200,7 +200,8 @@ inline SuperAtomPartition build_superatom_partition(const Pair2D_Grid &grid,
                                                     const std::map<int, Position> &positions,
                                                     const Pair2D_Grid::Map &c_tiles,
                                                     int target_size) {
-    const auto &atoms = grid.atoms();
+    std::vector<int> atoms = grid.atoms();
+    std::sort(atoms.begin(), atoms.end());
     const int n = static_cast<int>(atoms.size());
     SuperAtomPartition part;
     part.target_size = target_size;
