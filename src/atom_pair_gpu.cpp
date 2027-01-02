@@ -21,6 +21,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <limits>
 #include <exception>
 #include <memory>

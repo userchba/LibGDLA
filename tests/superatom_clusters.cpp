@@ -360,15 +360,56 @@ void run_far_w_case(MPI_Comm comm, const std::string &name, int n, const Basis &
     };
     const auto ref0 = sigma(0, nullptr), ref1 = sigma(1, nullptr), ref2 = sigma(2, nullptr);
     const double exact = error(ref0, sigma(0, "2")), reused = error(ref1, sigma(1, "2"));
+    int q_rank = 0;
+    std::vector<std::pair<int, int>> q_near;
+    std::map<int, std::vector<double>> q_basis;
+    require_true(comm, gw.superatom_far_w_query(q_rank, q_near, q_basis) && q_rank == 2,
+                 name + " superatom_far_w_query failed");
+    std::set<std::pair<int, int>> near_set(q_near.begin(), q_near.end());
+    const auto axes = gw.superatom_w_axes();
+    Native w_near_loc, w_far_loc;
+    for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) {
+        const size_t ua = aux.at(a), ub = aux.at(b);
+        std::vector<double> blk(ua * ub, 0.0);
+        if (rank == 0) std::copy_n(W[1].at(a).at({b, zero}).ptr(), ua * ub, blk.data());
+        MPI_Bcast(blk.data(), static_cast<int>(ua * ub), MPI_DOUBLE, 0, comm);
+        if (axes.at(a)[0] + axes.at(b)[1] != rank) continue;
+        if (near_set.count({a, b})) {
+            Tensor<double> tn({ua, ub});
+            std::copy_n(blk.data(), ua * ub, tn.ptr());
+            w_near_loc[a][{b, zero}] = std::move(tn);
+        }
+        const size_t ka = std::min<size_t>(ua, static_cast<size_t>(q_rank));
+        const size_t kb = std::min<size_t>(ub, static_cast<size_t>(q_rank));
+        const auto &qa = q_basis.at(a), &qb = q_basis.at(b);
+        std::vector<double> tmp(ka * ub, 0.0);
+        for (size_t i = 0; i < ka; ++i)
+            for (size_t u = 0; u < ua; ++u)
+                for (size_t v = 0; v < ub; ++v)
+                    tmp[i * ub + v] += qa[u * ka + i] * blk[u * ub + v];
+        Tensor<double> tf({ka, kb});
+        std::fill_n(tf.ptr(), ka * kb, 0.0);
+        for (size_t i = 0; i < ka; ++i)
+            for (size_t v = 0; v < ub; ++v)
+                for (size_t j = 0; j < kb; ++j)
+                    tf.ptr()[i * kb + j] += tmp[i * ub + v] * qb[v * kb + j];
+        w_far_loc[a][{b, zero}] = std::move(tf);
+    }
+    gw.set_local_superatom_Ws_split(w_near_loc, w_far_loc, q_rank, 0.0);
+    std::array<Native, 2> split_pair;
+    require_true(comm, gw.try_cal_Sigmas_pair("", "", {"pos", "neg"}, split_pair), name + " split pair declined");
+    const double split_err = std::max(max_diff_native(comm, ref1[0], split_pair[0]),
+                                      max_diff_native(comm, ref1[1], split_pair[1]));
     const double cut = error(ref0, sigma(0, "1")), full = error(ref2, sigma(2, "999"));
     unsetenv("GDLA_SIGMA_FAR_RANK");
     require_true(comm, exact < 1e-10, name + " far rank 2 err=" + sci(exact));
     require_true(comm, reused < 1e-10, name + " far rank 2, second W err=" + sci(reused));
+    require_true(comm, split_err < 1e-10, name + " split W err=" + sci(split_err));
     require_true(comm, cut > 1e-6, name + " far rank 1 should not be exact, err=" + sci(cut));
     require_true(comm, full < 1e-10, name + " full far rank err=" + sci(full));
     if (rank == 0)
-        std::printf("PASS case=%s far pairs=%d/%d err=%.1e %.1e %.1e, rank 1 err=%.1e\n", name.c_str(), n_far, n * n,
-                    exact, reused, full, cut);
+        std::printf("PASS case=%s far pairs=%d/%d err=%.1e %.1e %.1e split=%.1e, rank 1 err=%.1e\n", name.c_str(),
+                    n_far, n * n, exact, reused, full, split_err, cut);
 }
 
 void test_api_and_env(MPI_Comm comm, bool use_gpu) {

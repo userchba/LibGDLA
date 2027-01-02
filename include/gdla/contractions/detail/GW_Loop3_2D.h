@@ -240,10 +240,67 @@ public:
         }
         periodic_detail::require(grid_->comm(), valid, "Invalid local superatom W block");
         inputs_["Ws_"] = std::move(tiles);
+        inputs_.erase("Ws_far_");
+    }
+
+    // Collective after first superatom CWCG call: query cached FarW rank, near atom-pair mask,
+    // and per-atom Q_I (aux[I] x min(aux[I], far_rank), row-major) for direct split-W projection.
+    bool superatom_far_w_query(int &far_rank,
+                               std::vector<std::pair<int, int>> &near_pairs,
+                               std::map<int, std::vector<double>> &atom_Q) const {
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!grid_ || !block_gpu_ || selected_ || superatom_cluster_size_ < 2) return false;
+        auto it = superatom_caches_.find("");
+        if (it == superatom_caches_.end()) return false;
+        return Pair2D::superatom_far_w_query(*grid_, it->second, far_rank, near_pairs, atom_Q);
+#else
+        (void)far_rank; (void)near_pairs; (void)atom_Q;
+        return false;
+#endif
+    }
+
+    // Direct split-W setter for Gamma GPU superatom GW: near_in holds ONLY near atom pairs
+    // (aux[a] x aux[b]), w_far_in holds pre-projected w_far = Q^T W Q (k[a] x k[b]).
+    void set_local_superatom_Ws_split(const Native &near_in, const Native &w_far_in,
+                                      int far_rank, double threshold) {
+        if (!grid_ || !gpu_requested_ || selected_ || superatom_cluster_size_ < 2 || far_rank <= 0)
+            throw std::logic_error("Local split W requires Gamma GPU superatom GW with active FarW");
+        Tiles near_tiles, far_tiles;
+        bool valid = true;
+        for (const auto &[a, row] : near_in) for (const auto &[key, t] : row) {
+            if (t.empty()) continue;
+            const int b = key.first;
+            if (key.second != Cell{} || !aux_.count(a) || !aux_.count(b) ||
+                t.shape.size() != 2 || t.shape[0] != aux_.at(a) || t.shape[1] != aux_.at(b) ||
+                !t.data || t.shape.get_shape_all() != t.data->size()) {
+                valid = false;
+                continue;
+            }
+            if (t.norm(std::numeric_limits<double>::max()) > threshold)
+                near_tiles.emplace(std::make_pair(a, b), t);
+        }
+        for (const auto &[a, row] : w_far_in) for (const auto &[key, t] : row) {
+            if (t.empty()) continue;
+            const int b = key.first;
+            const size_t ka = aux_.count(a) ? std::min<size_t>(aux_.at(a), static_cast<size_t>(far_rank)) : 0;
+            const size_t kb = aux_.count(b) ? std::min<size_t>(aux_.at(b), static_cast<size_t>(far_rank)) : 0;
+            if (key.second != Cell{} || !ka || !kb ||
+                t.shape.size() != 2 || t.shape[0] != ka || t.shape[1] != kb ||
+                !t.data || t.shape.get_shape_all() != t.data->size()) {
+                valid = false;
+                continue;
+            }
+            if (t.norm(std::numeric_limits<double>::max()) > threshold)
+                far_tiles.emplace(std::make_pair(a, b), t);
+        }
+        periodic_detail::require(grid_->comm(), valid, "Invalid local split superatom W block");
+        inputs_["Ws_"] = std::move(near_tiles);
+        inputs_["Ws_far_"] = std::move(far_tiles);
     }
 
     void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
+        inputs_.erase("Ws_far_" + suffix);
         if (!uses_dense_blocks()) return GW_AtomPair::set_Ws(in, threshold, suffix);
         set_field("Ws_", 'W', suffix, in, threshold);
     }
@@ -269,6 +326,7 @@ public:
     }
     void free_Ws(const std::string &suffix = "") {
         if (periodic_) return periodic_->free_Ws(suffix);
+        inputs_.erase("Ws_far_" + suffix);
         if (!uses_dense_blocks()) return GW_AtomPair::free_Ws(suffix);
         inputs_.erase("Ws_" + suffix);
     }
@@ -307,8 +365,14 @@ public:
         std::array<Tiles,2> tiles;
         bool ran;
         if (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) {
-            Pair2D::contract_superatom_pair_device(*grid_, ao_, aux_, positions_, c, w, g0, g1, tiles,
-                                                   superatom_cluster_size_, superatom_caches_[c_name]);
+            auto fit = inputs_.find("Ws_far_" + w_name);
+            if (fit != inputs_.end()) {
+                Pair2D::contract_superatom_pair_split_device(*grid_, ao_, aux_, positions_, c, w, fit->second, g0, g1,
+                                                             tiles, superatom_cluster_size_, superatom_caches_[c_name]);
+            } else {
+                Pair2D::contract_superatom_pair_device(*grid_, ao_, aux_, positions_, c, w, g0, g1, tiles,
+                                                       superatom_cluster_size_, superatom_caches_[c_name]);
+            }
             ran = true;
         } else if (mpi_dense_pair_ == PairMode::Automatic) {
             auto *cache = mpi_dense_cache_enabled_ ? &mpi_dense_coefficients_ : nullptr;

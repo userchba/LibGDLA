@@ -826,6 +826,42 @@ struct TileDesc {
     int d2;
 };
 
+struct NearWBlockDesc {
+    size_t near_off;
+    size_t mat_row;
+    size_t mat_col;
+    int u;
+    int v;
+};
+
+__global__ void sa_extract_near_w_strip(const double *strip, size_t strip_ld, double *near_data,
+                                        const NearWBlockDesc *descs, size_t n_descs) {
+    for (size_t idx = blockIdx.y; idx < n_descs; idx += gridDim.y) {
+        const NearWBlockDesc d = descs[idx];
+        const size_t words = size_t(d.u) * d.v;
+        for (size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x; t < words;
+             t += size_t(gridDim.x) * blockDim.x) {
+            const size_t r = t / d.v;
+            const size_t c = t % d.v;
+            near_data[d.near_off + t] = strip[(d.mat_row + r) * strip_ld + d.mat_col + c];
+        }
+    }
+}
+
+__global__ void sa_pack_near_w_panel(const double *near_data, double *panel, size_t panel_ld,
+                                     const NearWBlockDesc *descs, size_t n_descs) {
+    for (size_t idx = blockIdx.y; idx < n_descs; idx += gridDim.y) {
+        const NearWBlockDesc d = descs[idx];
+        const size_t words = size_t(d.u) * d.v;
+        for (size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x; t < words;
+             t += size_t(gridDim.x) * blockDim.x) {
+            const size_t r = t / d.v;
+            const size_t c = t % d.v;
+            panel[(d.mat_row + r) * panel_ld + d.mat_col + c] = near_data[d.near_off + t];
+        }
+    }
+}
+
 // X(F_R, A_C) -> x_tiles[t] of shape (u_r, p_r, s_c)
 __global__ void sa_pack_x_tiles(const double *X, size_t A_C, const TileDesc *descs,
                                 size_t ntiles, double *out) {
@@ -961,7 +997,7 @@ struct BatchedGemmOp {
 };
 
 class BatchedGemmQueue {
-    using Key = std::array<int, 9>; // ta, tb, m, n, k, lda, ldb, ldc, beta_one
+    using Key = std::array<int, 10>; // ta, tb, m, n, k, lda, ldb, ldc, beta_one, neg_alpha
     std::map<Key, std::vector<BatchedGemmOp>> groups_;
     Buffer<const double *> ptr_buf_;
     std::vector<const double *> host_ptrs_;
@@ -969,12 +1005,12 @@ class BatchedGemmQueue {
   public:
     void push(bool ta, bool tb, size_t m, size_t n, size_t k,
               const double *A, size_t lda, const double *B, size_t ldb,
-              double *C, size_t ldc, bool beta_one) {
+              double *C, size_t ldc, bool beta_one, bool neg_alpha = false) {
         if (m == 0 || n == 0 || k == 0) return;
         const Key key{int(ta), int(tb),
                       safe_int(m, "bg m"), safe_int(n, "bg n"), safe_int(k, "bg k"),
                       safe_int(lda, "bg lda"), safe_int(ldb, "bg ldb"), safe_int(ldc, "bg ldc"),
-                      int(beta_one)};
+                      int(beta_one), int(neg_alpha)};
         groups_[key].push_back({A, B, C});
     }
 
@@ -1019,9 +1055,9 @@ class BatchedGemmQueue {
             const bool ta = s[0] != 0, tb = s[1] != 0;
             const int m = s[2], n = s[3], k = s[4];
             const int lda = s[5], ldb = s[6], ldc = s[7];
-            const double one = 1.0, beta = s[8] ? 1.0 : 0.0;
+            const double alpha = s[9] ? -1.0 : 1.0, beta = s[8] ? 1.0 : 0.0;
             if (ops.size() == 1) {
-                rm_gemm(handle, ta, tb, m, n, k, one, ops[0].A, lda, ops[0].B, ldb, beta, ops[0].C, ldc);
+                rm_gemm(handle, ta, tb, m, n, k, alpha, ops[0].A, lda, ops[0].B, ldb, beta, ops[0].C, ldc);
             } else {
                 const size_t cnt = ops.size();
                 const double **ap = dev_base + wave_offsets[wi];
@@ -1030,7 +1066,7 @@ class BatchedGemmQueue {
                 blas(GPU_BLAS(DgemmBatched)(handle,
                                             tb ? gpu::transpose : gpu::no_transpose,
                                             ta ? gpu::transpose : gpu::no_transpose,
-                                            n, m, k, &one, bp, ldb, ap, lda, &beta, cp, ldc,
+                                            n, m, k, &alpha, bp, ldb, ap, lda, &beta, cp, ldc,
                                             safe_int(cnt, "bg count")));
             }
         }
@@ -1501,25 +1537,117 @@ struct SuperAtomCoefficients {
         MPI_Allreduce(MPI_IN_PLACE, &stream, 1, MPI_INT, MPI_MAX, grid.comm());
         c_on_device = !stream;
 
+        const int nprocs = grid.size();
+        const int myrank = grid.rank();
         for (const bool fwd : {true, false}) {
             CStore &store = fwd ? c_fwd : c_rev;
             const size_t words = fwd ? fwd_words : rev_words;
-            const Map local = superatom_gpu::exchange_map_by_owner(
-                grid, c, [&](int f, int a) { return fwd ? atom_owner(f, a) : atom_owner(a, f); });
             if (c_on_device) store.device.reserve(words);
             else store.host.assign(words, 0.0);
-            for (const auto &kv : local) {
-                const auto &t = kv.second;
-                if (t.empty()) continue;
-                const size_t at = c_offset(fwd, kv.first.first, kv.first.second);
-                const size_t n = t.shape.get_shape_all();
+
+            auto place_tile = [&](int f, int a, const double *ptr, size_t n) {
+                if (n == 0) return;
+                const size_t at = c_offset(fwd, f, a);
                 if (at == SIZE_MAX) throw std::logic_error("Super-atom C block is not in the pair list");
                 if (c_on_device)
-                    check(GPU_RUNTIME(Memcpy)(store.device.ptr() + at, t.ptr(), n * sizeof(double),
+                    check(GPU_RUNTIME(Memcpy)(store.device.ptr() + at, ptr, n * sizeof(double),
                                               gpu::host_to_device));
-                else std::copy_n(t.ptr(), n, store.host.data() + at);
+                else std::copy_n(ptr, n, store.host.data() + at);
+            };
+
+            std::vector<std::vector<const Map::value_type *>> by_dst(nprocs);
+            for (const auto &kv : c) {
+                if (kv.second.empty()) continue;
+                const int dst = fwd ? atom_owner(kv.first.first, kv.first.second)
+                                    : atom_owner(kv.first.second, kv.first.first);
+                by_dst[dst].push_back(&kv);
+            }
+
+            // Stream one peer step at a time directly into store (no full flat_sv + flat_rv + Map copy).
+            constexpr size_t kMpiChunk = size_t(1) << 27; // 128M doubles = 1 GiB/msg (< INT_MAX)
+            for (int step = 0; step < nprocs; ++step) {
+                const int dst = (myrank + step) % nprocs;
+                const int src_rank = (myrank - step + nprocs) % nprocs;
+                if (step == 0) {
+                    for (const auto *kv : by_dst[myrank]) {
+                        place_tile(kv->first.first, kv->first.second, kv->second.ptr(),
+                                   kv->second.shape.get_shape_all());
+                    }
+                    continue;
+                }
+                const auto &slist = by_dst[dst];
+                std::vector<int64_t> smeta;
+                smeta.reserve(slist.size() * 3);
+                size_t s_words = 0;
+                for (const auto *kv : slist) {
+                    const size_t n = kv->second.shape.get_shape_all();
+                    smeta.push_back(kv->first.first);
+                    smeta.push_back(kv->first.second);
+                    smeta.push_back(static_cast<int64_t>(n));
+                    s_words += n;
+                }
+                uint64_t shdr[2] = {static_cast<uint64_t>(smeta.size()), static_cast<uint64_t>(s_words)};
+                uint64_t rhdr[2] = {0, 0};
+                MPI_Sendrecv(shdr, 2, MPI_UINT64_T, dst, 301,
+                             rhdr, 2, MPI_UINT64_T, src_rank, 301, grid.comm(), MPI_STATUS_IGNORE);
+                const size_t r_meta_n = static_cast<size_t>(rhdr[0]);
+                const size_t r_words = static_cast<size_t>(rhdr[1]);
+
+                std::vector<int64_t> rmeta(r_meta_n);
+                {
+                    std::vector<MPI_Request> reqs;
+                    if (r_meta_n > 0) {
+                        reqs.emplace_back();
+                        MPI_Irecv(rmeta.data(), superatom_gpu::safe_int(r_meta_n, "c rmeta"),
+                                  MPI_INT64_T, src_rank, 302, grid.comm(), &reqs.back());
+                    }
+                    if (!smeta.empty()) {
+                        reqs.emplace_back();
+                        MPI_Isend(smeta.data(), superatom_gpu::safe_int(smeta.size(), "c smeta"),
+                                  MPI_INT64_T, dst, 302, grid.comm(), &reqs.back());
+                    }
+                    if (!reqs.empty()) MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                }
+
+                std::vector<double> svals(s_words);
+                size_t spos = 0;
+                for (const auto *kv : slist) {
+                    const size_t n = kv->second.shape.get_shape_all();
+                    std::copy_n(kv->second.ptr(), n, svals.data() + spos);
+                    spos += n;
+                }
+                std::vector<double> rvals(r_words);
+                {
+                    std::vector<MPI_Request> reqs;
+                    int tag = 303;
+                    for (size_t off = 0; off < r_words; off += kMpiChunk, ++tag) {
+                        const int cnt = static_cast<int>(std::min(kMpiChunk, r_words - off));
+                        reqs.emplace_back();
+                        MPI_Irecv(rvals.data() + off, cnt, MPI_DOUBLE, src_rank, tag, grid.comm(), &reqs.back());
+                    }
+                    tag = 303;
+                    for (size_t off = 0; off < s_words; off += kMpiChunk, ++tag) {
+                        const int cnt = static_cast<int>(std::min(kMpiChunk, s_words - off));
+                        reqs.emplace_back();
+                        MPI_Isend(svals.data() + off, cnt, MPI_DOUBLE, dst, tag, grid.comm(), &reqs.back());
+                    }
+                    if (!reqs.empty()) MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                }
+                std::vector<double>().swap(svals);
+
+                size_t rpos = 0;
+                for (size_t m = 0; m < r_meta_n; m += 3) {
+                    const int f = static_cast<int>(rmeta[m + 0]);
+                    const int a = static_cast<int>(rmeta[m + 1]);
+                    const size_t n = static_cast<size_t>(rmeta[m + 2]);
+                    place_tile(f, a, rvals.data() + rpos, n);
+                    rpos += n;
+                }
             }
         }
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
     }
 };
 
@@ -1535,6 +1663,60 @@ inline SuperAtomCoefficients &ensure_cache(const Grid &grid, const Sizes &ao, co
     return *cache;
 }
 
+inline size_t w_upload_strip_bytes() {
+    size_t strip_bytes = 64ULL * 1024ULL * 1024ULL;
+    if (const char *env = std::getenv("GDLA_UPLOAD_STRIP_KB")) {
+        const long long kb = std::atoll(env);
+        if (kb > 0) strip_bytes = static_cast<size_t>(kb) * 1024ULL;
+    }
+    return strip_bytes;
+}
+
+template <class Fn>
+inline void for_each_w_row_strip(const SuperAtomCoefficients &sc,
+                                 const std::vector<std::vector<const Map::value_type *>> &by_row,
+                                 size_t strip_bytes, Buffer<double> &d_strip, Fn fn) {
+    const size_t n_r = sc.local_row_atoms.size();
+    const size_t cols = sc.U_C;
+    if (n_r == 0 || cols == 0) return;
+    const size_t max_strip_rows = std::max<size_t>(1, strip_bytes / (cols * sizeof(double)));
+    std::vector<double> strip;
+    for (size_t r_beg = 0; r_beg < n_r;) {
+        const size_t row_start = sc.row_atom_aux_off[r_beg];
+        size_t r_end = r_beg + 1;
+        size_t strip_rows = static_cast<size_t>(sc.row_atom_aux[r_beg]);
+        while (r_end < n_r && sc.row_atom_aux_off[r_end] == row_start + strip_rows &&
+               strip_rows + static_cast<size_t>(sc.row_atom_aux[r_end]) <= max_strip_rows) {
+            strip_rows += static_cast<size_t>(sc.row_atom_aux[r_end]);
+            ++r_end;
+        }
+        bool any_tile = false;
+        for (size_t ri = r_beg; ri < r_end; ++ri) {
+            if (!by_row[ri].empty()) { any_tile = true; break; }
+        }
+        if (any_tile) {
+            const size_t strip_words = strip_rows * cols;
+            strip.assign(strip_words, 0.0);
+            for (size_t ri = r_beg; ri < r_end; ++ri) {
+                const size_t local_r0 = sc.row_atom_aux_off[ri] - row_start;
+                for (const auto *kv : by_row[ri]) {
+                    const auto &t = kv->second;
+                    const size_t ci = sc.col_atom_pos.at(kv->first.second);
+                    const size_t c0 = sc.col_atom_aux_off[ci];
+                    const size_t nr_t = t.shape[0], nc_t = t.shape[1];
+                    const double *src_p = t.ptr();
+                    for (size_t r = 0; r < nr_t; ++r) {
+                        std::copy_n(src_p + r * nc_t, nc_t, strip.data() + (local_r0 + r) * cols + c0);
+                    }
+                }
+            }
+            d_strip.upload(strip);
+        }
+        fn(r_beg, r_end, row_start, strip_rows, any_tile);
+        r_beg = r_end;
+    }
+}
+
 inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
                              const Map &field, bool is_aux, Buffer<double> &dev_buf, bool already_local = false) {
     const size_t rows = is_aux ? sc.U_R : sc.A_R;
@@ -1548,22 +1730,80 @@ inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
     }
     const size_t total = rows * cols;
     if (total == 0) return;
-    std::vector<double> host(total, 0.0);
     const auto &r_offs = is_aux ? sc.row_atom_aux_off : sc.row_atom_ao_off;
     const auto &c_offs = is_aux ? sc.col_atom_aux_off : sc.col_atom_ao_off;
-    for (const auto &kv : *local_ptr) {
-        const auto &t = kv.second;
-        if (t.empty()) continue;
-        const size_t ri = sc.row_atom_pos.at(kv.first.first);
-        const size_t ci = sc.col_atom_pos.at(kv.first.second);
-        const size_t r0 = r_offs[ri], c0 = c_offs[ci];
-        const size_t nr_t = t.shape[0], nc_t = t.shape[1];
-        const double *src = t.ptr();
-        for (size_t r = 0; r < nr_t; ++r) {
-            std::copy_n(src + r * nc_t, nc_t, host.data() + (r0 + r) * cols + c0);
-        }
+    const auto &r_dims = is_aux ? sc.row_atom_aux : sc.row_atom_ao;
+
+    size_t strip_bytes = 64ULL * 1024ULL * 1024ULL;
+    if (const char *env = std::getenv("GDLA_UPLOAD_STRIP_KB")) {
+        const long long kb = std::atoll(env);
+        if (kb > 0) strip_bytes = static_cast<size_t>(kb) * 1024ULL;
     }
-    dev_buf.upload(host);
+
+    if (total * sizeof(double) <= strip_bytes) {
+        std::vector<double> host(total, 0.0);
+        for (const auto &kv : *local_ptr) {
+            const auto &t = kv.second;
+            if (t.empty()) continue;
+            const size_t ri = sc.row_atom_pos.at(kv.first.first);
+            const size_t ci = sc.col_atom_pos.at(kv.first.second);
+            const size_t r0 = r_offs[ri], c0 = c_offs[ci];
+            const size_t nr_t = t.shape[0], nc_t = t.shape[1];
+            const double *src = t.ptr();
+            for (size_t r = 0; r < nr_t; ++r) {
+                std::copy_n(src + r * nc_t, nc_t, host.data() + (r0 + r) * cols + c0);
+            }
+        }
+        dev_buf.upload(host);
+        return;
+    }
+
+    // Stream row-atom strips (<= strip_bytes/rank) directly into dev_buf so host never allocates
+    // a full dense W copy or triggers multi-GiB pageable H2D staging buffers.
+    dev_buf.reserve(total);
+    check(GPU_RUNTIME(Memset)(dev_buf.ptr(), 0, total * sizeof(double)));
+    const size_t n_r = sc.local_row_atoms.size();
+    std::vector<std::vector<const Map::value_type *>> by_row(n_r);
+    for (const auto &kv : *local_ptr) {
+        if (kv.second.empty()) continue;
+        by_row[sc.row_atom_pos.at(kv.first.first)].push_back(&kv);
+    }
+    const size_t max_strip_rows = std::max<size_t>(1, strip_bytes / (cols * sizeof(double)));
+    std::vector<double> strip;
+    for (size_t r_beg = 0; r_beg < n_r;) {
+        const size_t row_start = r_offs[r_beg];
+        size_t r_end = r_beg + 1;
+        size_t strip_rows = static_cast<size_t>(r_dims[r_beg]);
+        while (r_end < n_r && r_offs[r_end] == row_start + strip_rows &&
+               strip_rows + static_cast<size_t>(r_dims[r_end]) <= max_strip_rows) {
+            strip_rows += static_cast<size_t>(r_dims[r_end]);
+            ++r_end;
+        }
+        bool any_tile = false;
+        for (size_t ri = r_beg; ri < r_end; ++ri) {
+            if (!by_row[ri].empty()) { any_tile = true; break; }
+        }
+        if (any_tile) {
+            const size_t strip_words = strip_rows * cols;
+            strip.assign(strip_words, 0.0);
+            for (size_t ri = r_beg; ri < r_end; ++ri) {
+                const size_t local_r0 = r_offs[ri] - row_start;
+                for (const auto *kv : by_row[ri]) {
+                    const auto &t = kv->second;
+                    const size_t ci = sc.col_atom_pos.at(kv->first.second);
+                    const size_t c0 = c_offs[ci];
+                    const size_t nr_t = t.shape[0], nc_t = t.shape[1];
+                    const double *src = t.ptr();
+                    for (size_t r = 0; r < nr_t; ++r) {
+                        std::copy_n(src + r * nc_t, nc_t, strip.data() + (local_r0 + r) * cols + c0);
+                    }
+                }
+            }
+            check(GPU_RUNTIME(Memcpy)(dev_buf.ptr() + row_start * cols, strip.data(),
+                                      strip_words * sizeof(double), gpu::host_to_device));
+        }
+        r_beg = r_end;
+    }
 }
 
 inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
@@ -1990,10 +2230,52 @@ struct FarW {
     SuperAtomCache coefficients; // P^T C
 };
 
+// Compact column-atom-contiguous GPU storage for near blocks of W: O(N/P) device memory.
+// For each local column atom c, all near row atoms r (in ascending order of r, identical to
+// FarW::near_rows[atom]) are packed contiguously as a (near_rows.aux_total x v_c) row-major block.
+struct NearWStore {
+    size_t n_r = 0, n_c = 0, total_words = 0;
+    std::vector<size_t> col_off;
+    std::vector<size_t> block_off;
+    Buffer<double> data;
+
+    void init(const SuperAtomCoefficients &sc, const FarW &far) {
+        n_r = sc.local_row_atoms.size();
+        n_c = sc.local_col_atoms.size();
+        col_off.assign(n_c + 1, 0);
+        block_off.assign(n_r * n_c, SIZE_MAX);
+        size_t cur = 0;
+        for (size_t c = 0; c < n_c; ++c) {
+            col_off[c] = cur;
+            const size_t v = sc.col_atom_aux[c];
+            for (size_t r = 0; r < n_r; ++r) {
+                if (!far.near[r * n_c + c]) continue;
+                block_off[r * n_c + c] = cur;
+                cur += static_cast<size_t>(sc.row_atom_aux[r]) * v;
+            }
+        }
+        col_off[n_c] = cur;
+        total_words = cur;
+        data.reserve(total_words);
+        if (total_words) check(GPU_RUNTIME(Memset)(data.ptr(), 0, total_words * sizeof(double)));
+    }
+    const double *col_ptr(size_t c) const { return data.ptr() + col_off[c]; }
+    const double *block_ptr(size_t r, size_t c) const { return data.ptr() + block_off[r * n_c + c]; }
+    double *block_mut(size_t r, size_t c) { return data.ptr() + block_off[r * n_c + c]; }
+    void release() {
+        data.release();
+        col_off.clear();
+        block_off.clear();
+        total_words = 0;
+    }
+};
+
 // W(U_R x U_C). With near set, only the blocks of near atom pairs are different from zero.
+// When sparse != nullptr, data is empty and near blocks reside compactly in *sparse.
 struct WMatrix {
     const Buffer<double> &data;
     const FarW *near = nullptr;
+    const NearWStore *sparse = nullptr;
     bool has(const SuperAtomCoefficients &sc, int a, int b) const {
         return !near || sc.part.atom_c_has(a, b) || sc.part.atom_c_has(b, a);
     }
@@ -2281,7 +2563,7 @@ __global__ void sa_add_sigma_pair(const double *pair, double *pos, double *neg, 
 // Broadcast W[:, b] along the rows and C[b; k] along the columns for every cluster b and the local clusters k
 // of the window. use(k, c, w, c_block) gets every atom c of b with a neighbor in k and its rows of W.
 template <class Rows, class Use>
-inline void sweep_w_and_c(const SuperAtomCoefficients &sc, const ColWindow &win, const Buffer<double> &W,
+inline void sweep_w_and_c(const SuperAtomCoefficients &sc, const ColWindow &win, const WMatrix &W,
                           const Rows &rows_of, Workspace &ws, Use use) {
     struct Plan {
         int b, turn;
@@ -2336,11 +2618,15 @@ inline void sweep_w_and_c(const SuperAtomCoefficients &sc, const ColWindow &win,
                     const RowList &rows = rows_of(atom);
                     const size_t c = sc.col_atom_pos.at(atom), v = sc.col_atom_aux[c];
                     if (!rows.aux_total) continue;
-                    if (rows.aux_rows)
-                        GPU_LAUNCH(sa_gather_rows, grid1d(rows.aux_total * v), 256, 0, stream, W.ptr(), sc.U_C,
+                    if (W.sparse)
+                        check(GPU_RUNTIME(MemcpyAsync)(panel + w_off.at(atom), W.sparse->col_ptr(c),
+                                                       rows.aux_total * v * sizeof(double),
+                                                       gpu::device_to_device, stream));
+                    else if (rows.aux_rows)
+                        GPU_LAUNCH(sa_gather_rows, grid1d(rows.aux_total * v), 256, 0, stream, W.data.ptr(), sc.U_C,
                                    rows.aux_rows, rows.aux_total, sc.col_atom_aux_off[c], v, panel + w_off.at(atom));
                     else
-                        launch_copy_col_slice(W.ptr(), rows.aux_total, sc.U_C, sc.col_atom_aux_off[c], v,
+                        launch_copy_col_slice(W.data.ptr(), rows.aux_total, sc.U_C, sc.col_atom_aux_off[c], v,
                                               panel + w_off.at(atom), stream);
                 }
             sa_bcast(sc, panel, w_words[sp.turn], sp.b % sc.nc, true, stream);
@@ -2569,7 +2855,7 @@ inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const ColWindow &wi
         Buffer<double> sums;
         sums.reserve(2 * words * sc.nc);
         check(GPU_RUNTIME(Memset)(sums.ptr(), 0, 2 * words * sc.nc * sizeof(double)));
-        sweep_w_and_c(sc, win, W.data, rows_of, ws, [&](int kappa, int c, const double *w, const double *c_block) {
+        sweep_w_and_c(sc, win, W, rows_of, ws, [&](int kappa, int c, const double *w, const double *c_block) {
             const int b = sc.part.atom_to_cluster.at(c);
             const size_t v = sc.aux_sizes.at(c), k0 = sc.col_cl_ao_off[sc.col_cluster_pos[kappa]] - win.ao0;
             double *out = sums.ptr() + (b % sc.nc) * 2 * words;
@@ -2588,6 +2874,7 @@ inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const ColWindow &wi
                 const RowList &rows = rows_of(c);
                 // Pack W[rows, c] contiguously for peak Step 22-a DGEMM throughput
                 const auto w_rows = [&](size_t first, size_t count) -> const double * {
+                    if (W.sparse) return W.sparse->col_ptr(cpos) + first * v;
                     ws.panel_c.reserve(count * v);
                     if (rows.aux_rows)
                         GPU_LAUNCH(sa_gather_rows, grid1d(count * v), 256, 0, 0, W.data.ptr(), sc.U_C,
@@ -2672,9 +2959,11 @@ inline void run_cwcg_right_partner(const SuperAtomCoefficients &sc, const ColWin
             for (size_t cpos = win.atom0; cpos < win.atom0 + win.atoms; ++cpos, ++h) {
                 if (!W.has_local(sc, r, cpos)) continue;
                 const size_t v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
-                const double *W_ptr = W.data.ptr() + sc.row_atom_aux_off[r] * sc.U_C + sc.col_atom_aux_off[cpos];
+                const double *W_ptr = W.sparse ? W.sparse->block_ptr(r, cpos)
+                                               : W.data.ptr() + sc.row_atom_aux_off[r] * sc.U_C + sc.col_atom_aux_off[cpos];
+                const size_t ld_w = W.sparse ? v : sc.U_C;
                 ws.bg.push(true, false, v, p * s, u,
-                           W_ptr, sc.U_C, ws.scratch1.ptr() + x_descs[idx].tile_off, p * s,
+                           W_ptr, ld_w, ws.scratch1.ptr() + x_descs[idx].tile_off, p * s,
                            ws.scratch2.ptr() + h_descs[h].tile_off, p * s, false);
                 ++idx;
             }
@@ -2706,11 +2995,16 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const ColWind
         std::vector<int> act_atom_i;
         std::vector<size_t> act_dst_row;
         ColList cols; // columns of the W panel
+        size_t near_desc_off = 0;
+        size_t near_desc_cnt = 0;
+        size_t near_max_words = 0;
     };
     IndexPool pool;
+    std::vector<NearWBlockDesc> near_descs_host;
     std::vector<LpPlan> plans;
     CPanels panels(sc, false);
     size_t max_a_words = 0, max_b_words = 0, max_c_words = 0;
+    const size_t n_c_local = sc.local_col_atoms.size();
     for (int alpha = 0; alpha < sc.num_clusters(); ++alpha) {
         if (!sc.c_any_with_row[alpha]) continue;
         const auto &cl_a = sc.part.clusters[alpha];
@@ -2722,6 +3016,24 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const ColWind
                 sp.act_dst_row.push_back(row + d);
             }
         });
+        if (W.sparse && sc.myrow == alpha % sc.nr && sp.cols.width > 0) {
+            const size_t ri = sc.row_cluster_pos[alpha];
+            const size_t cl_r0 = sc.row_cl_aux_off[ri];
+            sp.near_desc_off = near_descs_host.size();
+            for (int atom_r : cl_a.members) {
+                const size_t r = sc.row_atom_pos.at(atom_r);
+                const size_t dst_r = sc.row_atom_aux_off[r] - cl_r0;
+                const int u = sc.row_atom_aux[r];
+                for (size_t j = 0; j < sp.cols.atoms.size(); ++j) {
+                    const size_t c = sp.cols.atoms[j];
+                    if (!W.has_local(sc, r, c)) continue;
+                    const int v = sc.col_atom_aux[c];
+                    near_descs_host.push_back({W.sparse->block_off[r * n_c_local + c], dst_r, sp.cols.offsets[j], u, v});
+                    sp.near_max_words = std::max(sp.near_max_words, size_t(u) * v);
+                }
+            }
+            sp.near_desc_cnt = near_descs_host.size() - sp.near_desc_off;
+        }
         max_a_words = std::max(max_a_words, sp.c.words());
         max_b_words = std::max(max_b_words, cl_a.aux_total * sp.cols.width);
         max_c_words = std::max(max_c_words, size_t(n_g) * cl_a.ao_total * win.ao);
@@ -2739,6 +3051,8 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const ColWind
     }
     panels.upload(ws);
     pool.upload();
+    Buffer<NearWBlockDesc> near_descs_dev;
+    if (!near_descs_host.empty()) near_descs_dev.upload(near_descs_host);
     sweep_panels(ws, overlap, plans.size(), [&](size_t i, int slot, GpuStream stream) {
         const auto &sp = plans[i];
         const auto &cl_a = sc.part.clusters[sp.alpha];
@@ -2748,12 +3062,26 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const ColWind
         const size_t g_words = cl_a.ao_total * win.ao;
         if (sc.myrow == root_row) {
             const size_t ri = sc.row_cluster_pos[sp.alpha];
-            const double *w = W.data.ptr() + sc.row_cl_aux_off[ri] * sc.U_C;
-            if (!W.near)
-                launch_copy_col_slice(w, cl_a.aux_total, sc.U_C, win.aux0, win.aux, w_panel[slot].ptr(), stream);
-            else if (sp.cols.width)
-                GPU_LAUNCH(sa_gather_cols, grid1d(cl_a.aux_total * sp.cols.width), 256, 0, stream, w,
-                           cl_a.aux_total, sc.U_C, pool.at(sp.cols.map), sp.cols.width, w_panel[slot].ptr());
+            if (W.sparse) {
+                if (sp.cols.width) {
+                    check(GPU_RUNTIME(MemsetAsync)(w_panel[slot].ptr(), 0,
+                                                   cl_a.aux_total * sp.cols.width * sizeof(double), stream));
+                    if (sp.near_desc_cnt) {
+                        dim3 grid_p(grid1d(sp.near_max_words),
+                                    static_cast<unsigned int>(std::min<size_t>(sp.near_desc_cnt, 65535u)));
+                        GPU_LAUNCH(sa_pack_near_w_panel, grid_p, 256, 0, stream,
+                                   W.sparse->data.ptr(), w_panel[slot].ptr(), sp.cols.width,
+                                   near_descs_dev.ptr() + sp.near_desc_off, sp.near_desc_cnt);
+                    }
+                }
+            } else {
+                const double *w = W.data.ptr() + sc.row_cl_aux_off[ri] * sc.U_C;
+                if (!W.near)
+                    launch_copy_col_slice(w, cl_a.aux_total, sc.U_C, win.aux0, win.aux, w_panel[slot].ptr(), stream);
+                else if (sp.cols.width)
+                    GPU_LAUNCH(sa_gather_cols, grid1d(cl_a.aux_total * sp.cols.width), 256, 0, stream, w,
+                               cl_a.aux_total, sc.U_C, pool.at(sp.cols.map), sp.cols.width, w_panel[slot].ptr());
+            }
             for (int gi = 0; gi < n_g; ++gi)
                 launch_copy_col_slice(G_arr[gi]->ptr() + sc.row_cl_ao_off[ri] * sc.A_C, cl_a.ao_total, sc.A_C,
                                       win.ao0, win.ao, g_panel[slot].ptr() + size_t(gi) * g_words, stream);
@@ -3217,9 +3545,11 @@ inline void prepare_weighted_y(const SuperAtomCoefficients &sc, const ColWindow 
                 for (size_t rpos : r_indices) {
                     if (!W.has_local(sc, rpos, cpos)) continue;
                     const size_t u = sc.row_atom_aux[rpos], p = sc.row_atom_ao[rpos];
-                    const double *W_ptr = W.data.ptr() + sc.row_atom_aux_off[rpos] * sc.U_C + sc.col_atom_aux_off[cpos];
+                    const double *W_ptr = W.sparse ? W.sparse->block_ptr(rpos, cpos)
+                                                   : W.data.ptr() + sc.row_atom_aux_off[rpos] * sc.U_C + sc.col_atom_aux_off[cpos];
+                    const size_t ld_w = W.sparse ? v : sc.U_C;
                     ws.bg.push(false, false, u, sc_ao * p, v,
-                               W_ptr, sc.U_C, ws.scratch1.ptr() + y_descs[idx].tile_off, sc_ao * p,
+                               W_ptr, ld_w, ws.scratch1.ptr() + y_descs[idx].tile_off, sc_ao * p,
                                ws.scratch2.ptr() + t_descs[idx].tile_off, sc_ao * p, false);
                     ++idx;
                 }
@@ -3709,9 +4039,21 @@ inline void far_w_basis(int n, int k, std::vector<double> S, const double *M, do
             }
 }
 
+inline bool has_any_far_pair(const Grid &grid, const SuperAtomCoefficients &sc) {
+    const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
+    int any = 0;
+    for (size_t r = 0; r < n_r && !any; ++r)
+        for (size_t c = 0; c < n_c && !any; ++c) {
+            const int a = sc.local_row_atoms[r], b = sc.local_col_atoms[c];
+            if (!sc.part.atom_c_has(a, b) && !sc.part.atom_c_has(b, a)) any = 1;
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, grid.comm());
+    return any != 0;
+}
+
 inline std::shared_ptr<FarW> make_far_w(const Grid &grid, const SuperAtomCoefficients &sc, const Sizes &ao,
                                         const Sizes &aux, const std::map<int, std::array<double, 3>> &positions,
-                                        const Buffer<double> &W, int rank) {
+                                        const std::vector<std::vector<const Map::value_type *>> &by_row, int rank) {
     auto far = std::make_shared<FarW>();
     far->rank = rank;
     const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
@@ -3823,19 +4165,28 @@ inline std::shared_ptr<FarW> make_far_w(const Grid &grid, const SuperAtomCoeffic
     const std::vector<double> s_row = gram(true), s_col = gram(false);
     Buffer<double> d_s, d_m, ws_t;
     d_s.upload(s_col);
-    d_m.reserve(row_sq.back());
+    zeros(d_m, row_sq.back());
     BatchedGemmQueue bg;
-    for (size_t r = 0; r < n_r && n_c; ++r) {
-        const size_t u = sc.row_atom_aux[r];
-        const double *w = W.ptr() + sc.row_atom_aux_off[r] * sc.U_C;
-        zeros(ws_t, u * sc.U_C);
-        for (size_t c = 0; c < n_c; ++c) {
-            const size_t v = sc.col_atom_aux[c], c0 = sc.col_atom_aux_off[c];
-            if (!far->near[r * n_c + c])
-                bg.push(false, false, u, v, v, w + c0, sc.U_C, d_s.ptr() + col_sq[c], v, ws_t.ptr() + c0, sc.U_C, false);
-        }
-        bg.flush(handle);
-        rm_gemm(handle, false, true, u, u, sc.U_C, 1.0, ws_t.ptr(), sc.U_C, w, sc.U_C, 0.0, d_m.ptr() + row_sq[r], u);
+    if (n_r && n_c) {
+        Buffer<double> d_strip;
+        for_each_w_row_strip(sc, by_row, w_upload_strip_bytes(), d_strip,
+                             [&](size_t r_beg, size_t r_end, size_t row_start, size_t, bool any_tile) {
+                                 if (!any_tile) return;
+                                 for (size_t r = r_beg; r < r_end; ++r) {
+                                     const size_t u = sc.row_atom_aux[r];
+                                     const double *w = d_strip.ptr() + (sc.row_atom_aux_off[r] - row_start) * sc.U_C;
+                                     zeros(ws_t, u * sc.U_C);
+                                     for (size_t c = 0; c < n_c; ++c) {
+                                         const size_t v = sc.col_atom_aux[c], c0 = sc.col_atom_aux_off[c];
+                                         if (!far->near[r * n_c + c])
+                                             bg.push(false, false, u, v, v, w + c0, sc.U_C, d_s.ptr() + col_sq[c], v,
+                                                     ws_t.ptr() + c0, sc.U_C, false);
+                                     }
+                                     bg.flush(handle);
+                                     rm_gemm(handle, false, true, u, u, sc.U_C, 1.0, ws_t.ptr(), sc.U_C,
+                                             w, sc.U_C, 0.0, d_m.ptr() + row_sq[r], u);
+                                 }
+                             });
     }
     std::vector<double> m = n_c ? download(d_m, row_sq.back()) : std::vector<double>(row_sq.back(), 0.0);
     sum_over(true, m);
@@ -3907,61 +4258,190 @@ inline std::shared_ptr<FarW> make_far_w(const Grid &grid, const SuperAtomCoeffic
     return far;
 }
 
-// W = N + P w P^T with w = Q^T W Q. N replaces W and is zero for far pairs, w is returned.
-inline void split_far_w(const SuperAtomCoefficients &sc, const FarW &far, Buffer<double> &W, Buffer<double> &w) {
+// Subtract P_r * w_far(r, c) * P_c^T from near blocks only (<= 32 MiB temporary buffer).
+inline void subtract_far_from_near_w(const SuperAtomCoefficients &sc, const FarW &far,
+                                     const Buffer<double> &w_far, NearWStore &near_w) {
     const auto &small = *far.coefficients;
     const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
-    if (!sc.U_R || !sc.U_C) return;
+    if (!sc.U_R || !sc.U_C || !near_w.total_words) return;
     const auto handle = sc.blas_ctx.handle();
-    Buffer<double> half;
-    half.reserve(small.U_R * sc.U_C);
-    w.reserve(small.U_R * small.U_C);
-    const auto rows = [&](size_t r, bool forward) {
-        const size_t u = sc.row_atom_aux[r], k = small.row_atom_aux[r];
-        double *full = W.ptr() + sc.row_atom_aux_off[r] * sc.U_C, *part = half.ptr() + small.row_atom_aux_off[r] * sc.U_C;
-        if (forward)
-            rm_gemm(handle, true, false, k, sc.U_C, u, 1.0, far.row.q.ptr() + far.row.off[r], k, full, sc.U_C,
-                    0.0, part, sc.U_C);
-        else
-            rm_gemm(handle, false, false, u, sc.U_C, k, -1.0, far.row.p.ptr() + far.row.off[r], k, part, sc.U_C,
-                    1.0, full, sc.U_C);
-    };
-    const auto cols = [&](size_t c, bool forward) {
-        const size_t v = sc.col_atom_aux[c], k = small.col_atom_aux[c];
-        double *full = half.ptr() + sc.col_atom_aux_off[c], *part = w.ptr() + small.col_atom_aux_off[c];
-        if (forward)
-            rm_gemm(handle, false, false, small.U_R, k, v, 1.0, full, sc.U_C, far.col.q.ptr() + far.col.off[c], k,
-                    0.0, part, small.U_C);
-        else
-            rm_gemm(handle, false, true, small.U_R, v, k, 1.0, part, small.U_C, far.col.p.ptr() + far.col.off[c], k,
-                    0.0, full, sc.U_C);
-    };
-    for (size_t r = 0; r < n_r; ++r) rows(r, true);
-    for (size_t c = 0; c < n_c; ++c) cols(c, true);
-    for (size_t c = 0; c < n_c; ++c) cols(c, false);
-    for (size_t r = 0; r < n_r; ++r) rows(r, false);
-    for (size_t r = 0; r < n_r; ++r)
-        for (size_t c = 0, end; c < n_c; c = end) {
-            end = c + 1;
-            if (far.near[r * n_c + c]) continue;
-            while (end < n_c && !far.near[r * n_c + end]) ++end;
-            const size_t c0 = sc.col_atom_aux_off[c];
-            const size_t width = sc.col_atom_aux_off[end - 1] + sc.col_atom_aux[end - 1] - c0;
-            check(GPU_RUNTIME(Memset2D)(W.ptr() + sc.row_atom_aux_off[r] * sc.U_C + c0, sc.U_C * sizeof(double), 0,
-                                        width * sizeof(double), sc.row_atom_aux[r]));
+    BatchedGemmQueue bg;
+    const size_t max_tmp_words = 4ULL * 1024ULL * 1024ULL;
+    Buffer<double> d_tmp;
+    for (size_t r_beg = 0; r_beg < n_r;) {
+        size_t r_end = r_beg, tmp_words = 0;
+        while (r_end < n_r) {
+            size_t add = 0;
+            const size_t k_r = small.row_atom_aux[r_end];
+            for (size_t c = 0; c < n_c; ++c)
+                if (far.near[r_end * n_c + c]) add += k_r * sc.col_atom_aux[c];
+            if (r_end > r_beg && tmp_words + add > max_tmp_words) break;
+            tmp_words += add;
+            ++r_end;
         }
+        if (tmp_words > 0) {
+            d_tmp.reserve(tmp_words);
+            size_t off = 0;
+            for (size_t r = r_beg; r < r_end; ++r) {
+                const size_t k_r = small.row_atom_aux[r];
+                const size_t w_r0 = small.row_atom_aux_off[r] * small.U_C;
+                for (size_t c = 0; c < n_c; ++c) {
+                    if (!far.near[r * n_c + c]) continue;
+                    const size_t v_c = sc.col_atom_aux[c], k_c = small.col_atom_aux[c];
+                    bg.push(false, true, k_r, v_c, k_c,
+                            w_far.ptr() + w_r0 + small.col_atom_aux_off[c], small.U_C,
+                            far.col.p.ptr() + far.col.off[c], k_c,
+                            d_tmp.ptr() + off, v_c, false);
+                    off += k_r * v_c;
+                }
+            }
+            bg.flush(handle);
+            off = 0;
+            for (size_t r = r_beg; r < r_end; ++r) {
+                const size_t u_r = sc.row_atom_aux[r], k_r = small.row_atom_aux[r];
+                const double *p_r = far.row.p.ptr() + far.row.off[r];
+                for (size_t c = 0; c < n_c; ++c) {
+                    if (!far.near[r * n_c + c]) continue;
+                    const size_t v_c = sc.col_atom_aux[c];
+                    bg.push(false, false, u_r, v_c, k_r,
+                            p_r, k_r, d_tmp.ptr() + off, v_c,
+                            near_w.block_mut(r, c), v_c, true, true);
+                    off += k_r * v_c;
+                }
+            }
+            bg.flush(handle);
+        }
+        r_beg = r_end;
+    }
+}
+
+// Stream W row strips directly into compact O(N/P) NearWStore + low-rank w_far = Q^T W Q,
+// then subtract P_r w_far(r, c) P_c^T in-place on near blocks only. Never allocates dense W_dev or half.
+inline void upload_and_split_far_w(const SuperAtomCoefficients &sc, const FarW &far,
+                                   const std::vector<std::vector<const Map::value_type *>> &by_row,
+                                   NearWStore &near_w, Buffer<double> &w_far) {
+    const auto &small = *far.coefficients;
+    const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
+    near_w.init(sc, far);
+    const size_t w_far_words = small.U_R * small.U_C;
+    w_far.reserve(w_far_words);
+    if (w_far_words) check(GPU_RUNTIME(Memset)(w_far.ptr(), 0, w_far_words * sizeof(double)));
+    if (!sc.U_R || !sc.U_C) return;
+
+    const auto handle = sc.blas_ctx.handle();
+    Buffer<double> d_strip, d_half;
+    Buffer<NearWBlockDesc> d_descs;
+    BatchedGemmQueue bg;
+    for_each_w_row_strip(sc, by_row, w_upload_strip_bytes(), d_strip,
+                         [&](size_t r_beg, size_t r_end, size_t row_start, size_t, bool any_tile) {
+                             if (!any_tile) return;
+                             const size_t small_row_start = small.row_atom_aux_off[r_beg];
+                             size_t small_strip_rows = 0;
+                             for (size_t r = r_beg; r < r_end; ++r) small_strip_rows += small.row_atom_aux[r];
+                             d_half.reserve(small_strip_rows * sc.U_C);
+                             for (size_t r = r_beg; r < r_end; ++r) {
+                                 const size_t u = sc.row_atom_aux[r], k = small.row_atom_aux[r];
+                                 const double *w_r = d_strip.ptr() + (sc.row_atom_aux_off[r] - row_start) * sc.U_C;
+                                 double *h_r = d_half.ptr() + (small.row_atom_aux_off[r] - small_row_start) * sc.U_C;
+                                 bg.push(true, false, k, sc.U_C, u, far.row.q.ptr() + far.row.off[r], k,
+                                         w_r, sc.U_C, h_r, sc.U_C, false);
+                             }
+                             bg.flush(handle);
+                             for (size_t c = 0; c < n_c; ++c) {
+                                 const size_t v = sc.col_atom_aux[c], k = small.col_atom_aux[c];
+                                 bg.push(false, false, small_strip_rows, k, v,
+                                         d_half.ptr() + sc.col_atom_aux_off[c], sc.U_C,
+                                         far.col.q.ptr() + far.col.off[c], k,
+                                         w_far.ptr() + small_row_start * small.U_C + small.col_atom_aux_off[c],
+                                         small.U_C, false);
+                             }
+                             bg.flush(handle);
+                             std::vector<NearWBlockDesc> descs;
+                             size_t max_words = 0;
+                             for (size_t r = r_beg; r < r_end; ++r) {
+                                 const size_t local_r0 = sc.row_atom_aux_off[r] - row_start;
+                                 const int u = sc.row_atom_aux[r];
+                                 for (size_t c = 0; c < n_c; ++c) {
+                                     if (!far.near[r * n_c + c]) continue;
+                                     const int v = sc.col_atom_aux[c];
+                                     descs.push_back({near_w.block_off[r * n_c + c], local_r0,
+                                                      sc.col_atom_aux_off[c], u, v});
+                                     max_words = std::max(max_words, size_t(u) * v);
+                                 }
+                             }
+                             if (!descs.empty()) {
+                                 d_descs.upload(descs);
+                                 dim3 grid_e(grid1d(max_words),
+                                             static_cast<unsigned int>(std::min<size_t>(descs.size(), 65535u)));
+                                 GPU_LAUNCH(sa_extract_near_w_strip, grid_e, 256, 0, 0,
+                                            d_strip.ptr(), sc.U_C, near_w.data.ptr(),
+                                            d_descs.ptr(), descs.size());
+                             }
+                         });
+    d_strip.release();
+    d_half.release();
+    d_descs.release();
+
+    subtract_far_from_near_w(sc, far, w_far, near_w);
+}
+
+inline void upload_near_and_far_w(const Grid &grid, const SuperAtomCoefficients &sc, const FarW &far,
+                                  const Map &near_map, const Map &w_far_map,
+                                  NearWStore &near_w, Buffer<double> &w_far) {
+    const auto &small = *far.coefficients;
+    const size_t n_r = sc.local_row_atoms.size(), n_c = sc.local_col_atoms.size();
+    near_w.init(sc, far);
+    upload_matrix_2d(grid, small, w_far_map, true, w_far, true);
+    if (!sc.U_R || !sc.U_C || near_w.total_words == 0) return;
+
+    std::vector<std::vector<const Map::value_type *>> by_col(n_c);
+    for (const auto &kv : near_map) {
+        if (kv.second.empty()) continue;
+        const size_t r = sc.row_atom_pos.at(kv.first.first);
+        const size_t c = sc.col_atom_pos.at(kv.first.second);
+        if (far.near[r * n_c + c]) by_col[c].push_back(&kv);
+    }
+    const size_t max_chunk_words = std::max<size_t>(1, w_upload_strip_bytes() / sizeof(double));
+    std::vector<double> buf;
+    for (size_t c_beg = 0; c_beg < n_c;) {
+        const size_t base_off = near_w.col_off[c_beg];
+        size_t c_end = c_beg + 1;
+        while (c_end < n_c && (near_w.col_off[c_end + 1] - base_off) <= max_chunk_words) ++c_end;
+        const size_t chunk_words = near_w.col_off[c_end] - base_off;
+        bool any_tile = false;
+        for (size_t c = c_beg; c < c_end; ++c)
+            if (!by_col[c].empty()) { any_tile = true; break; }
+        if (any_tile && chunk_words > 0) {
+            buf.assign(chunk_words, 0.0);
+            for (size_t c = c_beg; c < c_end; ++c) {
+                for (const auto *kv : by_col[c]) {
+                    const size_t r = sc.row_atom_pos.at(kv->first.first);
+                    const size_t dst_off = near_w.block_off[r * n_c + c] - base_off;
+                    const auto &t = kv->second;
+                    std::copy_n(t.ptr(), t.shape[0] * t.shape[1], buf.data() + dst_off);
+                }
+            }
+            check(GPU_RUNTIME(Memcpy)(near_w.data.ptr() + base_off, buf.data(),
+                                      chunk_words * sizeof(double), gpu::host_to_device));
+        }
+        c_beg = c_end;
+    }
+    subtract_far_from_near_w(sc, far, w_far, near_w);
 }
 
 inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                const std::map<int, std::array<double, 3>> &positions,
                                const Map &c, const Map &w,
                                int n_g, const Map *const g_maps[2], Map *const sigma_maps[2],
-                               int target_cluster_size, SuperAtomCache &cache) {
+                               int target_cluster_size, SuperAtomCache &cache,
+                               const Map *w_far_map = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     SuperAtomCoefficients &sc = ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
     const auto t_cache = std::chrono::steady_clock::now();
 
     Buffer<double> W_dev;
+    NearWStore near_w;
+    Buffer<double> w_far;
     Buffer<double> G_dev[2], Sigma_dev[2], work_dev[2];
     // All ranks must take the same route, including ranks without W tiles.
     // A mixture of the two owner conventions can duplicate or lose a tile.
@@ -3979,7 +4459,29 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
     } else {
         detail::check_field(grid, w, ao, aux, 'W');
     }
-    upload_matrix_2d(grid, sc, w, true, W_dev, local_w != 0);
+    Map exchanged_w;
+    const Map *local_w_ptr = &w;
+    if (grid.size() > 1 && !local_w) {
+        exchanged_w = exchange_map_by_owner(grid, w, [&](int a, int b) { return sc.atom_owner(a, b); });
+        local_w_ptr = &exchanged_w;
+    }
+
+    const int far_rank = w_far_map && sc.far_w ? sc.far_w->rank : far_w_rank(grid);
+    const bool use_far = far_rank > 0 && has_any_far_pair(grid, sc);
+    if (w_far_map && (!use_far || !sc.far_w || !sc.far_w->any || !local_w))
+        throw std::logic_error("Split W contraction requires cached active FarW and local W tiles");
+    if (!use_far) {
+        if (!far_rank) {
+            sc.far_w.reset();
+        } else if (!sc.far_w || sc.far_w->rank != far_rank) {
+            auto empty_far = std::make_shared<FarW>();
+            empty_far->rank = far_rank;
+            empty_far->any = false;
+            sc.far_w = std::move(empty_far);
+        }
+        upload_matrix_2d(grid, sc, *local_w_ptr, true, W_dev, true);
+        exchanged_w.clear();
+    }
     for (int gi = 0; gi < n_g; ++gi) {
         upload_matrix_2d(grid, sc, *g_maps[gi], false, G_dev[gi]);
         Sigma_dev[gi].reserve(sc.A_R * sc.A_C);
@@ -3988,12 +4490,33 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
     }
 
     const auto t_upload = std::chrono::steady_clock::now();
-    const int far_rank = far_w_rank(grid);
-    if (!far_rank) sc.far_w.reset();
-    else if (!sc.far_w || sc.far_w->rank != far_rank) sc.far_w = make_far_w(grid, sc, ao, aux, positions, W_dev, far_rank);
-    const FarW *far = sc.far_w && sc.far_w->any ? sc.far_w.get() : nullptr;
-    Buffer<double> w_far;
-    if (far) split_far_w(sc, *far, W_dev, w_far);
+    const FarW *far = nullptr;
+    if (use_far) {
+        if (w_far_map) {
+            far = sc.far_w.get();
+            upload_near_and_far_w(grid, sc, *far, *local_w_ptr, *w_far_map, near_w, w_far);
+        } else {
+            const size_t n_r = sc.local_row_atoms.size();
+            std::vector<std::vector<const Map::value_type *>> by_row(n_r);
+            for (const auto &kv : *local_w_ptr) {
+                if (kv.second.empty()) continue;
+                by_row[sc.row_atom_pos.at(kv.first.first)].push_back(&kv);
+            }
+            if (!sc.far_w || sc.far_w->rank != far_rank)
+                sc.far_w = make_far_w(grid, sc, ao, aux, positions, by_row, far_rank);
+            far = sc.far_w && sc.far_w->any ? sc.far_w.get() : nullptr;
+            if (far) upload_and_split_far_w(sc, *far, by_row, near_w, w_far);
+        }
+        exchanged_w.clear();
+        if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT") && far) {
+            const size_t dense_bytes = sc.U_R * sc.U_C * sizeof(double);
+            const size_t near_bytes = near_w.total_words * sizeof(double);
+            const size_t far_bytes = far->coefficients->U_R * far->coefficients->U_C * sizeof(double);
+            std::fprintf(stderr, "GDLA_SPARSE_W rank=0 dense_MB=%.1f near_MB=%.1f far_MB=%.1f ratio=%.3f\n",
+                         dense_bytes / 1048576.0, near_bytes / 1048576.0, far_bytes / 1048576.0,
+                         dense_bytes ? double(near_bytes + far_bytes) / double(dense_bytes) : 0.0);
+        }
+    }
     check(GPU_RUNTIME(DeviceSynchronize)());
     const auto t_far = std::chrono::steady_clock::now();
 
@@ -4078,8 +4601,9 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             }
         }
     };
-    contract(sc, WMatrix{W_dev, far}, far ? "_NEAR" : "");
+    contract(sc, WMatrix{W_dev, far, far ? &near_w : nullptr}, far ? "_NEAR" : "");
     if (far) {
+        near_w.release();
         W_dev.release();
         contract(*far->coefficients, WMatrix{w_far}, "_FAR");
     }
@@ -4363,5 +4887,61 @@ void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Siz
         const Map *g_maps[2] = {&g0, &g1};
         Map *s_maps[2] = {&sigma[0], &sigma[1]};
         superatom_gpu::contract_cwcg_impl(grid, ao, aux, positions, c, w, 2, g_maps, s_maps, target_cluster_size, cache);
+    });
+}
+
+bool superatom_far_w_query(const Grid &grid, const SuperAtomCache &cache,
+                           int &far_rank,
+                           std::vector<std::pair<int, int>> &near_pairs,
+                           std::map<int, std::vector<double>> &atom_Q) {
+    int ok = (cache && cache->far_w && cache->far_w->any) ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (!ok) return false;
+    const auto &sc = *cache;
+    const auto &far = *sc.far_w;
+    far_rank = far.rank;
+    near_pairs.clear();
+    atom_Q.clear();
+    std::vector<int> atoms;
+    atoms.reserve(sc.part.atom_to_cluster.size());
+    for (const auto &kv : sc.part.atom_to_cluster) atoms.push_back(kv.first);
+    for (int a : atoms)
+        for (int b : atoms)
+            if (sc.part.atom_c_has(a, b) || sc.part.atom_c_has(b, a))
+                near_pairs.emplace_back(a, b);
+    for (int k = 0; k < sc.num_clusters(); ++k) {
+        const int root = (k % sc.nr) * sc.nc + (k % sc.nc);
+        for (int atom : sc.part.clusters[k].members) {
+            const size_t u = sc.aux_sizes.at(atom);
+            const size_t f = std::min<size_t>(u, static_cast<size_t>(far.rank));
+            std::vector<double> q(u * f, 0.0);
+            if (grid.rank() == root) {
+                const size_t r = sc.row_atom_pos.at(atom);
+                check(GPU_RUNTIME(Memcpy)(q.data(), far.row.q.ptr() + far.row.off[r],
+                                          u * f * sizeof(double), gpu::device_to_host));
+            }
+            MPI_Bcast(q.data(), superatom_gpu::safe_int(u * f, "far W query Q"), MPI_DOUBLE, root, grid.comm());
+            atom_Q.emplace(atom, std::move(q));
+        }
+    }
+    return true;
+}
+
+void contract_superatom_pair_split_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                          const std::map<int, std::array<double, 3>> &positions,
+                                          const Map &c, const Map &w_near, const Map &w_far_map,
+                                          const Map &g0, const Map &g1,
+                                          std::array<Map, 2> &sigma, int target_cluster_size,
+                                          SuperAtomCache &cache) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "super-atom paired split CWCG", [&] {
+        const Map *g_maps[2] = {&g0, &g1};
+        Map *s_maps[2] = {&sigma[0], &sigma[1]};
+        superatom_gpu::contract_cwcg_impl(grid, ao, aux, positions, c, w_near, 2, g_maps, s_maps,
+                                          target_cluster_size, cache, &w_far_map);
     });
 }

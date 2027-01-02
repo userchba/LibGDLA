@@ -73,4 +73,14 @@ void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Siz
                                     const Map &c, const Map &w, const Map &g0, const Map &g1,
                                     std::array<Map, 2> &sigma, int target_cluster_size,
                                     SuperAtomCache &cache);
+bool superatom_far_w_query(const Grid &grid, const SuperAtomCache &cache,
+                           int &far_rank,
+                           std::vector<std::pair<int, int>> &near_pairs,
+                           std::map<int, std::vector<double>> &atom_Q);
+void contract_superatom_pair_split_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                          const std::map<int, std::array<double, 3>> &positions,
+                                          const Map &c, const Map &w_near, const Map &w_far_map,
+                                          const Map &g0, const Map &g1,
+                                          std::array<Map, 2> &sigma, int target_cluster_size,
+                                          SuperAtomCache &cache);
 } // namespace gdla::contractions::detail::Pair2D
