@@ -16,6 +16,8 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     using Base=Pair2D::AtomPairInputs;
     int edge_=0;
     bool gpu_requested_ = false;
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::optional<bool> libri_requested_;
     std::unique_ptr<PeriodicPolarizability<double>> libri_rpa_;
     Chi0Dispatch chi0_dispatch_;
@@ -39,6 +41,14 @@ public:
     static constexpr bool has_libri_backend = libri_detail::available;
     Native chi0s;
     Chi0Dispatch chi0_dispatch() const noexcept { return chi0_dispatch_; }
+    void set_options(const gdla::Options& opts) {
+        if (grid_ || libri_rpa_) throw std::logic_error("Configure chi0 options before set_parallel");
+        explicit_options_ = opts;
+    }
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return (grid_ || libri_rpa_) ? resolved_options_ : gdla::default_options();
+    }
     void use_libri(bool enabled = true) {
         if (grid_ || libri_rpa_) throw std::logic_error("Select the LibRI backend before set_parallel");
         libri_requested_ = enabled;
@@ -88,9 +98,12 @@ public:
     int superatom_cluster_size() const { return superatom_cluster_size_; }
     void set_parallel(const MPI_Comm& comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>& lattice, const Cell& period) {
-        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        const gdla::Options opts = explicit_options_ ? *explicit_options_ : gdla::default_options();
+        gdla::detail::ScopedOptions scope(opts);
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_, opts);
         if (use_libri_backend) {
             auto next = std::make_unique<PeriodicPolarizability<double>>(ao_, aux_);
+            next->set_options(opts);
             next->use_gpu(gpu_requested_);
             next->use_libri(true);
             next->set_parallel(comm, positions, lattice, period);
@@ -102,6 +115,7 @@ public:
 #endif
             chi0s.clear();
             chi0_dispatch_ = next->chi0_dispatch();
+            resolved_options_ = opts;
             libri_rpa_ = std::move(next);
             return;
         }
@@ -110,7 +124,7 @@ public:
         const int mode = gpu_requested_ && !gamma ? -1 : edge_;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
         if (!superatom_explicit_) {
-            superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
+            superatom_cluster_size_ = Pair2D::superatom_option_cluster_size(comm, opts.superatom.cluster_size);
         }
         int sa_lo = superatom_cluster_size_, sa_hi = superatom_cluster_size_;
         MPI_Allreduce(MPI_IN_PLACE, &sa_lo, 1, MPI_INT, MPI_MIN, comm);
@@ -123,6 +137,7 @@ public:
         superatom_caches_.clear();
 #endif
         Base::set_parallel(comm, positions, lattice, period);
+        resolved_options_ = opts;
         Pair2D::detail::check_basis(*grid_,ao_,aux_);
         if (gpu_requested_) {
             const Loop3::Dims dims{aux_, ao_, ao_};
@@ -151,6 +166,7 @@ public:
     // on its producer rank. A false result leaves chi0s untouched.
     bool try_cal_chi0s_local_upper() {
         if (libri_rpa_) return false;
+        gdla::detail::ScopedOptions scope(resolved_options_);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (grid_ && gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
             const auto &c = field("Cs_");
@@ -173,6 +189,7 @@ public:
             return;
         }
         if (!grid_) throw std::logic_error("Call set_parallel before contracting");
+        gdla::detail::ScopedOptions scope(resolved_options_);
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto positive = inputs_.find("Gs_pos_" + suffix[1]);
         const auto negative = inputs_.find("Gs_neg_" + suffix[2]);
@@ -204,6 +221,7 @@ public:
     // Opt-in multi-tau batched chi0: amortizes C broadcasts and compaction across multiple (G+, G-) pairs.
     std::vector<Native> cal_chi0s_batch(const std::vector<std::array<std::string, 3>>& suffixes) {
         if (!grid_ && !libri_rpa_) throw std::logic_error("Call set_parallel before contracting");
+        gdla::detail::ScopedOptions scope(resolved_options_);
         std::vector<Native> results;
         results.reserve(suffixes.size());
         if (suffixes.empty()) return results;

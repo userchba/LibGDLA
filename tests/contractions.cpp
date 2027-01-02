@@ -325,10 +325,13 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
     }
     const loop::Dims dims{auxiliaries, orbitals, orbitals};
     loop::Contractions reference(grid, dims, dims, 0, false), candidate(grid, dims, dims, 0, true);
-    setenv("GDLA_DENSE_CHI0", tiled ? "0" : "3", 1);
-    setenv("GDLA_CHI0_CACHE", tiled ? "0" : "1", 1);
-    setenv("GDLA_CHI0_TRIANGLE", "1", 1);
-    setenv("GDLA_CHI0_J_GROUP", tiled ? "1" : "4", 1);
+    gdla::Options chi_opts = gdla::default_options();
+    chi_opts.gamma_chi0.dense_mode = tiled ? 0 : 3;
+    chi_opts.gamma_chi0.cache = !tiled;
+    chi_opts.gamma_chi0.triangle = true;
+    chi_opts.gamma_chi0.j_group = tiled ? 1 : 4;
+    gdla::ScopedDefaultOptions options_guard(chi_opts);
+    auto apply_chi_opts = [&] { gdla::set_default_options(chi_opts); };
     auto compare_chi = [&] {
         Chi0Dispatch dispatch;
         const auto ref = reference.chi0(c, gp, gn), got = candidate.chi0(c, gp, gn, &dispatch);
@@ -358,9 +361,11 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
     };
     compare_chi(); // symmetric signed G, cold cache
     if (tiled) {
-        setenv("GDLA_DENSE_CHI0", "3", 1);
+        chi_opts.gamma_chi0.dense_mode = 3;
+        apply_chi_opts();
         compare_chi(); // unequal bases reject dense half products
-        setenv("GDLA_DENSE_CHI0", "0", 1);
+        chi_opts.gamma_chi0.dense_mode = 0;
+        apply_chi_opts();
     }
     compare_chi(); // same inputs, warm cache
     if (!tiled) {
@@ -371,13 +376,16 @@ void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
             if (it->first.first != it->first.second) it = gn.erase(it);
             else ++it;
         }
-        for (const char *width : {"2", "1", "4"}) {
-            setenv("GDLA_CHI0_J_GROUP", width, 1);
+        for (int width : {2, 1, 4}) {
+            chi_opts.gamma_chi0.j_group = width;
+            apply_chi_opts();
             compare_chi(); // five atoms also exercise a short final group
         }
-        setenv("GDLA_CHI0_CACHE", "0", 1);
+        chi_opts.gamma_chi0.cache = false;
+        apply_chi_opts();
         compare_chi();
-        setenv("GDLA_CHI0_CACHE", "1", 1);
+        chi_opts.gamma_chi0.cache = true;
+        apply_chi_opts();
         gn = original;
     }
     if (grid.owner(10,10) == rank) c.at({10,10}).ptr()[0] += 2.0;

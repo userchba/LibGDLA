@@ -315,29 +315,32 @@ void test_api_and_env(MPI_Comm comm, bool use_gpu) {
     }
     require_true(comm, threw_neg, "GW negative cluster size must throw");
 
-    // Env var pickup and explicit override
-    setenv("GDLA_SUPERATOM_CLUSTER", "3", 1);
+    // Options pickup and explicit override
     {
-        Polarizability rpa;
-        rpa.use_atom_pairs(ao, aux);
-        rpa.use_gpu(use_gpu);
-        rpa.set_parallel(comm, pos, lattice, period);
-        require_true(comm, rpa.superatom_cluster_size() == 3, "RPA should pick up GDLA_SUPERATOM_CLUSTER=3");
+        gdla::Options opts;
+        opts.superatom.cluster_size = 3;
+        gdla::ScopedDefaultOptions guard(opts);
+        {
+            Polarizability rpa;
+            rpa.use_atom_pairs(ao, aux);
+            rpa.use_gpu(use_gpu);
+            rpa.set_parallel(comm, pos, lattice, period);
+            require_true(comm, rpa.superatom_cluster_size() == 3, "RPA should pick up Options::superatom.cluster_size=3");
 
-        bool threw_after = false;
-        try { rpa.use_superatom_clusters(4); } catch (const std::logic_error &) { threw_after = true; }
-        require_true(comm, threw_after, "RPA use_superatom_clusters after set_parallel must throw");
+            bool threw_after = false;
+            try { rpa.use_superatom_clusters(4); } catch (const std::logic_error &) { threw_after = true; }
+            require_true(comm, threw_after, "RPA use_superatom_clusters after set_parallel must throw");
+        }
+        {
+            GW gw;
+            gw.use_atom_pairs(ao, aux);
+            gw.use_gpu(use_gpu);
+            gw.use_superatom_clusters(0); // explicit opt-out overrides options
+            gw.set_parallel(comm, pos, lattice, period);
+            require_true(comm, gw.superatom_cluster_size() == 0, "Explicit use_superatom_clusters(0) must override options");
+        }
     }
-    {
-        GW gw;
-        gw.use_atom_pairs(ao, aux);
-        gw.use_gpu(use_gpu);
-        gw.use_superatom_clusters(0); // explicit opt-out overrides env
-        gw.set_parallel(comm, pos, lattice, period);
-        require_true(comm, gw.superatom_cluster_size() == 0, "Explicit use_superatom_clusters(0) must override env");
-    }
-    unsetenv("GDLA_SUPERATOM_CLUSTER");
-    if (rank == 0) std::printf("PASS case=api_and_env gpu=%d\n", int(use_gpu));
+    if (rank == 0) std::printf("PASS case=api_and_options gpu=%d\n", int(use_gpu));
 }
 
 } // namespace

@@ -24,6 +24,15 @@ class GW_BlockCyclic : public GW_AtomPair {
 public:
     static constexpr bool has_libri_backend = libri_detail::available;
 
+    void set_options(const gdla::Options& opts) {
+        if (grid_ || periodic_) throw std::logic_error("Configure GW options before set_parallel");
+        explicit_options_ = opts;
+    }
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return (grid_ || periodic_) ? resolved_options_ : gdla::default_options();
+    }
+
     void use_libri(bool enabled = true) {
         if (grid_ || periodic_) throw std::logic_error("Select the LibRI backend before set_parallel");
         libri_requested_ = enabled;
@@ -89,12 +98,15 @@ public:
         mpi_dense_c_name_.clear();
         superatom_caches_.clear();
 #endif
+        const gdla::Options opts = explicit_options_ ? *explicit_options_ : gdla::default_options();
+        gdla::detail::ScopedOptions scope(opts);
         if (!superatom_explicit_) {
-            superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
+            superatom_cluster_size_ = Pair2D::superatom_option_cluster_size(comm, opts.superatom.cluster_size);
         }
-        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_, opts);
         if (use_libri_backend) {
             auto next = std::make_unique<PeriodicGW<double>>(ao_, aux_);
+            next->set_options(opts);
             next->use_gpu(gpu_requested_);
             next->use_libri(true);
             next->set_parallel(comm, positions, lattice, period);
@@ -103,6 +115,7 @@ public:
             block_gpu_.reset();
 #endif
             inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset();
+            resolved_options_ = opts;
             periodic_ = std::move(next);
             return;
         }
@@ -119,6 +132,7 @@ public:
             periodic_detail::require(comm,!selected_,
                                      "Multi-k GW requires the image-resolved atom-pair layout");
             auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
+            next->set_options(opts);
             next->use_gpu(gpu_requested_);
             next->use_libri(false);
             next->prefer_compact_gpu(prefer_compact_);
@@ -128,6 +142,7 @@ public:
             block_gpu_.reset();
 #endif
             inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset();
+            resolved_options_ = opts;
             periodic_=std::move(next);
             return;
         }
@@ -147,6 +162,7 @@ public:
         layout_.reset();
         axes_.reset();
         GW_AtomPair::set_parallel(comm, positions, lattice, period);
+        resolved_options_ = opts;
         if (selected_) {
             axes_ = std::make_unique<Block2D::BasisAxes>(*grid_, ao_, aux_);
             layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
@@ -159,27 +175,23 @@ public:
             if (!selected_ && grid_->size() > 1) {
                 int enabled = 0;
                 if (grid_->rank() == 0) {
-                    const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
+                    const auto pair_mode = opts.gamma_gw.mpi_dense_pair;
                     const bool supported = Pair2D::supports_mpi_dense_pair(*grid_, ao_, aux_);
-                    // Decide once on the setup rank. An explicit 0 disables both MPI routes.
-                    if ((!opt || std::string_view(opt) == "1") && !aux_.empty() &&
+                    // Decide once on the setup rank. Off disables both MPI routes.
+                    if (pair_mode != gdla::GammaDensePairMode::Off && !aux_.empty() &&
                         std::any_of(aux_.begin(), aux_.end(), [&](const auto& e) {
                             return e.second != aux_.begin()->second;
                         }))
                         enabled = static_cast<int>(PairMode::Mixed);
-                    else if (supported && !opt)
+                    else if (supported && pair_mode == gdla::GammaDensePairMode::Auto)
                         enabled = static_cast<int>(PairMode::Automatic);
-                    if (supported && opt && std::string_view(opt) == "1")
+                    if (supported && pair_mode == gdla::GammaDensePairMode::On)
                         enabled = static_cast<int>(PairMode::Enabled);
                 }
                 MPI_Bcast(&enabled, 1, MPI_INT, 0, grid_->comm());
                 mpi_dense_pair_ = static_cast<PairMode>(enabled);
                 if (mpi_dense_pair_ == PairMode::Automatic || mpi_dense_pair_ == PairMode::Enabled) {
-                    int cache = 0;
-                    if (grid_->rank() == 0) {
-                        const char* value = std::getenv("GDLA_MPI_DENSE_CACHE_C");
-                        cache = !value || std::string_view(value) == "1";
-                    }
+                    int cache = opts.gamma_gw.mpi_dense_cache_c ? 1 : 0;
                     MPI_Bcast(&cache, 1, MPI_INT, 0, grid_->comm());
                     mpi_dense_cache_enabled_ = cache != 0;
                 }
@@ -319,6 +331,7 @@ public:
     bool try_cal_Sigmas_pair(const std::string& c_name, const std::string& w_name,
                              const std::array<std::string,2>& g_names, std::array<Native,2>& result) {
         if (periodic_) return periodic_->try_cal_Sigmas_pair(c_name,w_name,g_names,result);
+        gdla::detail::ScopedOptions scope(resolved_options_);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (!can_try_Sigmas_pair()) return false;
         const auto& c = field("Cs_" + c_name);
@@ -369,6 +382,7 @@ public:
             Sigmas=std::move(periodic_->Sigmas);
             return;
         }
+        gdla::detail::ScopedOptions scope(resolved_options_);
         if (!layout_ && !gpu_requested_) return GW_AtomPair::cal_Sigmas(suffix);
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto w = inputs_.find("Ws_" + suffix[1]);
@@ -402,6 +416,8 @@ public:
 
 private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::optional<bool> libri_requested_;
     bool selected_ = false, force_periodic_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;

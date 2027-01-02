@@ -15,19 +15,15 @@ std::optional<DenseChi0Plan> dense_chi0_plan(const Grid &grid, const Sizes &ao, 
     std::array<int, 6> options{0, 0, 0, 1, 0, 0};
     auto &mode = options[0];
     if (grid.rank() == 0) {
-        if (const char *value = std::getenv("GDLA_DENSE_CHI0")) {
-            if (std::string_view(value) == "1") mode = 1;
-            if (std::string_view(value) == "2") mode = 2;
-            if (std::string_view(value) == "3") mode = 3;
-        }
-        options[1] = experiment_flag("GDLA_CHI0_TRIANGLE");
+        const auto chi_opts = gdla::detail::active_options().gamma_chi0;
+        if (chi_opts.dense_mode >= 1 && chi_opts.dense_mode <= 3) mode = chi_opts.dense_mode;
+        options[1] = chi_opts.triangle ? 1 : 0;
         if (mode == static_cast<int>(Chi0DirectMode::AtomPairDevice)) {
-            options[2] = experiment_flag("GDLA_CHI0_CACHE");
-            options[4] = experiment_flag("GDLA_CHI0_REUSE_Y");
-            options[5] = experiment_flag("GDLA_CHI0_PACK_OUTPUT");
-            if (const char *value = std::getenv("GDLA_CHI0_J_GROUP")) {
-                for (int width : {2, 4, 8})
-                    if (std::to_string(width) == value) options[3] = width;
+            options[2] = chi_opts.cache ? 1 : 0;
+            options[4] = chi_opts.reuse_y ? 1 : 0;
+            options[5] = chi_opts.pack_output ? 1 : 0;
+            if (chi_opts.j_group == 2 || chi_opts.j_group == 4 || chi_opts.j_group == 8) {
+                options[3] = chi_opts.j_group;
             }
         }
     }

@@ -755,21 +755,13 @@ public:
     }
 };
 
-// Words of T in the buffer budget named by the environment variable, given
-// in MiB (fractions allowed), or fallback_mib when it is unset. The whole
-// value must be a finite positive number. A budget beyond 2^62 words is
-// clamped there, and any positive budget holds at least one word.
-// set_parallel parses the budgets inside its failure agreement.
+// Words of T in the configured MiB buffer budget (fractions allowed).
+// Must be a finite positive number. A budget beyond 2^62 words is clamped
+// there, and any positive budget holds at least one word.
 template<class T>
-std::size_t chi_budget_words(const char* name,double fallback_mib) {
-    double mib=fallback_mib;
-    if (const char* value=std::getenv(name)) {
-        char* end=nullptr;
-        errno=0;
-        mib=std::strtod(value,&end);
-        if (end==value || *end!='\0' || errno==ERANGE || !std::isfinite(mib) || !(mib>0))
-            throw std::invalid_argument(std::string(name)+" must be a finite positive number of MiB");
-    }
+std::size_t chi_budget_words(double mib,const char* name) {
+    if (!std::isfinite(mib) || !(mib>0))
+        throw std::invalid_argument(std::string(name)+" must be a finite positive number of MiB");
     constexpr double most=4611686018427387904.0;  // 2^62
     const double words=mib*(1024.0*1024.0/double(sizeof(T)));
     return words>=most ? std::size_t(most) : std::max<std::size_t>(1,std::size_t(words));

@@ -1512,7 +1512,14 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     try {
         require(provided >= MPI_THREAD_FUNNELED, "MPI_THREAD_FUNNELED required");
-        const auto config = gdla::test::backend_args(argc, argv);
+        gdla::Options cli_opts;
+        std::vector<char*> filtered{argv[0]};
+        for (int arg = 1; arg < argc; ++arg) {
+            if (std::string_view(argv[arg]) == "--compact") cli_opts.periodic_gw.compact_gpu = true;
+            else filtered.push_back(argv[arg]);
+        }
+        gdla::ScopedDefaultOptions cli_guard(cli_opts);
+        const auto config = gdla::test::backend_args(static_cast<int>(filtered.size()), filtered.data());
         const bool use_gpu = config.on_device();
         const int rows = (size % 2 == 0) ? 2 : 1;
         const int cols = size / rows;

@@ -4,6 +4,7 @@
 #include "periodic_gpu_context.hpp"
 #include <ddla/ddla_vector.h>
 #include <gdla/gdla_config.h>
+#include <gdla/options.hpp>
 #include <algorithm>
 #include <array>
 #include <complex>
@@ -31,23 +32,22 @@ void launch_periodic_batched_gemm(
     void (*run_main)(void*, const std::uint8_t*, std::size_t), void* run_main_ctx);
 #endif
 
-// Selects the heterogeneous BatchGemm backend: explicit LIBGDLA_PERIODIC_GW_BATCH
-// ("batched" or "vbatched"), otherwise the backend-calibrated default (HIP: batched,
-// CUDA: vbatched).
+// Selects the heterogeneous BatchGemm backend from Options::periodic_gw.batch_mode,
+// otherwise the backend-calibrated default (HIP: batched, CUDA: vbatched).
 inline bool periodic_batch_use_vbatched() {
-    const char* raw = std::getenv("LIBGDLA_PERIODIC_GW_BATCH");
-    if (!raw || !*raw) {
+    switch (gdla::detail::active_options().periodic_gw.batch_mode) {
+    case gdla::PeriodicBatchMode::Auto:
 #if GDLA_HAS_CHI0_KERNELS
         return periodic_batch_default_vbatched();
 #else
         return false;
 #endif
+    case gdla::PeriodicBatchMode::Batched:
+        return false;
+    case gdla::PeriodicBatchMode::VBatched:
+        return true;
     }
-    const std::string mode(raw);
-    if (mode == "batched") return false;
-    if (mode == "vbatched") return true;
-    throw std::invalid_argument(
-        "Invalid LIBGDLA_PERIODIC_GW_BATCH='" + mode + "' (expected batched or vbatched)");
+    throw std::invalid_argument("Invalid Options::periodic_gw.batch_mode (expected Auto, Batched or VBatched)");
 }
 
 // Growth-only pinned host buffer backed by LibDDLA host allocation for async H2D DMA.

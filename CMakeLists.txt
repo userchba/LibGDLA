@@ -10,7 +10,7 @@ find_package(BLAS REQUIRED)
 find_path(LIBRI_INCLUDE_DIR RI/global/Tensor.hpp REQUIRED)
 find_path(CEREAL_INCLUDE_DIR cereal/cereal.hpp REQUIRED)
 
-add_library(gdla src/pgemm.cpp src/factor.cpp src/periodic_exx_plan.cpp src/indexed_exx_plan.cpp src/periodic_gw_balance.cpp
+add_library(gdla src/options.cpp src/pgemm.cpp src/factor.cpp src/periodic_exx_plan.cpp src/indexed_exx_plan.cpp src/periodic_gw_balance.cpp
     src/periodic_local_exchange.cpp)
 set_target_properties(gdla PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(gdla::gdla ALIAS gdla)

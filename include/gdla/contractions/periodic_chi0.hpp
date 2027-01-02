@@ -98,6 +98,15 @@ public:
     Native chi0s;
     PeriodicPolarizability()=default;
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
+    void set_options(const gdla::Options& opts) {
+        if (comm_ || libri_active_)
+            throw std::logic_error("Configure periodic chi0 options before set_parallel");
+        explicit_options_=opts;
+    }
+    gdla::Options options() const {
+        if (explicit_options_) return *explicit_options_;
+        return (comm_ || libri_active_) ? resolved_options_ : gdla::default_options();
+    }
     void use_libri(bool enabled=true) {
         if (comm_ || libri_active_)
             throw std::logic_error("Select the LibRI backend before set_parallel");
@@ -161,13 +170,16 @@ public:
     const Dispatch& last_dispatch() const { return dispatch_; }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>& lattice,Cell period) {
         using namespace periodic_detail;
-        const bool use_libri_backend=libri_detail::resolve_use_libri(comm,libri_requested_);
+        const gdla::Options opts=explicit_options_ ? *explicit_options_ : gdla::default_options();
+        gdla::detail::ScopedOptions scope(opts);
+        const bool use_libri_backend=libri_detail::resolve_use_libri(comm,libri_requested_,opts);
         if (use_libri_backend) {
 #if GDLA_HAS_LIBRI_BACKEND
             auto next=std::make_unique<libri_detail::RpaBackend<T>>();
             next->set_parallel(comm,atoms,lattice,period,ao_,gpu_);
             libri_=std::move(next);
             libri_active_=true;
+            resolved_options_=opts;
             blas_.reset();
             comm_.reset();
 #if DDLA_HAS_GPU
@@ -196,22 +208,30 @@ public:
             // The CPU exchanges X through host MPI. The GPU exchanges device
             // buffers, so shared X is its default only when the build has a
             // device transport for X.
-            const char* fallback=!gpu_ || GDLA_HAS_SHARED_X ? "shared-x" : "atom-pair";
-            const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_LAYOUT");
-            const std::string_view value(mode ? mode : fallback);
-            ok=ok && (value=="atom-pair" || value=="local-y" || value=="shared-x");
-            shared_x=value=="shared-x";
+            auto mode=opts.periodic_chi0.layout;
+            if (mode==gdla::PeriodicChi0Layout::Auto) {
+                mode=(!gpu_ || GDLA_HAS_SHARED_X) ? gdla::PeriodicChi0Layout::SharedX
+                                                  : gdla::PeriodicChi0Layout::AtomPair;
+            }
+            ok=ok && (mode==gdla::PeriodicChi0Layout::AtomPair ||
+                      mode==gdla::PeriodicChi0Layout::LocalY ||
+                      mode==gdla::PeriodicChi0Layout::SharedX);
+            shared_x=mode==gdla::PeriodicChi0Layout::SharedX;
             translation_grid=shared_x;
-            local_y=value=="local-y";
+            local_y=mode==gdla::PeriodicChi0Layout::LocalY;
         }
         Mirror mirror=symmetry_;
         if (mirror==Mirror::unset) {
-            mirror=Mirror::off;
-            if (const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_SYMMETRY")) {
-                const std::string_view value(mode);
-                ok=ok && (value=="off" || value=="transpose" || value=="hermitian");
-                mirror=value=="transpose" ? Mirror::transpose :
-                       value=="hermitian" ? Mirror::hermitian : Mirror::off;
+            switch (opts.periodic_chi0.symmetry) {
+            case gdla::PeriodicChi0Symmetry::Auto:
+            case gdla::PeriodicChi0Symmetry::Off:
+                mirror=Mirror::off; break;
+            case gdla::PeriodicChi0Symmetry::Transpose:
+                mirror=Mirror::transpose; break;
+            case gdla::PeriodicChi0Symmetry::Hermitian:
+                mirror=Mirror::hermitian; break;
+            default:
+                ok=false; mirror=Mirror::off; break;
             }
         }
         // A real Hermitian matrix is symmetric, so real T has one mirror relation.
@@ -224,13 +244,13 @@ public:
             // Memory budgets of the active backend, in words of T. A malformed
             // value throws here, inside the agreement.
             if (gpu_) {
-                device_x_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",2048);
-                device_out_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",1024);
+                device_x_words=chi_budget_words<T>(opts.periodic_chi0.device_x_mib,"Options::periodic_chi0.device_x_mib");
+                device_out_words=chi_budget_words<T>(opts.periodic_chi0.device_out_mib,"Options::periodic_chi0.device_out_mib");
             } else {
-                x_round_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",1024);
+                x_round_words=chi_budget_words<T>(opts.periodic_chi0.x_round_mib,"Options::periodic_chi0.x_round_mib");
             }
             // The memory report is collective, so every rank must agree on it.
-            memory_report=std::getenv("LIBGDLA_CHI0_MEMORY")!=nullptr;
+            memory_report=opts.periodic_chi0.memory_report;
             spec={period[0],period[1],period[2],int(gpu_)};
             for (auto n:period) ok=ok && n>0;
             for (auto [a,n]:ao_) {
@@ -291,6 +311,7 @@ public:
         device_closures_.reset();
 #endif
         blas_=std::move(blas); comm_=std::move(next); period_=period;
+        resolved_options_=opts;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         mirror_=mirror; dispatch_={}; path_={};
         plan_.reset(); plan_stats_={};
@@ -460,6 +481,7 @@ private:
     void calculate(const std::array<std::string,3>& names,bool check_spinor) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
+        gdla::detail::ScopedOptions scope(resolved_options_);
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
         auto& c_input=cs_.at(names[0]);
@@ -1086,8 +1108,7 @@ private:
     // the left layout. The GPU builds its right layout on the device.
     bool keep_right_c() const {
         if (blas_->uses_gpu()) return false;
-        const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_C");
-        return !(mode && std::string_view(mode)=="left");
+        return resolved_options_.periodic_chi0.coeff_storage != gdla::PeriodicChi0CoeffStorage::LeftOnly;
     }
     static int thread_count() {
 #ifdef _OPENMP
@@ -1253,6 +1274,8 @@ private:
 #endif
 
     Basis ao_,aux_;
+    std::optional<gdla::Options> explicit_options_;
+    gdla::Options resolved_options_{};
     std::optional<bool> libri_requested_;
     bool libri_active_=false;
 #if GDLA_HAS_LIBRI_BACKEND

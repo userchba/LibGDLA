@@ -1,10 +1,13 @@
 # Choosing a tensor contraction path
 
-Start with the row that matches the operation and cell. Set the same options
-on every rank before `set_parallel`. Repeat setup with a fresh solver for each
-comparison. An application that chooses a layout or symmetry explicitly can
-override the environment. These are LibGDLA controls. Check that the host
-application actually calls the corresponding LibGDLA solver.
+Start with the row that matches the operation and cell. Configure options
+programmatically via `gdla::Options` (`<gdla/options.hpp>`), passing the same
+options on every rank to `solver.set_options(opts)` before `set_parallel` (or
+via `gdla::set_default_options(opts)`). Repeat setup with a fresh solver for
+each comparison. An application that chooses a layout or symmetry via explicit
+setter methods overrides the corresponding `gdla::Options` fields. These are
+LibGDLA controls. Check that the host application actually calls the
+corresponding LibGDLA solver.
 
 | Workload | First comparison | What to check |
 |---|---|---|
@@ -115,11 +118,11 @@ part of every round and the ranks gather it. A GPU rank produces X in
 batches that fit its device budget, with or without shared X. See
 [memory budgets](#memory-budgets).
 
-| `LIBGDLA_PERIODIC_CHI0_LAYOUT` | When to try it | Constraint or cost |
+| `opts.periodic_chi0.layout` (`gdla::PeriodicChi0Layout`) | When to try it | Constraint or cost |
 |---|---|---|
-| `atom-pair` | Establish a reference with atom-pair ownership and no X exchange. | Ranks can repeat work. This is the GPU default without an X transport. |
-| `local-y` | Keep that ownership and form Y only for local outputs. Try this when shared X costs too much memory or communication. | X is still computed locally. |
-| `shared-x` | Spread translations across ranks when many outputs reuse X. This is the CPU default and the GPU default with `GDLA_HAS_SHARED_X=1`. | A GPU build without device transport for X rejects an explicit request at setup. |
+| `AtomPair` | Establish a reference with atom-pair ownership and no X exchange. | Ranks can repeat work. This is the GPU default without an X transport. |
+| `LocalY` | Keep that ownership and form Y only for local outputs. Try this when shared X costs too much memory or communication. | X is still computed locally. |
+| `SharedX` | Spread translations across ranks when many outputs reuse X. This is the CPU default and the GPU default with `GDLA_HAS_SHARED_X=1`. | A GPU build without device transport for X rejects an explicit request at setup. |
 
 **GPU build.** Check for `GDLA_HAS_SHARED_X=1` in `gdla/gdla_config.h`.
 [CMake](../cmake/AtomPairGPU.cmake) checks for both `ddlaBroadcast` and
@@ -132,15 +135,16 @@ enable shared X.
   (HIP). Build LibDDLA with `DDLA_USE_CCL=ON` and verify `DDLA_HAS_CCL=1`
   in `ddla/ddla_config.h`.
 
-Compare `local-y` and `shared-x` in separate launches of the same application.
-Remove any explicit layout and symmetry selections in the caller first.
+Compare `LocalY` and `SharedX` in separate fresh solvers.
+Remove any explicit layout and symmetry setter calls in the caller first.
 
-```bash
-export LIBGDLA_PERIODIC_CHI0_SYMMETRY=off
-export LIBGDLA_PERIODIC_CHI0_LAYOUT=local-y
-# Run the application and record time and peak memory.
-export LIBGDLA_PERIODIC_CHI0_LAYOUT=shared-x
-# Repeat if the build supports this layout.
+```cpp
+gdla::Options opts = gdla::default_options();
+opts.periodic_chi0.symmetry = gdla::PeriodicChi0Symmetry::Off;
+opts.periodic_chi0.layout = gdla::PeriodicChi0Layout::LocalY;
+solver.set_options(opts);
+// Run and record time and peak memory, then repeat with SharedX on a fresh solver:
+opts.periodic_chi0.layout = gdla::PeriodicChi0Layout::SharedX;
 ```
 
 The API choices for `atom-pair`, `local-y` and `shared-x` are
@@ -174,15 +178,15 @@ used the defaults; the 32- and 64-atom cells raised the output budget. `set_para
 Each must be a finite positive number of MiB, or `set_parallel` throws on
 every rank. Every rank uses the smallest value set on any rank.
 
-| Variable | Default | Effect |
+| Field (`opts.periodic_chi0.*`) | Default | Effect |
 |---|---|---|
-| `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` | 1024 | Caps one CPU round of X. A translation larger than a round is split between its tiles, one partner atom at a time, so every round still feeds every output. Only a single X tile larger than the budget makes a round exceed it. Smaller rounds lower peak memory and add exchanges. |
-| `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` | 2048 | Caps the GPU arena of X and Y. Each X batch leaves room for Y: one atom pair's with translation-grid and local-y, the rank's whole Y with atom-pair. |
-| `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` | 1024 | Holds the outputs a rank owns on the device. Only outputs that get a term are planned, and the translation-grid planner prefers owners that fit. If no candidate fits, `cal_chi0s` throws on every rank and keeps the previous χ₀. The MgO 32- and 64-atom cells on four DCUs needed 2048 and 4096 MiB. |
-| `LIBGDLA_PERIODIC_CHI0_C=left` | unset | Keeps one packed C layout on a CPU rank and gathers right-hand windows per neighbour. Saves one copy of C; MgO k888 took 2.6% longer. |
+| `x_round_mib` | 1024.0 | Caps one CPU round of X. A translation larger than a round is split between its tiles, one partner atom at a time, so every round still feeds every output. Only a single X tile larger than the budget makes a round exceed it. Smaller rounds lower peak memory and add exchanges. |
+| `device_x_mib` | 2048.0 | Caps the GPU arena of X and Y. Each X batch leaves room for Y: one atom pair's with translation-grid and local-y, the rank's whole Y with atom-pair. |
+| `device_out_mib` | 1024.0 | Holds the outputs a rank owns on the device. Only outputs that get a term are planned, and the translation-grid planner prefers owners that fit. If no candidate fits, `cal_chi0s` throws on every rank and keeps the previous χ₀. The MgO 32- and 64-atom cells on four DCUs needed 2048 and 4096 MiB. |
+| `coeff_storage` | `Both` | Setting `PeriodicChi0CoeffStorage::LeftOnly` keeps one packed C layout on a CPU rank and gathers right-hand windows per neighbour. Saves one copy of C; MgO k888 took 2.6% longer. |
 
-To see where memory goes, set `LIBGDLA_CHI0_MEMORY` on every rank before
-`set_parallel`; `set_parallel` throws if only some ranks set it. Each call
+To see where memory goes, set `opts.periodic_chi0.memory_report = true` on every rank before
+`set_parallel`; `set_parallel` throws if only some ranks enable it. Each call
 then prints on standard error the peak bytes of each internal buffer class
 over the ranks, stage times, and the timeline of the rank with the largest
 host peak. With NCCL or RCCL the report waits for each X exchange, so its
@@ -260,7 +264,7 @@ and its template consumers together when adding this API.
 
 ### When is mirroring valid?
 
-Keep `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` (default) unless **each sign**
+Keep `opts.periodic_chi0.symmetry = PeriodicChi0Symmetry::Off` (or `Auto`, default) unless **each sign**
 satisfies the chosen relation at **every time point** after folding and
 screening. If input construction does not guarantee it, verify both fields
 before each contraction. Check the retained keys and block values against
@@ -387,11 +391,11 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   constructor argument, e.g. `PeriodicGW<double> gw(ao, aux, 64)`.
   Compare memory and time with the default. Avoid oversubscribing cores
   when several output blocks already run in parallel.
-  For multi-rank CPU PeriodicGW, `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB`
+  For multi-rank CPU PeriodicGW, `opts.periodic_gw.cpu_cache_mib`
   controls the per-rank budget for immutable remote operands retained
-  between panels in a stage. The default is 512 MiB times the smallest
+  between panels in a stage. The default (`std::nullopt`) is 512 MiB times the smallest
   OpenMP team of all ranks, so the node total does not depend on the rank
-  layout. Set it to 0 for a comparison with temporary receives only. The
+  layout. Set it to `0` for a comparison with temporary receives only. The
   setting must match across ranks at `set_parallel`.
   Paired calls can [stage a full exchange](#cpu-paired-gw).
   With panel-by-panel exchange each sender gets an equal share. The receiver
@@ -405,7 +409,7 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   other allocations. An explicit positive panel size replaces automatic
   sizing. Try smaller panels if scratch space limits the run.
 - Periodic GPU GW requires device residency. Leave
-  `LIBGDLA_PERIODIC_DEVICE_RESIDENCY` unset. Setting it to `0` is rejected.
+  `opts.periodic_gw.device_residency = true` (default). Setting it to `false` is rejected.
   Multiple ranks require a CCL-enabled LibDDLA even with GPU-aware MPI.
   Reuse unchanged fields across calls. Replacing a field invalidates its
   cached remote blocks.
@@ -455,7 +459,7 @@ if (!gw.try_cal_Sigmas_pair("", "", names, sigma)) {
 }
 ```
 
-Pairing is enabled on CPU by default. Set `LIBGDLA_PERIODIC_GW_PAIR=0`
+Pairing is enabled on CPU by default. Set `opts.periodic_gw.pair = false`
 on all ranks before setup to disable it. The call returns false without
 changing either output if disabled or if the two screened G directories
 are empty, missing or different. On success the array follows G name
@@ -494,7 +498,7 @@ default is 32 terms with retention between exchanges. An explicit
 constructor width applies to both paths but rules out several exchanges.
 
 For example, with four MPI ranks per node,
-`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB=8192` allows up to 32 GiB per node
+`opts.periodic_gw.cpu_cache_mib = 8192` allows up to 32 GiB per node
 for retained inputs. Account for the other application allocations and
 MPI buffers separately. Compare both wall time and the node high-water
 mark with the default on the same input.
@@ -505,8 +509,8 @@ absolute entry exceeds 16 times the upper median for the central atom.
 CPU also checks work and workspace for skewed dimensions. Reassociation
 can change rounding relative to two separate calls.
 
-Set `LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE=1` on all ranks before setup to
-try transpose reconstruction for paired real CPU GW. The default is 0.
+Set `opts.periodic_gw.cpu_transpose = true` on all ranks before setup to
+try transpose reconstruction for paired real CPU GW. The default is `false`.
 Both signed G fields and W must have complete reversed keys and satisfy
 the transpose relation after screening. The maximum absolute residual
 for each field must be at most 64 double-precision epsilons times its
@@ -555,7 +559,7 @@ tiling that receives the least. Close22 also visits W by cell rather than
 by atom pair. Ranks that own different pairs then compute similar
 products between two exchanges instead of waiting for each other.
 Receive buffers are freed before the next exchange, so they stay within
-`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512 per OpenMP
+`opts.periodic_gw.cpu_cache_mib` per rank (default 512 per OpenMP
 thread). A larger budget reduces repeated transfers. If even one local
 panel per exchange exceeds the budget, or the budget is 0, the stage keeps
 32-term panels with one exchange each. An explicit constructor width also
@@ -564,38 +568,26 @@ keeps the panel-by-panel exchange.
 ## Gamma polarizability on GPUs
 
 These controls apply to real FP64 `Polarizability` with native GPU kernels.
-Start with `GDLA_DENSE_CHI0=0` (tiled). Set `GDLA_DENSE_CHI0_AUDIT=1` for a
+Start with `opts.gamma_chi0.dense_mode = 0` (tiled). Set `opts.diagnostics.dense_chi0_audit = true` for a
 diagnostic run. Look for `GDLA_TILED_CHI0` or `GDLA_DENSE_CHI0` and its
 actual `mode`.
 
-Try `GDLA_DENSE_CHI0=3` for dense half-products with atom-pair closures.
+Try `opts.gamma_chi0.dense_mode = 3` for dense half-products with atom-pair closures.
 Each atom must have the same orbital count (1–13) and the same auxiliary
 count (1–61). The atom count must be at least the larger grid dimension
 and at most 256. Other shapes fall back to tiled execution. Modes 1 and 2
 are comparison paths with a dense and an atom-pair direct term respectively.
 Neither enables mode 3's cache, grouping, reuse or packing controls.
 
-| Option | Try it when | Activation check or limitation |
+| Option (`opts.gamma_chi0.*`) | Try it when | Activation check or limitation |
 |---|---|---|
-| `GDLA_CHI0_TRIANGLE=1` | Both signed G fields are nearly transpose symmetric. Works in tiled mode and mode 3. | The solver checks keys, residuals and an error bound at each time. If a check fails it computes both orientations. Look for `GDLA_CHI0_TRIANGLE active=1`. |
-| `GDLA_CHI0_CACHE=1` | Mode 3 reuses C across times on the same grid. | Retains device panels and a host copy. Look for `hit=1` on a later call. Compare peak memory. |
-| `GDLA_CHI0_J_GROUP` | Mode 3 has many small direct products. Compare widths 2, 4 and 8 against 1. | Other values use 1. Check `width=` for grouped runs. Wider groups change temporary storage. |
-| `GDLA_CHI0_REUSE_Y=1` | Single-rank mode 3 with triangle enabled. | Reusing reversed X requires the tighter combined error bound. Check `GDLA_CHI0_REUSE_Y active=1`. |
-| `GDLA_CHI0_PACK_OUTPUT=1` | Download cost matters and mode 3 actually uses the triangle. | HIP or single-rank CUDA only. Look for `GDLA_CHI0_PACK_OUTPUT active=1`. |
+| `triangle = true` | Both signed G fields are nearly transpose symmetric. Works in tiled mode and mode 3. | The solver checks keys, residuals and an error bound at each time. If a check fails it computes both orientations. Look for `GDLA_CHI0_TRIANGLE active=1`. |
+| `cache = true` | Mode 3 reuses C across times on the same grid. | Retains device panels and a host copy. Look for `hit=1` on a later call. Compare peak memory. |
+| `j_group` | Mode 3 has many small direct products. Compare widths 2, 4 and 8 against 1. | Other values use 1. Check `width=` for grouped runs. Wider groups change temporary storage. |
+| `reuse_y = true` | Single-rank mode 3 with triangle enabled. | Reusing reversed X requires the tighter combined error bound. Check `GDLA_CHI0_REUSE_Y active=1`. |
+| `pack_output = true` | Download cost matters and mode 3 actually uses the triangle. | HIP or single-rank CUDA only. Look for `GDLA_CHI0_PACK_OUTPUT active=1`. |
 
-For a repeated time sweep with a uniform basis, replace `./run-chi0` with
-your launch script and save each run's output separately. Start with other
-tuning options unset. Use the literal value `1` for the boolean switches.
-
-```bash
-export GDLA_DENSE_CHI0_AUDIT=1
-GDLA_DENSE_CHI0=0 ./run-chi0 >tiled.log 2>&1
-export GDLA_DENSE_CHI0=3
-./run-chi0 >dense.log 2>&1     # Check for mode=3 before continuing
-export GDLA_CHI0_TRIANGLE=1
-./run-chi0 >triangle.log 2>&1  # Check active=1 at each time
-GDLA_CHI0_CACHE=1 ./run-chi0 >cache.log 2>&1
-```
+For a repeated time sweep with a uniform basis, start from default `gdla::Options`, enable `opts.diagnostics.dense_chi0_audit = true`, and step through `dense_mode = 0`, `dense_mode = 3`, `triangle = true`, and `cache = true` on fresh solvers while verifying each audit line (`mode=3`, `active=1`, `hit=1`).
 
 If the run stays tiled, skip the cache and grouping experiments. A triangle
 failure leaves no upper-only output to pack. See the
@@ -638,12 +630,12 @@ invalid inputs or runtime failures as errors.
 | GPU configuration | How to select it | Input requirements |
 |---|---|---|
 | One rank | `use_dense_blocks(ao, aux, block_size)` and `use_gpu()` | At most 128 atoms, exactly 13 orbitals and 61 auxiliary functions per atom, all pairs present in C, W and both G fields. |
-| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | At least as many atoms as the larger grid dimension. Local tiles and panels must fit the device index limits. Explicit pairing allows sparse keys. |
+| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `opts.gamma_gw.mpi_dense_pair = GammaDensePairMode::On` | At least as many atoms as the larger grid dimension. Local tiles and panels must fit the device index limits. Explicit pairing allows sparse keys. |
 | Multiple ranks, mixed auxiliary widths | `use_atom_pairs(ao, aux)` and `use_gpu()` | The two G fields have identical local keys after screening on every rank. The memory preflight must pass on all devices. |
 
-The default tries the guarded 13/61 route or a mixed-width pair on
-eligible grids. Set `GDLA_MPI_DENSE_PAIR=0` to disable both. Explicit
-`1` keeps the mixed-width memory and key checks. An explicitly selected
+The default (`GammaDensePairMode::Auto`) tries the guarded 13/61 route or a mixed-width pair on
+eligible grids. Set `opts.gamma_gw.mpi_dense_pair = GammaDensePairMode::Off` to disable both. Explicit
+`On` keeps the mixed-width memory and key checks. An explicitly selected
 super-atom layout takes precedence over either route.
 
 For mixed auxiliary widths, the two contractions share the reversed
@@ -653,24 +645,24 @@ preflight can decline the pair before either result is modified.
 Measure both signs together, including preparation. A shared product
 counts once when estimating executed work.
 
-For the multiple-rank 13/61 path, `GDLA_MPI_DENSE_CACHE_C` defaults to 1.
-Use `0` to compare per-call uploads when memory is tight or C changes often.
-Set `GDLA_DENSE22_AUDIT=1` to check `GDLA_MPI_DENSE_PAIR` and
-`GDLA_MPI_DENSE_C_CACHE rebuilt=`. `GDLA_MPI_DENSE_PANEL` defaults to 32
-atoms and accepts 1–128, identical on every rank. It also controls dense
+For the multiple-rank 13/61 path, `opts.gamma_gw.mpi_dense_cache_c` defaults to `true`.
+Use `false` to compare per-call uploads when memory is tight or C changes often.
+Set `opts.diagnostics.dense22_audit = true` to check `GDLA_MPI_DENSE_PAIR` and
+`GDLA_MPI_DENSE_C_CACHE rebuilt=`. `opts.gamma_gw.mpi_dense_panel` defaults to `0` (32
+atoms) and accepts 1–128, identical on every rank. It also controls dense
 Γ χ₀ panels. Start a separate run when changing it to avoid confounding
 the two measurements.
 
-On one rank, compare `GDLA_TERM22_DENSE=1` and `GDLA_H11_DENSE=1` separately
-on the paired path. `GDLA_TERM22_J_PANEL` (1–128) caps the dense 22 panel
-subject to available memory. For ordinary atom-pair GW, `GDLA_DENSE22_PANEL`
-(1–128, default off) requires the same complete single-rank shape above.
-`GDLA_DENSE22_X=1` requires an active panel. These controls target different
+On one rank, compare `opts.gamma_gw.term22_dense = true` and `opts.gamma_gw.h11_dense = true` separately
+on the paired path. `opts.gamma_gw.term22_j_panel` (1–128; 0 = auto) caps the dense 22 panel
+subject to available memory. For ordinary atom-pair GW, `opts.gamma_gw.dense22_panel`
+(1–128, default 0 = off) requires the same complete single-rank shape above.
+`opts.gamma_gw.dense22_x = true` requires an active panel. These controls target different
 calls. Look for `GDLA_DENSE22_ROUTE` to distinguish ordinary atom-pair
 execution from the automatic fixed-size path (`dense_fixed=1`).
 
 **Ordinary real Γ weighting on CUDA.** For uniform 13/61 inputs, set
-`GDLA_EXPERIMENT_WEIGHT_ALGO0=1` to request cuBLAS algorithm 0 for the second
+`opts.gamma_gw.experiment_weight_algo0 = true` to request cuBLAS algorithm 0 for the second
 both-centers multiply (FP64, TN, 13 × 13 × 793, beta one). This applies to
 ordinary atom-pair EXX and separate CWCG calls. The default is
 `DgemmBatched`, also used on HIP, on CUDA before 11 and when cuBLAS returns
@@ -679,11 +671,11 @@ ordinary atom-pair EXX and separate CWCG calls. The default is
 
 **Distributed dense pairing.** A completed `GDLA_MPI_DENSE_PAIR n=...`
 audit line means the two signs used a combined term-22 product that bypasses
-the above selection. Leave the three symmetry controls unset for automatic
+the above selection. Leave the three symmetry controls at their default (`true`) for automatic
 checks. On compatible grids the solver tests block-transpose symmetry of W
-and both signed G fields. Set `GDLA_TEST_SYMMETRIC_CWCG=0` to disable the
-mirrored closure, `GDLA_TEST_TRIANGULAR_TERM22=0` to disable both triangular
-closures, or `GDLA_TEST_TRIANGULAR_H11=0` to disable only triangular H11.
+and both signed G fields. Set `opts.gamma_gw.symmetric_cwcg = false` to disable the
+mirrored closure, `opts.gamma_gw.triangular_term22 = false` to disable both triangular
+closures, or `opts.gamma_gw.triangular_h11 = false` to disable only triangular H11.
 The automatic route requires 80% coverage in each field, or at least 60%
 in C with complete W and G fields, verified symmetry and both triangular
 closures. It also checks workspace on every rank.
@@ -694,7 +686,7 @@ closures. It also checks workspace on every rank.
    `GDLA_ENABLE_NCCL` (CUDA), `GDLA_ENABLE_RCCL` (HIP) or
    `GDLA_ENABLE_GPU_AWARE_MPI` with verified device-buffer MPI. When both
    transports are built, Γ defaults to MPI. Compare
-   `GDLA_GAMMA_GPU_TRANSPORT=ccl` only with the collective backend available.
+   `opts.gamma_gw.transport = gdla::GammaGpuTransport::CCL` only with the collective backend available.
 
    Check the separate transport requirements for [periodic χ₀](#periodic-polarizability)
    and [periodic GW](#periodic-gw).
@@ -722,12 +714,12 @@ closures. It also checks workspace on every rank.
 
 ### Memory-limited periodic GPU GW
 
-Set `LIBGDLA_PERIODIC_GW_COMPACT=1` on every MPI rank before parallel setup.
-This requires a HIP or CUDA kernel build. The default is 0. CPU GW is unchanged.
+Set `opts.periodic_gw.compact_gpu = true` on every MPI rank before parallel setup.
+This requires a HIP or CUDA kernel build. The default is `std::nullopt` (off unless `prefer_compact_gpu()` is called). CPU GW is unchanged.
 A caller can request compact execution for a single periodic solver with
 `prefer_compact_gpu()` before `set_parallel`. For example, LibRPA can use
 compact execution for EXX while preserving the GW setting in the same
-process. An explicit environment value of 0 or 1 takes precedence. Check
+process. An explicit `opts.periodic_gw.compact_gpu` (`true` or `false`) takes precedence. Check
 `uses_compact_gpu()` after setup for the effective layout.
 
 Compact execution stores one coefficient layout and reorders it on the DDLA
@@ -742,14 +734,14 @@ freeing W invalidates the halo even if the new keys match. A new plan,
 a failed contraction or completion of the reuse also drops it. Check
 `compact_profile().reused_w` and measure device peaks across both calls.
 
-Set `LIBGDLA_GW_KEEP_W=1` on all ranks before planning to extend this
+Set `opts.periodic_gw.keep_w = true` on all ranks before planning to extend this
 one-hit policy to multi-slice paired GPU rows without spinor checks.
 Only unfolded W is eligible for the extension. Each received halo must
 fit one slice and each device must still have at least 8 GiB and 25%
 free after the exchange. A failed memory query or a missing vote on any
 rank disables the extension. This check does not reserve scratch space.
 
-When `LIBGDLA_GW_KEEP_W=1` is active, set `LIBGDLA_GW_KEEP_SPINS=1`
+When `opts.periodic_gw.keep_w = true` is active, set `opts.periodic_gw.keep_spins = true`
 on every rank to keep the same unfolded multi-slice W halo after a hit.
 This can help consecutive spin channels sharing W. Replacing or freeing
 W, a failed solve or replanning invalidates the cache. Folded W and the
@@ -793,7 +785,7 @@ or a reduced symmetry sector retains direct evaluation. Inspect
 sign. Compare both spin calls including input setup and check `reused_w`
 on the second call.
 
-For restricted outputs set `LIBGDLA_GW_SECTOR_REAL_C=1` before supplying
+For restricted outputs set `opts.periodic_gw.sector_real_c = true` before supplying
 C on every rank. Paired complex GPU GW checks folded and screened C
 independently of the sector setter order. A missing vote, nonfinite value
 or nonzero imaginary part vetoes the new path globally. The sector-only
@@ -857,7 +849,7 @@ peak rose from 8.5 to 8.9 GiB (Slurm 23909983; 59.7 to 57.7 s again in
 #### Automatic compact GW placement
 
 Compact periodic GPU GW selects a layout when it builds a plan. Set
-`LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
+`opts.periodic_gw.layout` (`PeriodicGwLayout::Auto`, `Grid3D`, or `Row`) consistently on all ranks before `set_parallel`.
 The default `auto` considers rows only for complete G, W and output grids
 with at least two atoms. Normally each atom needs at least one rank.
 The budgeted planner can also schedule rows in waves (below). The full two-sign
@@ -927,7 +919,7 @@ exchange format before sending. Include this setup and the temporary
 complex row in memory measurements. See the [four-device Bi₂Se₃
 comparison](periodic-gw-bi2se3.md) for complete and replay measurements.
 
-Set `LIBGDLA_GW_RESIDENT_C=1` on all ranks to retain verified real C
+Set `opts.periodic_gw.resident_c = true` on all ranks to retain verified real C
 on multi-rank paired compact GPU row plans outside the two-pass case.
 This option does not classify C. It requires the complex FP64 backend,
 the real-product kernels and the existing dimension checks. Test the
@@ -960,7 +952,7 @@ tiles that way instead of packing every GEMM:
 
 Products with one real factor take half the FLOP of a complex GEMM and
 products of C and W a quarter. `compact_profile().real_cw` tells whether
-the last call used this path. Set `LIBGDLA_PERIODIC_REAL_CW=0` before
+the last call used this path. Set `opts.periodic_gw.real_cw = false` before
 supplying C and W to keep complex products; one rank is enough. Another
 contraction that reads the same inputs restores their complex values.
 
@@ -984,7 +976,7 @@ With 64 cells the first group assigns 80 blocks to each rank. Its first
 rank owns all 64 cells for the first partner and 16 for the next partner.
 
 Active symmetry sectors use the 3D distribution by default. An explicit
-`LIBGDLA_PERIODIC_GW_LAYOUT=row` on compact GPU GW also requests rows
+`opts.periodic_gw.layout = PeriodicGwLayout::Row` on compact GPU GW also requests rows
 for sector-restricted outputs. The sector mask still selects the same
 global keys. If the average owned bytes per rank in any output row
 already exceed the 1.25 limit with the usual groups, the planner tries
@@ -1085,7 +1077,7 @@ and owners. The paired path shares two products.
   output owner adds each contribution to its previous sum. The new
   grouping can change roundoff. Check `compact_profile().reversed_close12`
   and compare complex outputs by global key.
-  With `LIBGDLA_GW_BALANCE=1` on all ranks, multi-rank paired GPU rows
+  With `opts.periodic_gw.balance = true` on all ranks, multi-rank paired GPU rows
   using CCL can assign each right product and its Close12 work together.
   The planner matches whole bundles to ranks by estimated input footprint
   and weighted term counts. Sigma ownership stays fixed. This heuristic
@@ -1121,7 +1113,7 @@ exchange call fell from 20.0 s to 11.0 s. Close22 went from about 3,800
 batches of 9 terms each, at 0.49 TFLOP/s per DCU (7.0 s), to 140 batches
 taking 1.2 s.
 
-Set `LIBGDLA_GW_SHARED_SLICES=1` on all ranks to reuse each shared X
+Leave `opts.periodic_gw.shared_slices = true` (default) on all ranks to reuse each shared X
 slice for Close22 and Close21 of both signs before releasing it. This
 applies to multi-rank paired compact GPU rows with local Close22 and
 spinor checks disabled. Remote returns and single-slice calls retain
@@ -1152,7 +1144,7 @@ mesh with four DCUs, the exchange contractions took 133.9 s instead of
 the target system before adopting it.
 
 These operations can change the order of floating-point additions.
-Set `LIBGDLA_PERIODIC_GW_PAIR=0` on every rank before `set_parallel` to
+Set `opts.periodic_gw.pair = false` on every rank before `set_parallel` to
 disable pairing if device memory is tight. A mismatched G layout or a
 disabled pair returns false without changing the caller's array. Invoke
 the separate calls in that case, as in the example above.

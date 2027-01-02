@@ -276,16 +276,33 @@ int main(int argc,char** argv) {
     try {
         bool gpu = false, lifecycle = false, no_transport = false;
         auto pair_mode = DistributedPair::None;
+        gdla::Options opts;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string flag = argv[arg];
             if (flag == "--gpu") gpu = true;
             else if (flag == "--cache-lifecycle") lifecycle = true;
-            else if (flag == "--mpi-dense-pair") pair_mode = DistributedPair::Explicit;
-            else if (flag == "--mpi-dense-auto") pair_mode = DistributedPair::Automatic;
-            else if (flag == "--mpi-dense-disabled") pair_mode = DistributedPair::Disabled;
+            else if (flag == "--dense-pair-gemm") {
+                opts.gamma_gw.h11_dense = true;
+                opts.gamma_gw.term22_dense = true;
+                opts.gamma_gw.term22_j_panel = 2;
+            }
+            else if (flag == "--weight-algo0") opts.gamma_gw.experiment_weight_algo0 = true;
+            else if (flag == "--mpi-dense-pair") {
+                pair_mode = DistributedPair::Explicit;
+                opts.gamma_gw.mpi_dense_pair = gdla::GammaDensePairMode::On;
+            }
+            else if (flag == "--mpi-dense-auto") {
+                pair_mode = DistributedPair::Automatic;
+                opts.gamma_gw.mpi_dense_pair = gdla::GammaDensePairMode::Auto;
+            }
+            else if (flag == "--mpi-dense-disabled") {
+                pair_mode = DistributedPair::Disabled;
+                opts.gamma_gw.mpi_dense_pair = gdla::GammaDensePairMode::Off;
+            }
             else if (flag == "--expect-no-device-transport") no_transport = true;
             else throw std::invalid_argument("Unknown test argument " + flag);
         }
+        gdla::ScopedDefaultOptions guard(opts);
         if (no_transport) {
             int rejected = 0;
             try {

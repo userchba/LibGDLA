@@ -202,16 +202,6 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
     if (!(err < 1e-10)) throw std::runtime_error("EXX reference mismatch");
 }
 
-struct Setting {
-    const char* name;
-    std::optional<std::string> saved;
-    explicit Setting(const char* key) : name(key) {
-        if (auto value = std::getenv(name)) saved = value;
-    }
-    void set(const char* value) const { setenv(name, value, 1); }
-    ~Setting() { if (saved) set(saved->c_str()); else unsetenv(name); }
-};
-
 // An atom grid need not replicate a complete field. A change of the
 // consumer's keys or of its operand slot must invalidate a partial hit.
 void check_cpu_halo_coverage() {
@@ -242,10 +232,11 @@ void check_cpu_halo_coverage() {
 // An unrelated setter must not evict the other fields or retain a stale tile.
 void check_cpu_halos(int rank, int ranks) {
     if (ranks < 2) return;
-    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
-    for (const auto* value : {"-1", "1"}) {
-        cache.set(rank ? "0" : value);
+    for (int value : {-1, 1}) {
+        gdla::Options opts;
+        opts.periodic_exx.cpu_cache_mib = rank ? 0 : value;
         PeriodicEXX<> s(ao, aux);
+        s.set_options(opts);
         bool rejected = false;
         try { s.set_parallel(MPI_COMM_WORLD, positions, lattice, period); }
         catch (const std::exception&) { rejected = true; }
@@ -262,9 +253,11 @@ void check_cpu_halos(int rank, int ranks) {
         for (int i = 0; i < 3; ++i) data[i] = input(f, seed + i, scale);
         return data;
     };
-    auto run = [&](const char* mib, std::vector<double>& values) {
-        cache.set(mib);
+    auto run = [&](int mib, std::vector<double>& values) {
+        gdla::Options opts;
+        opts.periodic_exx.cpu_cache_mib = mib;
         PeriodicEXX<> s(ao, aux);
+        s.set_options(opts);
         auto setup = [&] {
             s.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
             s.set_Cs(input(C, 2, 1.));
@@ -315,8 +308,8 @@ void check_cpu_halos(int rank, int ranks) {
         return sends;
     };
     std::vector<double> ref, got;
-    const auto off = run("0", ref);
-    const auto on = run("1", got);
+    const auto off = run(0, ref);
+    const auto on = run(1, got);
     if (!rank) {
         std::cout << "CPU EXX sends (off/cold/warm/replace C/replace V) " << off[0];
         for (int i = 0; i < 4; ++i) std::cout << ' ' << on[i];
@@ -336,9 +329,10 @@ void check_cpu_halos(int rank, int ranks) {
 // Exercise policy changes without reinstalling or redistributing the inputs.
 void check_cpu_policy(int rank, int ranks) {
     if (ranks < 2) return;
-    Setting limit("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
-    limit.set("0");
+    gdla::Options opts;
+    opts.periodic_exx.cpu_cache_mib = 0;
     PeriodicEXX<> s(ao, aux);
+    s.set_options(opts);
     PeriodicEXX<>::CpuCache policy;
     policy.mib = 4; // The explicit setting takes precedence.
     s.set_cpu_cache(policy);
@@ -534,11 +528,9 @@ void check_node_exchange(int rank, int ranks) {
 // should carry neither X nor D. Each peer gets one packed D/K payload.
 void check_local_exchange(int rank, int ranks) {
     if (ranks < 2) return;
-    Setting local("LIBGDLA_PERIODIC_EXX_CPU_LOCAL");
-    Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
-    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
-    cache.set("16");
-    scratch.set("4");
+    gdla::Options base_opts;
+    base_opts.periodic_exx.cpu_cache_mib = 16;
+    base_opts.periodic_gw.cpu_cache_mib = 4;
     const int n = 7;
     Basis basis, fitting;
     std::map<int, Point> pos;
@@ -561,22 +553,32 @@ void check_local_exchange(int rank, int ranks) {
             init(d, {2,2});
         }
     }
-    local.set(rank ? "1" : "0");
-    PeriodicEXX<> inconsistent(basis, fitting);
-    bool rejected = false;
-    try { inconsistent.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1}); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    if (!rejected) throw std::runtime_error("Inconsistent local EXX mode accepted");
+    {
+        auto bad_opts = base_opts;
+        bad_opts.periodic_exx.cpu_local = rank ? gdla::PeriodicExxCpuLocal::On : gdla::PeriodicExxCpuLocal::Off;
+        PeriodicEXX<> inconsistent(basis, fitting);
+        inconsistent.set_options(bad_opts);
+        bool rejected = false;
+        try { inconsistent.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Inconsistent local EXX mode accepted");
+    }
 
-    auto setup = [&](auto& solver, const char* mode) {
-        local.set(mode);
-        solver.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1});
-        solver.set_Cs(c);
-        solver.set_Vs(v);
+    std::optional<PeriodicEXX<>> reference_opt, solver_opt;
+    auto init_solver = [&](std::optional<PeriodicEXX<>>& slot, gdla::PeriodicExxCpuLocal mode, int scratch_mib) {
+        auto opts = base_opts;
+        opts.periodic_exx.cpu_local = mode;
+        opts.periodic_gw.cpu_cache_mib = scratch_mib;
+        slot.emplace(basis, fitting);
+        slot->set_options(opts);
+        slot->set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1});
+        slot->set_Cs(c);
+        slot->set_Vs(v);
     };
-    PeriodicEXX<> reference(basis, fitting), solver(basis, fitting);
-    setup(reference, "0");
-    setup(solver, "1");
+    init_solver(reference_opt, gdla::PeriodicExxCpuLocal::Off, 4);
+    init_solver(solver_opt, gdla::PeriodicExxCpuLocal::On, 4);
+    auto& reference = *reference_opt;
+    auto& solver = *solver_opt;
     auto compare_local = [&](const auto& actual, const auto& expected) {
         if (actual.size() != expected.size()) throw std::runtime_error("Wrong local K rows");
         for (const auto& [a, row] : actual) {
@@ -654,11 +656,10 @@ void check_local_exchange(int rank, int ranks) {
             if (!(std::abs(solver.force[i].at(a) - value) < 1.e-10))
                 throw std::runtime_error("Incorrect local force contraction");
     }
-    scratch.set("0");
-    setup(solver, "1");
+    init_solver(solver_opt, gdla::PeriodicExxCpuLocal::On, 0);
     auto expected = reference.apply(d);
     density_words = partial_words = 0;
-    compare_local(solver.apply(d), expected);
+    compare_local(solver_opt->apply(d), expected);
     if (density_words || partial_words) throw std::runtime_error("CPU workspace limit ignored");
 }
 
@@ -667,13 +668,8 @@ void check_local_exchange(int rank, int ranks) {
 // skipping RightCG from sharing the remote X of Close22 and Close21.
 template<class T>
 void check_cpu_closures(int rank, int ranks) {
-    Setting cache("LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB");
-    Setting scratch("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
-    Setting mirror("LIBGDLA_PERIODIC_CPU_HERMITIAN");
-    Setting local("LIBGDLA_PERIODIC_EXX_CPU_LOCAL");
     // Isolate the original ordered panel traffic, including RightCG.
-    local.set("0");
-    cache.set("1");
+    auto local_mode = gdla::PeriodicExxCpuLocal::Off;
     Native<T> c, v, d;
     for (int r = rank; r < 7; r += ranks) {
         const int x = r - 3;
@@ -693,10 +689,14 @@ void check_cpu_closures(int rank, int ranks) {
     }
     int changed_cell = 0;
     using Values = std::array<T, 3 * 7 * 4>;
-    auto run = [&](const char* mib, const char* hermitian, Values& values) {
-        scratch.set(mib);
-        mirror.set(hermitian);
+    auto run = [&](int mib, bool hermitian, Values& values) {
+        gdla::Options opts;
+        opts.periodic_exx.cpu_cache_mib = 1;
+        opts.periodic_exx.cpu_local = local_mode;
+        opts.periodic_gw.cpu_cache_mib = mib;
+        opts.periodic_gw.cpu_hermitian = hermitian;
         PeriodicEXX<T> s({{0,2}}, {{0,3}});
+        s.set_options(opts);
         s.set_parallel(MPI_COMM_WORLD, {{0,{}}}, lattice, {7,1,1});
         s.set_Cs(c);
         s.set_Vs(v);
@@ -722,12 +722,12 @@ void check_cpu_closures(int rank, int ranks) {
         return sends;
     };
     Values ref{}, shared{}, checked{}, routed{}, mirrored{};
-    const auto direct = run("0", "0", ref);
-    const auto cached = run("1", "0", shared);
-    const auto reduced = run("1", "1", checked);
-    local.set("1");
-    const auto moved = run("1", "0", routed);
-    const auto probed = run("1", "1", mirrored);
+    const auto direct = run(0, false, ref);
+    const auto cached = run(1, false, shared);
+    const auto reduced = run(1, true, checked);
+    local_mode = gdla::PeriodicExxCpuLocal::On;
+    const auto moved = run(1, false, routed);
+    const auto probed = run(1, true, mirrored);
     // Step 1 fails on a self-adjoint key. Only the input distribution
     // should remain on tag 0, just as with mirror detection disabled.
     if (probed[7] != moved[7] || reduced[7] != cached[7])
@@ -736,8 +736,8 @@ void check_cpu_closures(int rank, int ranks) {
     // but the full check must still disable the Hermitian shortcut.
     changed_cell = 1;
     Values displaced{}, full{};
-    const auto unchecked = run("1", "0", full);
-    const auto cross = run("1", "1", displaced);
+    const auto unchecked = run(1, false, full);
+    const auto cross = run(1, true, displaced);
     if (ranks > 2 && cross[7] <= unchecked[7])
         throw std::runtime_error("Missing remote mirror checks");
     for (std::size_t i = 0; i < full.size(); ++i)
@@ -880,7 +880,15 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
         if (provided < MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI oracle requires MPI_THREAD_MULTIPLE");
-        bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        bool gpu = false;
+        gdla::Options cli_opts;
+        for (int arg = 1; arg < argc; ++arg) {
+            const std::string flag = argv[arg];
+            if (flag == "--gpu") gpu = true;
+            else if (flag == "--compact") cli_opts.periodic_gw.compact_gpu = true;
+            else throw std::invalid_argument("Unknown test argument " + flag);
+        }
+        gdla::ScopedDefaultOptions cli_guard(cli_opts);
         if (!gpu) {
             check_cpu_halo_coverage();
             check_exx_panels();

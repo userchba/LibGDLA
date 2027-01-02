@@ -317,19 +317,15 @@ void mpi_local_weighted(int cells, const double *w, double *field,
 }
 
 int mpi_dense_width(const Grid &grid, bool *fixed = nullptr) {
-    const char *value = std::getenv("GDLA_MPI_DENSE_PANEL");
-    int width = 32;
-    if (value) {
-        char *end = nullptr;
-        const long requested = std::strtol(value, &end, 10);
-        width = (end == value || *end || requested < 1 || requested > 128) ? 0 : int(requested);
-    }
+    const int requested = gdla::detail::active_options().gamma_gw.mpi_dense_panel;
+    const bool is_fixed = requested != 0;
+    const int width = !is_fixed ? 32 : ((requested < 1 || requested > 128) ? 0 : requested);
     // One reduction finds both width bounds and whether anybody fixed the width.
-    int options[]{width, -width, value != nullptr};
+    int options[]{width, -width, is_fixed ? 1 : 0};
     if (MPI_Allreduce(MPI_IN_PLACE, options, 3, MPI_INT, MPI_MAX, grid.comm()) != MPI_SUCCESS)
         throw std::runtime_error("MPI failed to select the Gamma CWCG panel width");
     if (!options[0] || options[0] != -options[1])
-        throw std::invalid_argument("GDLA_MPI_DENSE_PANEL must match on all ranks and be in [1,128]");
+        throw std::invalid_argument("Options::gamma_gw.mpi_dense_panel must match on all ranks and be 0 or in [1,128]");
     if (fixed) *fixed = options[2] != 0;
     return std::min(width, int(grid.atoms().size()));
 }

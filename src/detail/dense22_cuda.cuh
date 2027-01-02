@@ -1,6 +1,7 @@
 // Single-GPU real-Gamma CWCG term a0b0_a2b2, for uniform carbon DZP tiles.
 #pragma once
 #include "atom_pair_gpu_api.hpp"
+#include <gdla/options.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -113,8 +114,7 @@ class Timings {
 
 public:
     Timings() {
-        const char* value = std::getenv("GDLA_DENSE22_GPU_PROFILE");
-        enabled_ = value && std::strcmp(value, "1") == 0;
+        enabled_ = gdla::detail::active_options().diagnostics.dense22_gpu_profile;
     }
     void start(Stage stage, Stream stream) {
         if (!enabled_) return;

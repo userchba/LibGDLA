@@ -7,6 +7,7 @@
 #include "gw_placement.hpp"
 #include <memory>
 #include <gdla/gdla_config.h>
+#include <gdla/options.hpp>
 #if GDLA_HAS_CHI0_KERNELS
 #include "periodic_cg.hpp"
 #endif
@@ -1648,15 +1649,14 @@ public:
     const std::shared_ptr<const Directory>& output_owners() const { return output_owners_; }
     void plan(const Stores& stores,Directory left,Directory right,Directory h,Directory sigma,
               bool paired,bool row_layout,Verdict& verdict,bool check_pairs=false,bool shared_row=false) {
-        const char* balance_setting=std::getenv("LIBGDLA_GW_BALANCE");
-        int balance=balance_setting && std::string_view(balance_setting)=="1";
+        const auto opts=gdla::detail::active_options().periodic_gw;
+        int balance=opts.balance ? 1 : 0;
         if (paired && row_layout && !check_pairs && ranks_>1)
             MPI_Allreduce(MPI_IN_PLACE,&balance,1,MPI_INT,MPI_MIN,comm_);
         else balance=0;
         std::array<int,4> fits{};
         planned_=false;
-        const char* resident_setting=std::getenv("LIBGDLA_GW_RESIDENT_C");
-        int resident=resident_setting && std::string_view(resident_setting)=="1";
+        int resident=opts.resident_c ? 1 : 0;
         if (paired && row_layout && ranks_>1)
             MPI_Allreduce(MPI_IN_PLACE,&resident,1,MPI_INT,MPI_MIN,comm_);
         else resident=0;
@@ -1667,14 +1667,12 @@ public:
         skipped_.clear();
         omit_={};
         row_policy_=row_layout;
-        const char* keep_setting=std::getenv("LIBGDLA_GW_KEEP_W");
-        int keep=keep_setting && std::string_view(keep_setting)=="1";
+        int keep=opts.keep_w ? 1 : 0;
         if (paired && row_layout && !check_pairs && ranks_>1)
             MPI_Allreduce(MPI_IN_PLACE,&keep,1,MPI_INT,MPI_MIN,comm_);
         else keep=0;
         cache_halo_=keep!=0;
-        const char* spins_setting=std::getenv("LIBGDLA_GW_KEEP_SPINS");
-        int spins=spins_setting && std::string_view(spins_setting)=="1";
+        int spins=opts.keep_spins ? 1 : 0;
         if (cache_halo_)
             MPI_Allreduce(MPI_IN_PLACE,&spins,1,MPI_INT,MPI_MIN,comm_);
         else spins=0;
@@ -1858,8 +1856,7 @@ public:
             }
         });
         verdict.agree();
-        const char* shared_setting=std::getenv("LIBGDLA_GW_SHARED_SLICES");
-        int shared=!(shared_setting && std::string_view(shared_setting)=="0");
+        int shared=opts.shared_slices ? 1 : 0;
         if (paired && close22_.empty())
             MPI_Allreduce(MPI_IN_PLACE,&shared,1,MPI_INT,MPI_MIN,comm_);
         else shared=0;
