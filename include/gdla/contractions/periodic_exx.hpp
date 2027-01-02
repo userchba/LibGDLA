@@ -2,6 +2,8 @@
 // normalization belong to the application, as for raw_exchange().
 #pragma once
 #include "periodic_cwcg.hpp"
+#include "detail/libri_backend.hpp"
+#include <memory>
 #include <optional>
 
 namespace gdla::contractions {
@@ -28,29 +30,76 @@ public:
     using typename Core::XStars;
     using typename Core::CostWeights;
     using typename Core::PlacementCost;
-    using Core::use_gpu;
-    using Core::use_device_residency;
-    using Core::prefer_compact_gpu;
-    using Core::uses_compact_gpu;
-#if DDLA_HAS_GPU
-    using Core::compact_profile;
-#endif
     using Core::set_cost_model;
     using Core::calibrate_cost_model;
     using Core::last_plan;
     using Core::placement_cost;
-    using Core::local_input_bytes;
-
-    // Restriction and X rotations apply only to apply(). Energy, forces and
-    // stress are full traces and receive no symmetry multiplicities here.
-    using Core::set_symmetry;
-    using Core::set_x_stars;
     using Core::restored_x_blocks;
+
+    static constexpr bool has_libri_backend = libri_detail::available;
 
     using Gradient = std::array<Native, 3>;
     using Strain = std::array<Gradient, 3>;
 
+    PeriodicEXX() : Core({}, {}) {}
     explicit PeriodicEXX(Basis ao, Basis aux) : Core(std::move(ao), std::move(aux)) {}
+
+    void use_gpu(bool enabled = true) {
+        if (libri_active_) throw std::logic_error("Select the EXX backend before set_parallel");
+        Core::use_gpu(enabled);
+    }
+
+    void use_device_residency(bool enabled = true) {
+        if (libri_active_) throw std::logic_error("Select EXX device residency before set_parallel");
+        Core::use_device_residency(enabled);
+    }
+
+    void prefer_compact_gpu(bool enabled = true) {
+        if (libri_active_) throw std::logic_error("Select the periodic layout before set_parallel");
+        Core::prefer_compact_gpu(enabled);
+    }
+
+    bool uses_compact_gpu() const { return !libri_active_ && Core::uses_compact_gpu(); }
+
+    void use_libri(bool enabled = true) {
+        if (Core::comm_handle() != MPI_COMM_NULL || libri_active_) {
+            throw std::logic_error("Select the LibRI backend before set_parallel");
+        }
+        libri_requested_ = enabled;
+    }
+
+    bool using_libri() const noexcept { return libri_active_; }
+    bool libri_uses_gpu() const noexcept {
+#if GDLA_HAS_LIBRI_BACKEND
+        return libri_ && libri_->using_gpu();
+#else
+        return false;
+#endif
+    }
+
+    std::size_t local_input_bytes() const {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) return libri_->local_input_bytes();
+#endif
+        return Core::local_input_bytes();
+    }
+
+    // Restriction and X rotations apply only to apply(). Energy, forces and
+    // stress are full traces and receive no symmetry multiplicities here.
+    void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->set_symmetry(active, sectors);
+            return;
+        }
+#endif
+        Core::set_symmetry(active, sectors);
+    }
+
+    void set_x_stars(XStars stars) {
+        if (libri_active_) throw std::logic_error("EXX X stars are not supported by the LibRI backend");
+        Core::set_x_stars(std::move(stars));
+    }
 
     // Reuse remote CPU inputs across calls. An explicit per-rank MiB limit
     // overrides LIBGDLA_PERIODIC_EXX_CPU_CACHE_MIB (default 4096, zero disables).
@@ -62,13 +111,16 @@ public:
         std::optional<int> mib;
     };
 
+#if DDLA_HAS_GPU
+    using Core::compact_profile;
+#endif
     CpuCache cpu_cache() const { return cache_; }
 
     // Collective after set_parallel. Keeping the same limit preserves the
     // intersection of old and new fields, even for already installed inputs.
     // A limit change drops all remote copies. Owned tensors are unaffected.
     void set_cpu_cache(const CpuCache& config) {
-        if (Core::comm_handle() != MPI_COMM_NULL && !Core::using_gpu()) {
+        if (!libri_active_ && Core::comm_handle() != MPI_COMM_NULL && !Core::using_gpu()) {
             const auto handle = comm();
             Verdict verdict(handle);
             int mib = 0;
@@ -97,7 +149,30 @@ public:
     }
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
-                      const std::array<Position, 3>&, Cell period) {
+                      const std::array<Position, 3>& lattice, Cell period) {
+        const bool use_libri_backend = libri_detail::resolve_use_libri(comm, libri_requested_);
+        if (use_libri_backend) {
+#if GDLA_HAS_LIBRI_BACKEND
+            auto next = std::make_unique<libri_detail::ExxBackend<T>>();
+            next->set_parallel(comm, positions, lattice, period, ao_basis(), Core::using_gpu());
+            libri_ = std::move(next);
+            libri_active_ = true;
+            raw_ = {};
+            effective_.clear();
+            Hs.clear();
+            energy = T{};
+            force = {};
+            stress = Tile{};
+            dHs = {};
+            dHRs = {};
+            valid_ = pending_ = have_density_ = false;
+            return;
+#endif
+        }
+#if GDLA_HAS_LIBRI_BACKEND
+        libri_.reset();
+#endif
+        libri_active_ = false;
         Core::setup(comm, positions, period, /*allow_pair=*/false);
         raw_ = {};
         effective_.clear();
@@ -112,10 +187,16 @@ public:
     }
 
     void set_Cs(const Native& c, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_Cs(c, threshold); return; }
+#endif
         Core::set_Cs(c, threshold);
         invalidate();
     }
     void set_Vs(const Native& v, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_Vs(v, threshold); return; }
+#endif
         Core::set_Ws(v, threshold);
         invalidate();
     }
@@ -124,6 +205,12 @@ public:
     // G field shares C and V with SCF, but leaves D, Hs and any pending delta
     // intact. There is no outer density redistribution or energy reduction.
     Native apply(const Native& density, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            check_libri_threshold(threshold);
+            return libri_->apply(density, threshold);
+        }
+#endif
         check_threshold(threshold);
         const std::string tag = "response";
         Core::set_Gs(density, threshold, tag);
@@ -139,6 +226,13 @@ public:
     }
 
     void set_Ds(const Native& d, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            check_libri_threshold(threshold);
+            libri_->set_Ds(d, threshold);
+            return;
+        }
+#endif
         check_threshold(threshold);
         auto raw = collect(d, -1);
         auto screened = local_map(raw, threshold);
@@ -152,6 +246,13 @@ public:
     // The argument is the new *total* density. The difference is measured
     // against the accumulated screened density, including removed keys.
     void set_Ds_delta(const Native& d, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            check_libri_threshold(threshold);
+            libri_->set_Ds_delta(d, threshold);
+            return;
+        }
+#endif
         if (!valid_ || pending_) throw std::logic_error("Compute Hs with the current C, V and D before a delta");
         check_threshold(threshold);
         auto raw = collect(d, -1);
@@ -165,14 +266,40 @@ public:
         pending_ = true;
     }
 
-    void set_dCs(const Gradient& x, double threshold = 0) { derivatives(x, threshold, true); }
-    void set_dVs(const Gradient& x, double threshold = 0) { derivatives(x, threshold, false); }
-    void set_dCRs(const Strain& x, double threshold = 0) { derivatives(x, threshold, true); }
-    void set_dVRs(const Strain& x, double threshold = 0) { derivatives(x, threshold, false); }
+    void set_dCs(const Gradient& x, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_dCs(x, threshold); return; }
+#endif
+        derivatives(x, threshold, true);
+    }
+    void set_dVs(const Gradient& x, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_dVs(x, threshold); return; }
+#endif
+        derivatives(x, threshold, false);
+    }
+    void set_dCRs(const Strain& x, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_dCRs(x, threshold); return; }
+#endif
+        derivatives(x, threshold, true);
+    }
+    void set_dVRs(const Strain& x, double threshold = 0) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_dVRs(x, threshold); return; }
+#endif
+        derivatives(x, threshold, false);
+    }
 
     // Only a density increment needs to pin and accumulate into the old H.
     // The energy always uses the unscreened total density as the outer leg.
     void cal_Hs() {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_Hs(Hs, energy);
+            return;
+        }
+#endif
         check_density();
         Native next;
         if (pending_) {
@@ -193,12 +320,24 @@ public:
 
     // Keep dH only on request. Each endpoint uses its own output atom.
     void cal_force(bool save = false) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_force(save, force, dHs);
+            return;
+        }
+#endif
         check_density();
         compute_force(raw_, save);
     }
 
     // Only this call uses outer. Keep the Loop3 links and raw D intact.
     void cal_force(const Native& outer, bool save = false) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_force(outer, save, force, dHs);
+            return;
+        }
+#endif
         check_density();
         compute_force(collect(outer, -1), save);
     }
@@ -240,6 +379,12 @@ private:
 
 public:
     void cal_stress(bool save = false, bool symmetric = false) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_stress(save, stress, dHRs);
+            return;
+        }
+#endif
         check_density();
         Tile result;
         Verdict v(comm());
@@ -270,6 +415,18 @@ public:
     Strain dHRs;
 
 private:
+    std::optional<bool> libri_requested_;
+    bool libri_active_ = false;
+#if GDLA_HAS_LIBRI_BACKEND
+    std::unique_ptr<libri_detail::ExxBackend<T>> libri_;
+    void check_libri_threshold(double threshold) const {
+        const MPI_Comm handle = libri_->comm_handle();
+        if (handle == MPI_COMM_NULL) throw std::logic_error("PeriodicEXX requires set_parallel");
+        double ref = threshold;
+        MPI_Bcast(&ref, 1, MPI_DOUBLE, 0, handle);
+        periodic_detail::require(handle, threshold >= 0 && threshold == ref, "Invalid or inconsistent exchange screening");
+    }
+#endif
     CpuCache cache_;
     Store raw_;
     Native effective_;

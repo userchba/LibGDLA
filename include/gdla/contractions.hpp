@@ -13,6 +13,8 @@
 
 namespace gdla::contractions {
 
+inline constexpr bool has_libri_backend = libri_detail::available;
+
 // All MPI ranks call the setters and contraction in the same order.
 // Tensor keys are (atom, (partner atom, relative cell)). Inputs are additive
 // per rank and folded modulo the specified period before screening. GW accepts

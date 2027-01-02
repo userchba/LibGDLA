@@ -86,6 +86,15 @@ Include `<gdla/contractions.hpp>`. The dense Gamma solvers support real FP64 and
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
+### Optional LibRI contraction backend
+
+Configure LibGDLA with `-DGDLA_ENABLE_LIBRI_BACKEND=ON` (requiring `LIBCOMM_INCLUDE_DIR` and OpenMP) to allow consumers to route contractions through LibRI (`RI::GW`, `RI::RPA`, `RI::Exx`) using the same LibGDLA solver APIs (`GW`, `PeriodicGW<T>`, `Polarizability`, `PeriodicPolarizability<T>`, and `PeriodicEXX<T>`), without depending on LibRI physics drivers directly.
+
+- Check compile-time availability with `GDLA_HAS_LIBRI_BACKEND` (in `<gdla/gdla_config.h>`) or `gdla::contractions::has_libri_backend`.
+- Call `solver.use_libri(true)` on every rank before `set_parallel`, or set `LIBGDLA_CONTRACTION_BACKEND=libri` (`gdla` selects the native backend; an explicit `use_libri(bool)` takes precedence).
+- The LibRI backend supports `set_symmetry(active, sectors)` with output-only filtering (matching LibGDLA's centered-cell and empty-sector semantics), automatically enables `RI::LRI_Cal_Mode::CPU_fine_grained_lock` and weighted atom balancing when supported by the configured LibRI headers, and enables `RI::LRI_Cal_Mode::GPU` when compiled with `__GPU_RI` and `use_gpu(true)`. As in upstream LibRI, distributed LibRI outputs are additive across MPI ranks (unlike native LibGDLA's single-owner outputs).
+- Installed CMake packages built with `-DGDLA_ENABLE_LIBRI_BACKEND=ON` export `LIBCOMM_INCLUDE_DIR` alongside `LIBRI_INCLUDE_DIR` and `CEREAL_INCLUDE_DIR` on `gdla::gdla`. See [the LibRI backend test](tests/libri_backend.cpp).
+
 For real Gamma CPU GW, call `gw.use_dense_blocks(ao, aux, 64)` and then
 `gw.use_dense_panels(8)` before `set_parallel` on all ranks. Each of the four
 dense products groups up to eight contracted blocks that share broadcast roots
@@ -562,4 +571,4 @@ The matrix, factorization, triangular-update, and panel-failure test executables
 accept `--mpi` for a verified GPU-aware MPI runtime or `--ccl` for the vendor
 collective library. With `--gpu` they use LibDDLA's default GPU transport.
 
-An installed consumer can use `find_package(LibGDLA CONFIG REQUIRED)` and link `gdla::gdla`. Make LibDDLA, LibRI, and cereal discoverable to the consumer. The license notice for the ported LibRI code is in [licenses/LibRI-NOTICE.md](licenses/LibRI-NOTICE.md).
+An installed consumer can use `find_package(LibGDLA CONFIG REQUIRED)` and link `gdla::gdla`. Make LibDDLA, LibRI, and cereal discoverable to the consumer (and LibComm when built with `-DGDLA_ENABLE_LIBRI_BACKEND=ON`). The license notice for the ported LibRI code is in [licenses/LibRI-NOTICE.md](licenses/LibRI-NOTICE.md).

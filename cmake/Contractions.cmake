@@ -326,4 +326,14 @@ if(BUILD_TESTING)
 
     add_executable(gdla_superatom_bench tests/superatom_bench.cpp)
     target_link_libraries(gdla_superatom_bench PRIVATE gdla)
+
+    add_executable(gdla_libri_backend_test tests/libri_backend.cpp)
+    target_link_libraries(gdla_libri_backend_test PRIVATE gdla)
+    foreach(np IN ITEMS 1 4)
+        add_test(NAME libri_backend_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_libri_backend_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(libri_backend_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
 endif()

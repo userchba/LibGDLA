@@ -2,6 +2,7 @@
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/chi0_dispatch.hpp"
+#include "detail/libri_backend.hpp"
 #include "detail/periodic_chi_resident.hpp"
 #include "detail/periodic_chi_memory.hpp"
 #include <gdla/gdla_config.h>
@@ -93,10 +94,26 @@ public:
         std::size_t mirrored=0;         // Local blocks returned as a mirror.
     };
     static constexpr bool supports_output_sectors=true;
+    static constexpr bool has_libri_backend=libri_detail::available;
     Native chi0s;
+    PeriodicPolarizability()=default;
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
+    void use_libri(bool enabled=true) {
+        if (comm_ || libri_active_)
+            throw std::logic_error("Select the LibRI backend before set_parallel");
+        libri_requested_=enabled;
+    }
+    bool using_libri() const noexcept { return libri_active_; }
+    bool libri_uses_gpu() const noexcept {
+#if GDLA_HAS_LIBRI_BACKEND
+        return libri_ && libri_->using_gpu();
+#else
+        return false;
+#endif
+    }
     void use_gpu(bool enabled=true) {
-        if (comm_) throw std::logic_error("Select the periodic chi0 backend before set_parallel");
+        if (comm_ || libri_active_)
+            throw std::logic_error("Select the periodic chi0 backend before set_parallel");
         gpu_=enabled;
     }
     // Spread translations of each atom pair across the communicator. With
@@ -142,8 +159,35 @@ public:
     Chi0Dispatch chi0_dispatch() const noexcept { return path_; }
     const periodic_detail::PeriodicPlanStats& last_plan() const { return plan_stats_; }
     const Dispatch& last_dispatch() const { return dispatch_; }
-    void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
+    void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>& lattice,Cell period) {
         using namespace periodic_detail;
+        const bool use_libri_backend=libri_detail::resolve_use_libri(comm,libri_requested_);
+        if (use_libri_backend) {
+#if GDLA_HAS_LIBRI_BACKEND
+            auto next=std::make_unique<libri_detail::RpaBackend<T>>();
+            next->set_parallel(comm,atoms,lattice,period,ao_,gpu_);
+            libri_=std::move(next);
+            libri_active_=true;
+            blas_.reset();
+            comm_.reset();
+#if DDLA_HAS_GPU
+            device_closures_.reset();
+#endif
+            period_=period;
+            translation_grid_=false; shared_x_=false; local_y_=false;
+            mirror_=Mirror::off; dispatch_={};
+            path_={"libri",libri_->using_gpu() ? "gpu" : "cpu"};
+            plan_.reset(); plan_stats_={};
+            cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+            sectors_={}; stars_={};
+            clear_site_cache();
+            return;
+#endif
+        }
+#if GDLA_HAS_LIBRI_BACKEND
+        libri_.reset();
+#endif
+        libri_active_=false;
         bool ok=!ao_.empty() && ao_.size()==aux_.size() && atoms.size()==ao_.size() && ao_.size()<=INT_MAX/3;
         bool translation_grid=layout_explicit_ && translation_grid_;
         bool shared_x=layout_explicit_ && shared_x_;
@@ -259,12 +303,19 @@ public:
         clear_site_cache();
     }
     void set_symmetry(bool active,const periodic_detail::OutputSectors::Map& sectors) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->set_symmetry(active,sectors);
+            return;
+        }
+#endif
         sectors_.set(comm_ ? comm_->value : MPI_COMM_NULL,period_,ao_,active,sectors);
         plan_.reset(); plan_stats_={};
     }
     // Collective. Caller guarantees that screened C and G transform
     // covariantly on the supplied real-space stars, for both signs.
     void set_x_stars(XStars stars) {
+        if (libri_active_) throw std::logic_error("chi0 X stars are not supported by the LibRI backend");
         if (!comm_) throw std::logic_error("Set up periodic parallelism before X stars");
         stars.validate(comm_->value,period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
         stars_=std::move(stars);
@@ -273,6 +324,9 @@ public:
 #endif
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_Cs(input,threshold,name); return; }
+#endif
         auto store=inputs(periodic_detail::C,input,threshold);
         // The Hermitian mirror needs C to be real on every rank.
         int real=1;
@@ -295,22 +349,59 @@ public:
         cs_.insert(next.extract(next.begin()));
     }
     void set_Gs_pos(const Native& input,double threshold,const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_Gs_pos(input,threshold,name); return; }
+#endif
         positive_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
     }
     void set_Gs_neg(const Native& input,double threshold,const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->set_Gs_neg(input,threshold,name); return; }
+#endif
         negative_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
     }
-    void free_Cs(const std::string& name="") { invalidate_sites(name); cs_.erase(name); }
-    void free_Gs_pos(const std::string& name="") { positive_.erase(name); }
-    void free_Gs_neg(const std::string& name="") { negative_.erase(name); }
+    void free_Cs(const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->free_Cs(name); return; }
+#endif
+        invalidate_sites(name); cs_.erase(name);
+    }
+    void free_Gs_pos(const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->free_Gs_pos(name); return; }
+#endif
+        positive_.erase(name);
+    }
+    void free_Gs_neg(const std::string& name="") {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) { libri_->free_Gs_neg(name); return; }
+#endif
+        negative_.erase(name);
+    }
 
     void cal_chi0s(const std::array<std::string,3>& names={"","",""}) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_chi0s(chi0s,names);
+            dispatch_={};
+            path_={"libri",libri_->using_gpu() ? "gpu" : "cpu"};
+            return;
+        }
+#endif
         calculate(names,false);
     }
 
     // Collective. Test both screened spinor fields afresh. The ordinary
     // cal_chi0s and its explicit mirror policies remain independent.
     void cal_chi0s_spinor(const std::array<std::string,3>& names={"","",""}) {
+#if GDLA_HAS_LIBRI_BACKEND
+        if (libri_) {
+            libri_->cal_chi0s(chi0s,names);
+            dispatch_={};
+            path_={"libri",libri_->using_gpu() ? "gpu" : "cpu"};
+            return;
+        }
+#endif
         calculate(names,true);
     }
 private:
@@ -1162,6 +1253,11 @@ private:
 #endif
 
     Basis ao_,aux_;
+    std::optional<bool> libri_requested_;
+    bool libri_active_=false;
+#if GDLA_HAS_LIBRI_BACKEND
+    std::unique_ptr<libri_detail::RpaBackend<T>> libri_;
+#endif
     Cell period_{};
     periodic_detail::OutputSectors sectors_;
     XStars stars_;
